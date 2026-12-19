@@ -13,31 +13,7 @@
 
 #include <core/globals.h>
 
-/* page-merge.h's compare-and-swap: one LR/SC pair, never retried here (GCC's
- * weak __atomic_compare_exchange_n still loops on a failed SC). Interrupts are
- * off around the pair: neither a same-hart store nor an sret has to break an LR
- * reservation.
- */
-static inline int page_merge_cas(uint64_t *word, uint64_t *cur, uint64_t want)
-{
-    unsigned long sie = interrupt_save();
-    unsigned long failed = 1;
-    uint64_t seen;
-
-    __asm__ volatile(
-        "   lr.d %0, (%2)\n"
-        "   bne %0, %3, 1f\n"
-        "   sc.d %1, %4, (%2)\n"
-        "1:"
-        : "=&r"(seen), "+&r"(failed)
-        : "r"(word), "r"(*cur), "r"(want)
-        : "memory");
-    interrupt_restore(sie);
-    *cur = seen;
-    return !failed;
-}
-#define PAGE_MERGE_CAS page_merge_cas
-#include "page-merge.h"
+#include <page-merge-cas.h>
 
 struct kcall_args_as_memcpy {
     pid_t target_pid;
@@ -177,10 +153,7 @@ void kext_kpage_zero(void *data)
         memset((void *) ((uintptr_t) a.paddr + KERNEL_VIRT_BASE), 0, n);
         a.paddr += n;
         a.len -= n;
-        if (!a.len || NEED_PREEMPT(act) ||
-            (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-             (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)) ||
-            (int64_t) (r_time() - deadline) >= 0)
+        if (!a.len || GIVE_WAY_DUE(act) || (int64_t) (r_time() - deadline) >= 0)
             break;
     }
     *kap = a;
@@ -247,9 +220,7 @@ void kext_kpage_merge(void *data)
         a.base = a.base ? a.base + done : NULL;
         a.new = a.new ? a.new + done : NULL;
         a.len -= done;
-        if (!a.len || done < n || NEED_PREEMPT(act) ||
-            (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-             (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+        if (!a.len || done < n || GIVE_WAY_DUE(act))
             break;
     }
     *kap = a;

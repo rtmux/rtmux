@@ -125,6 +125,8 @@ int stall_watch_go(struct stall_watch *);
 void stall_watch_release(struct stall_watch *);
 void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
+/* A pid no process has: a stall armed for it disarms the site. */
+#define INJECT_PID_NONE "2147483647"
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
 /* One counter of INJECT_OP_XFER_STATS; -1 if it could not be read. */
@@ -141,6 +143,10 @@ int inject_serve_start_on(struct inject_serve *, unsigned runmask);
 void inject_serve_send(struct inject_serve *, const char *line);
 bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
 int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
+int inject_serve_stat(struct inject_serve *, const char *cmd, const char *key);
+bool inject_serve_release_ended(struct inject_serve *,
+                                const char *site,
+                                unsigned ms);
 void inject_serve_stop(struct inject_serve *);
 int test_thread_blocked(pthread_t tid, int state);
 bool test_child_blocked(pid_t pid, int state, int ms);
@@ -274,6 +280,7 @@ void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);
 void test_shared_offset(void);
+int test_file_offset(void);
 void test_failed_shared_map(void);
 int test_sticky_cleaner_window(void);
 void test_memcap_contend(void);
@@ -349,6 +356,7 @@ int long_send_child(const char *pid_arg, const char *chid_arg);
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
 int notification_lend_window(void);
+int pending_loan_held(void);
 int send_handoff_window(void);
 void fresh_privatizations(void);
 void held_loan_move(void);

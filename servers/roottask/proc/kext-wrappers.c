@@ -547,6 +547,57 @@ int kernel_page_merge(paddr_t paddr,
     return rc;
 }
 
+/* kernel_page_refresh — give bytes of a physical page of a file new values in
+ * place, as kernel_page_merge does, with the write access of the page's tracked
+ * entries taken for the length of the call (__KSYS_PRIV_KPAGE_REFRESH), so that
+ * no store through them is lost. A call the other harts do not answer in time
+ * leaves the page as it was and is made again, 4 calls in all (KREFRESH_CALLS).
+ * Parameters:
+ *   paddr  : the first of the len bytes, all in one page
+ *   base   : what the caller read the bytes as
+ *   new    : what they become where they still hold that; NULL for zeros
+ *   alias  : the page's tracked mappings that can store, nalias of them, at
+ *            most PAGE_REFRESH_ALIAS_MAX, each once
+ *   merged : if not NULL, set to how many of the first bytes have the new value
+ * Return value: EOK; EBUSY if a mapping stored to the page since it was last
+ *               collected, also while the call ran (such a store does not
+ *               wait for it), or one changed meanwhile, the page left as it
+ *               was;
+ *               EAGAIN if the call could not take the access (a mapping's
+ *               process could not be pinned, or a hart did not answer), the
+ *               page left as it was; EINPROGRESS when a store through an
+ *               untracked mapping keeps the merge from finishing, the first
+ *               *merged bytes changed; else an errno, the page left as it was.
+ */
+#define KREFRESH_CALLS 4
+
+int kernel_page_refresh(paddr_t paddr,
+                        const void *base,
+                        const void *new,
+                        size_t len,
+                        const struct kpage_refresh_alias *alias,
+                        unsigned nalias,
+                        size_t *merged)
+{
+    struct kcall_args_kpage_refresh data;
+    int rc;
+
+    for (int calls = 0;;) {
+        data = (struct kcall_args_kpage_refresh) {.paddr = paddr,
+                                                  .base = base,
+                                                  .new = new,
+                                                  .len = len,
+                                                  .alias = alias,
+                                                  .nalias = nalias};
+        rc = (int) syscall_priv(__KSYS_PRIV_KPAGE_REFRESH, &data);
+        if (rc != EAGAIN || ++calls == KREFRESH_CALLS)
+            break;
+    }
+    if (merged)
+        *merged = rc == EOK || rc == EINPROGRESS ? data.merged : 0;
+    return rc;
+}
+
 /* kernel_icache_sync_all — broadcast fence.i to every hart (slot
  * __KSYS_PRIV_ICACHE_SYNC). Call after writing a program's text into
  * freshly-allocated pages so the hart that later executes it does not fetch a

@@ -122,6 +122,32 @@ static inline bool kexit_settle_deferred(unsigned cpu)
     return true;
 }
 
+/* A special return that gave the hart up to a reschedule posted on thp, which
+ * the async flags below take only after special-return work: take it now, or
+ * the special return gives way again. Other flags stay.
+ *
+ * Returns whether it rescheduled, and the caller starts over. Out of line and
+ * cold: only a thread creation that met a contended scheduling claim and a
+ * detach finished in the special return that stopped at a checkpoint come here,
+ * and kept inline it costs the common exit registers.
+ */
+static bool __attribute__((noinline, cold)) kexit_specret_yield(thread_t *thp)
+{
+    uint8_t heap_ctx;
+
+    ITF_CLR(thp, RTMUX_ITF_SPECRET_YIELD);
+    if (!(atomic_fetch_and_explicit(
+              &thp->async_flags,
+              ~(unsigned) (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED),
+              memory_order_acquire) &
+          (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+        return false;
+    heap_ctx = rt_heap_ctx_enter(get_cpunum(), RT_HEAP_CTX_SCHED);
+    resched();
+    rt_heap_ctx_leave(get_cpunum(), heap_ctx);
+    return true;
+}
+
 /* The same settle on a hart with no thread to run: kernel_exit about to idle,
  * or cpu_idle about to sleep after an interrupt taken in its wake window queued
  * a departure. Interrupts stay off, and the caller holds in_kcall. The settle
@@ -327,7 +353,21 @@ void __attribute__((noreturn)) kernel_exit(void)
                 cpupageptr[get_cpunum()]->pls = thp->process->pls;
         }
 
-        if (thp->flags & RTMUX_FLG_THR_SPECRET_MASK) {
+        /* Rare: kept out of the common exit's straight line. */
+        if (__builtin_expect(thp->flags & RTMUX_FLG_THR_SPECRET_MASK, 0)) {
+            /* Settle a departed loan first: special-return work such as a
+             * detach gives way at its checkpoints by this priority.
+             */
+            if (atomic_load_explicit(&thp->async_flags, memory_order_relaxed) &
+                RTMUX_ATF_PRIO_SETTLE) {
+                atomic_fetch_and_explicit(&thp->async_flags,
+                                          ~(unsigned) RTMUX_ATF_PRIO_SETTLE,
+                                          memory_order_acquire);
+                thread_prio_settle_own(thp);
+            }
+            if ((thp->internal_flags & RTMUX_ITF_SPECRET_YIELD) &&
+                kexit_specret_yield(thp))
+                continue;
             specialret(thp);
             continue;
         }
@@ -345,21 +385,26 @@ void __attribute__((noreturn)) kernel_exit(void)
                                           memory_order_acquire);
         if (aflags) {
             interrupt_enable();
-            if (aflags & RTMUX_ATF_CANCEL) {
-                /* A cross-hart cancel becomes CANCELSELF unless the thread has
-                 * disabled cancellation since (it stays pending in TLS). The
-                 * as is the thread's by now unless bound elsewhere: deliver.
-                 */
-                if ((thp->as_prp && thp->as_prp != thp->process) ||
-                    !(tls_flags_load(thp) & PTHREAD_CANCEL_DISABLE))
-                    atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
-                /* Re-post the other bits we consumed (TIMESLICE/SMP_RESCHED
-                 * ride the same IPI) so the next pass still reschedules. */
-                aflags &= ~(unsigned) RTMUX_ATF_CANCEL;
-                if (aflags)
-                    atomic_fetch_or_explicit(&thp->async_flags, aflags,
-                                             memory_order_release);
-                continue;
+            /* One test for both rare bits: the common exit keeps its count. */
+            if (aflags & (RTMUX_ATF_CANCEL | RTMUX_ATF_PRIO_SETTLE)) {
+                if (aflags & RTMUX_ATF_CANCEL) {
+                    /* A cross-hart cancel becomes CANCELSELF unless the thread
+                     * has disabled cancellation since (it stays pending in
+                     * TLS). The as is the thread's by now unless bound
+                     * elsewhere: deliver.
+                     */
+                    if ((thp->as_prp && thp->as_prp != thp->process) ||
+                        !(tls_flags_load(thp) & PTHREAD_CANCEL_DISABLE))
+                        atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
+                    /* Re-post the other bits we consumed (TIMESLICE/SMP_RESCHED
+                     * ride the same IPI) so the next pass still reschedules. */
+                    aflags &= ~(unsigned) RTMUX_ATF_CANCEL;
+                    if (aflags)
+                        atomic_fetch_or_explicit(&thp->async_flags, aflags,
+                                                 memory_order_release);
+                    continue;
+                }
+                thread_prio_settle_own(thp); /* loops below */
             }
             if (aflags & (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)) {
                 thread_t *old_act = thp;

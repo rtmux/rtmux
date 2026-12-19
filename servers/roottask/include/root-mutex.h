@@ -9,13 +9,32 @@
 #include <stdint.h>
 #include <time.h>
 
-/* A PI mutex can run out of turnstiles. Sleep so a lower-priority owner can
- * release one. Callers may only proceed with ownership.
+/* A contended PI mutex can fail where a plain one would block: EAGAIN when the
+ * kernel has no turnstile to give, EDEADLK when its priority walk meets a
+ * cycle, which can be one already gone (the walk reads each owner and wait in
+ * turn, unlocked). Sleep so a lower-priority owner can run and release it.
+ * Callers may only proceed with ownership: a re-lock by the owner, or any other
+ * error, traps. Roottask's mutexes are private, so the owner word's tid is
+ * enough.
  */
+static inline bool root_mutex_lock_again(int err, const pthread_mutex_t *mutex)
+{
+#ifdef RTMUX_SYNC_OWNER_PID_SHIFT
+    const unsigned long tid_mask = (1UL << RTMUX_SYNC_OWNER_PID_SHIFT) - 1;
+
+    if (err == EDEADLK)
+        return (mutex->owner & tid_mask) != (unsigned long) pthread_self();
+#else
+    (void) mutex; /* host tests: a plain lock */
+#endif
+    return err == EAGAIN;
+}
+
 static inline void root_mutex_lock(pthread_mutex_t *mutex)
 {
     int err;
-    while ((err = pthread_mutex_lock(mutex)) == EAGAIN) {
+
+    while (root_mutex_lock_again(err = pthread_mutex_lock(mutex), mutex)) {
         struct timespec delay = {.tv_nsec = 1000000};
         nanosleep(&delay, NULL);
     }

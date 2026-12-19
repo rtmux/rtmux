@@ -47,6 +47,7 @@
 #include "root-log.h"
 #include "sysfs-ocb.h"
 #include <ioserv-reply.h>
+#include "root-mutex.h"
 
 /* Buffer sizes derived from the actual constraints they bound. A hardcoded
  * literal here would silently truncate /sys/cmdline if a future Kconfig change
@@ -354,7 +355,10 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "tlb.load_windows=%llu\ntlb.load_shootdowns=%llu\n"
                    "tlb.load_shootdowns_max=%u\ntlb.load_icache=%llu\n"
                    "tlb.load_icache_max=%u\ntlb.load_over_half=%llu\n"
-                   "icache.remote_syncs=%llu\ntlb.remote_extra_targets=%llu\n",
+                   "icache.remote_syncs=%llu\ntlb.remote_extra_targets=%llu\n"
+                   "tlb.refresh_breaks=%llu\ntlb.refresh_xfer_marked=%llu\n"
+                   "tlb.refresh_flush_timeouts=%llu\n"
+                   "tlb.refresh_drain_timeouts=%llu\n",
                    (unsigned long long) ks.tlb.remote_shootdowns,
                    (unsigned long long) ks.tlb.load_starts,
                    (unsigned long long) ks.tlb.load_windows,
@@ -364,7 +368,11 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned) ks.tlb.load_icache_max,
                    (unsigned long long) ks.tlb.load_over_half,
                    (unsigned long long) ks.tlb.icache_remote_syncs,
-                   (unsigned long long) ks.tlb.remote_extra_targets);
+                   (unsigned long long) ks.tlb.remote_extra_targets,
+                   (unsigned long long) ks.tlb.refresh_breaks,
+                   (unsigned long long) ks.tlb.refresh_xfer_marked,
+                   (unsigned long long) ks.tlb.refresh_flush_timeouts,
+                   (unsigned long long) ks.tlb.refresh_drain_timeouts);
     {
         unsigned long loads, msgs, fds, fd_calls;
         unsigned msgs_max;
@@ -484,6 +492,15 @@ static void stream_resample(struct sysfs_ocb *ocb)
     ocb->size = (size_t) (ocb->end_seq - ocb->start_seq);
 }
 
+/* Give back an OCB that sysfs_open set up, with its buffer. */
+static void sysfs_ocb_release(struct sysfs_ocb *ocb)
+{
+    free(ocb->dyn_buf);
+    ocb->dyn_buf = NULL;
+    (void) pthread_mutex_destroy(&ocb->pos_lock);
+    sysfs_ocb_free(ocb);
+}
+
 /* Connect functions */
 static int sysfs_open(ioserv_context_t *ctp,
                       io_open_t *msg,
@@ -501,6 +518,10 @@ static int sysfs_open(ioserv_context_t *ctp,
 
     if (!(ocb = sysfs_ocb_alloc()))
         return ENOMEM;
+    if (root_mutex_init_pi_r(&ocb->pos_lock) != EOK) {
+        sysfs_ocb_free(ocb);
+        return ENOMEM;
+    }
 
     if (kind == 1) {
         ocb->mode = S_IFDIR | 0555;
@@ -509,7 +530,7 @@ static int sysfs_open(ioserv_context_t *ctp,
         const struct sysfs_entry *e = &sysfs_entries[idx];
 
         if (!(e->mode & 0004) && !proc_isaccess(0, &ctp->info)) {
-            sysfs_ocb_free(ocb);
+            sysfs_ocb_release(ocb);
             return EACCES;
         }
         ocb->mode = S_IFREG | e->mode;
@@ -517,7 +538,7 @@ static int sysfs_open(ioserv_context_t *ctp,
         if (e->stream_read) {
             ocb->dyn_buf = malloc(e->dyn_bufsz);
             if (!ocb->dyn_buf) {
-                sysfs_ocb_free(ocb);
+                sysfs_ocb_release(ocb);
                 return ENOMEM;
             }
             stream_resample(ocb);
@@ -525,7 +546,7 @@ static int sysfs_open(ioserv_context_t *ctp,
             /* Dynamic — snapshot into a per-open buffer. */
             ocb->dyn_buf = malloc(e->dyn_bufsz);
             if (!ocb->dyn_buf) {
-                sysfs_ocb_free(ocb);
+                sysfs_ocb_release(ocb);
                 return ENOMEM;
             }
             ocb->size = e->synth(ocb->dyn_buf, e->dyn_bufsz);
@@ -538,11 +559,24 @@ static int sysfs_open(ioserv_context_t *ctp,
     ocb->pos = 0;
 
     if (ioserv_open_bind(ctp, ocb, 0) == -1) {
-        if (ocb->dyn_buf)
-            free(ocb->dyn_buf);
-        sysfs_ocb_free(ocb);
-        return errno;
+        int err = errno;
+
+        sysfs_ocb_release(ocb);
+        return err;
     }
+    return EOK;
+}
+
+/* Lock the offset of ocb. A description with a buffer of its own (dyn_buf) is
+ * held while a read copies to its reader, which may need another worker of
+ * roottask for the reader's pages, so a waiter takes a spare one first and
+ * fails with EAGAIN when there is none; other holders do not wait under it.
+ */
+static int sysfs_pos_lock(struct sysfs_ocb *ocb)
+{
+    if (ocb->dyn_buf)
+        return root_mutex_lock_spare(&ocb->pos_lock);
+    root_mutex_lock(&ocb->pos_lock);
     return EOK;
 }
 
@@ -550,16 +584,28 @@ static int sysfs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
     struct sysfs_ocb *ocb = handle;
     char path[64];
+    off_t pos;
+    size_t size;
+    int status;
 
     if (!ocb)
         return EBADF;
 
+    /* A read or a seek may be moving the offset, and a seek remaking the
+     * snapshot, which changes the size.
+     */
+    status = sysfs_pos_lock(ocb);
+    if (status != EOK)
+        return status;
+    pos = ocb->pos;
+    size = ocb->size;
+    pthread_mutex_unlock(&ocb->pos_lock);
     if (ocb->idx < 0)
         snprintf(path, sizeof path, "/sys");
     else
         snprintf(path, sizeof path, "/sys/%s", sysfs_entries[ocb->idx].name);
-    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) ocb->pos,
-                               (uint64_t) ocb->size, path);
+    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) pos,
+                               (uint64_t) size, path);
 }
 
 /* IO functions */
@@ -569,18 +615,24 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     struct dirent *dp = (struct dirent *) (void *) msg;
     size_t used = 0;
     size_t max = min((size_t) msg->i.nbytes, ioserv_msg_room(ctp));
+    off_t pos;
 
-    while (ocb->pos < SYSFS_NENTRIES) {
-        const char *name = sysfs_entries[ocb->pos].name;
+    /* The entries go out in this worker's own message buffer, so the lock ends
+     * with the walk.
+     */
+    root_mutex_lock(&ocb->pos_lock);
+    for (pos = ocb->pos; pos < SYSFS_NENTRIES; pos++) {
+        const char *name = sysfs_entries[pos].name;
 
-        if (ioserv_dirent_add(dp, max, &used, (ino_t) (ocb->pos + 2), 0, name,
-                              strlen(name)) < 0) {
-            if (used == 0)
-                return EINVAL;
+        if (ioserv_dirent_add(dp, max, &used, (ino_t) (pos + 2), 0, name,
+                              strlen(name)) < 0)
             break;
-        }
-        ocb->pos++;
     }
+    proc_pgrp_loader_window(PGRP_WINDOW_FILE_POS, ctp->info.pid);
+    ocb->pos = pos;
+    pthread_mutex_unlock(&ocb->pos_lock);
+    if (used == 0 && pos < SYSFS_NENTRIES)
+        return EINVAL; /* the next entry does not fit */
 
     _IO_SET_READ_NBYTES(ctp, used);
     if (used > 0) {
@@ -590,77 +642,109 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     return EOK;
 }
 
+/* A read at the offset of the open file description, or, for pread, at an
+ * offset of its own that leaves the description's alone. The lock is held from
+ * reading the offset to storing the new one and, for a dynamic entry, until the
+ * bytes of dyn_buf are copied to the client: the next read of a stream refills
+ * it, and a seek to the start of a snapshot remakes it.
+ */
 static int sysfs_read(ioserv_context_t *ctp, io_read_t *msg, void *handle)
 {
     struct sysfs_ocb *ocb = handle;
-    size_t nbytes;
-    size_t avail;
+    const char *src = NULL;
+    size_t nbytes = 0;
+    bool at_offset = false; /* reads and moves the offset of ocb */
+    bool copied = false;    /* the bytes are with the client already */
+    off_t pos = 0;
+    int status;
 
     if (!ocb)
         return EBADF;
 
+    /* A directory has only its cursor: a pread fails, and neither reads from
+     * the cursor nor moves it.
+     */
     if (S_ISDIR(ocb->mode))
-        return sysfs_readdir(ctp, msg, handle);
+        return (msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE
+                   ? sysfs_readdir(ctp, msg, handle)
+                   : EISDIR;
 
-    switch (msg->i.xtype & _IO_XTYPE_MASK) {
-    case _IO_XTYPE_NONE:
-        break;
-    case _IO_XTYPE_OFFSET: {
-        struct _xtype_offset *xoff = (void *) (&msg->i + 1);
+    status = ioserv_read_at(ctp, msg, &at_offset, &pos);
+    if (status != EOK)
+        return status;
+    status = sysfs_pos_lock(ocb);
+    if (status != EOK)
+        return status;
+    if (at_offset)
+        pos = ocb->pos;
 
-        /* As in cpiofs: the offset must have been received. */
-        if ((size_t) ctp->size < sizeof msg->i + sizeof *xoff)
-            return EBADMSG;
-        if (xoff->offset < 0)
-            return EINVAL;
-        ocb->pos = xoff->offset;
-        break;
-    }
-    default:
-        return ENOSYS;
-    }
+    if (pos < (off_t) ocb->size)
+        nbytes = min((size_t) msg->i.nbytes, ocb->size - (size_t) pos);
 
-    if (ocb->pos >= (off_t) ocb->size) {
-        _IO_SET_READ_NBYTES(ctp, 0);
-        return EOK;
-    }
-
-    nbytes = msg->i.nbytes;
-    avail = (size_t) ((off_t) ocb->size - ocb->pos);
-    if (nbytes > avail)
-        nbytes = avail;
-
-    if (sysfs_entries[ocb->idx].stream_read) {
-        uint64_t seq = ocb->start_seq + (uint64_t) ocb->pos;
+    if (nbytes && sysfs_entries[ocb->idx].stream_read) {
+        uint64_t seq = ocb->start_seq + (uint64_t) pos;
         ssize_t got = sysfs_entries[ocb->idx].stream_read(ocb->dyn_buf, &seq,
                                                           ocb->end_seq, nbytes);
 
         /* The ring wrapped past this open's window: the caller must reopen. */
         if (got < 0)
-            return (int) -got;
-        ocb->pos += got;
-        SETIOV(ctp->iov, ocb->dyn_buf, (size_t) got);
-        _IO_SET_READ_NBYTES(ctp, (size_t) got);
-        return got ? IOSERV_NPARTS(1) : EOK;
+            status = (int) -got;
+        nbytes = got < 0 ? 0 : (size_t) got;
+        src = ocb->dyn_buf;
+    } else if (nbytes) {
+        src = ocb->data + pos;
     }
+    if (at_offset)
+        proc_pgrp_loader_window(PGRP_WINDOW_FILE_POS, ctp->info.pid);
 
-    SETIOV(ctp->iov, (void *) (ocb->data + ocb->pos), nbytes);
-    ocb->pos += (off_t) nbytes;
+    /* Bytes of dyn_buf go to the client now, under the lock; within a combined
+     * message, which has no client to write to yet, into this worker's own
+     * buffer, as many as fit, for the reply.
+     */
+    if (status == EOK && nbytes && ocb->dyn_buf) {
+        if (ctp->rcvid == 0) {
+            nbytes = min(nbytes, ioserv_msg_room(ctp));
+            memcpy(msg, src, nbytes);
+            src = (const char *) msg;
+        } else {
+            int sent = ioserv_msgwrite(ctp, src, (int) nbytes, 0);
+
+            /* A reply buffer shorter than the read asked for takes less. */
+            if (sent == -1)
+                status = errno;
+            else
+                nbytes = (size_t) sent;
+            copied = sent != -1;
+        }
+    }
+    if (status == EOK && at_offset)
+        ocb->pos = pos + (off_t) nbytes;
+    pthread_mutex_unlock(&ocb->pos_lock);
+    if (status != EOK)
+        return status;
 
     _IO_SET_READ_NBYTES(ctp, nbytes);
+    if (nbytes == 0 || copied)
+        return EOK;
+    SETIOV(ctp->iov, (void *) src, nbytes);
     return IOSERV_NPARTS(1);
 }
 
 static int sysfs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *handle)
 {
     struct sysfs_ocb *ocb = handle;
+    int status;
 
     if (!ocb)
         return EBADF;
 
     memset(&msg->o, 0, sizeof(msg->o));
     msg->o.st_mode = ocb->mode;
+    status = sysfs_pos_lock(ocb); /* a seek may be remaking the snapshot */
+    if (status != EOK)
+        return status;
     msg->o.st_size = (off_t) ocb->size;
+    pthread_mutex_unlock(&ocb->pos_lock);
     msg->o.st_nlink = 1;
     msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | sysfs_devno;
     msg->o.st_ino = (ino_t) (ocb->idx + 2);
@@ -670,30 +754,23 @@ static int sysfs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *handle)
 static int sysfs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
 {
     struct sysfs_ocb *ocb = handle;
-    off_t newpos;
+    off_t newpos = 0;
+    int err = EOK;
+    int status;
 
     if (!ocb)
         return EBADF;
 
-    switch (msg->i.whence) {
-    case SEEK_SET:
-        newpos = (off_t) msg->i.offset;
-        break;
-    /* As in cpiofs: a wrapped sum could pass the negative check below. */
-    case SEEK_CUR:
-        if (__builtin_add_overflow(ocb->pos, (off_t) msg->i.offset, &newpos))
-            return EOVERFLOW;
-        break;
-    case SEEK_END:
-        if (__builtin_add_overflow((off_t) ocb->size, (off_t) msg->i.offset,
-                                   &newpos))
-            return EOVERFLOW;
-        break;
-    default:
-        return EINVAL;
+    /* The snapshot a seek to the start remakes may be on its way to a reader.
+     */
+    status = sysfs_pos_lock(ocb);
+    if (status != EOK)
+        return status;
+    err = ioserv_seek_pos(msg, ocb->pos, (off_t) ocb->size, &newpos);
+    if (err != EOK) {
+        pthread_mutex_unlock(&ocb->pos_lock);
+        return err;
     }
-    if (newpos < 0)
-        return EINVAL;
 
     /* A seek to the start of a synthesized file takes a fresh snapshot, so one
      * open descriptor can be resampled without opening a new connection.
@@ -708,25 +785,16 @@ static int sysfs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
     }
 
     ocb->pos = newpos;
-    if (ctp->rcvid == 0)
-        return EOK;
-
-    msg->o = (uint64_t) ocb->pos;
-    return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
+    pthread_mutex_unlock(&ocb->pos_lock);
+    return ioserv_seek_reply(ctp, msg, newpos);
 }
 
 static int sysfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *handle)
 {
     (void) ctp;
     (void) reserved;
-    if (handle) {
-        struct sysfs_ocb *ocb = handle;
-        if (ocb->dyn_buf) {
-            free(ocb->dyn_buf);
-            ocb->dyn_buf = NULL;
-        }
-        sysfs_ocb_free(ocb);
-    }
+    if (handle)
+        sysfs_ocb_release(handle);
     return EOK;
 }
 

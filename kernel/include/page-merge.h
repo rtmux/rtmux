@@ -19,7 +19,8 @@
 
 /* One attempt to change *word from *cur to want: nonzero if it did, else *cur
  * is what the word held. The kernel has its own (page_merge_cas in
- * as-memcpy.c), as GCC makes a loop of the weak compare-and-swap too on RISC-V.
+ * page-merge-cas.h), as GCC makes a loop of the weak compare-and-swap too on
+ * RISC-V.
  */
 #ifndef PAGE_MERGE_CAS
 #define PAGE_MERGE_CAS(word, cur, want)                               \

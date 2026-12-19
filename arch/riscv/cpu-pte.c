@@ -73,9 +73,14 @@ _Atomic uint64_t tlb_remote_shootdowns;
 _Atomic uint64_t tlb_remote_extra_targets;
 
 /* Flush this hart's TLB and the other online harts' (all, or those on process
- * only or address space only_adp), wait, and return how many were sent it.
+ * only or address space only_adp), wait, and return how many were sent it. With
+ * deadline (r_time) not 0 the wait ends there, with *late set: the harts not
+ * yet seen to flush answer later, and may still use the old entries until then.
  */
-static unsigned tlb_flush_harts(const process_t *only, const void *only_adp)
+static unsigned tlb_flush_harts(const process_t *only,
+                                const void *only_adp,
+                                uint64_t deadline,
+                                bool *late)
 {
     unsigned sent = 0;
 
@@ -158,6 +163,11 @@ static unsigned tlb_flush_harts(const process_t *only, const void *only_adp)
                       ticket[hi]) < 0) {
             interrupt_enable();
             interrupt_disable();
+            if (deadline && (spins & 0x3f) == 0 &&
+                (int64_t) (r_time() - deadline) >= 0) {
+                *late = true;
+                return sent;
+            }
             if ((++spins & 0x3ff) == 0) {
                 if (!cpu_online(cpu))
                     break;
@@ -168,17 +178,43 @@ static unsigned tlb_flush_harts(const process_t *only, const void *only_adp)
 #endif
     (void) only;
     (void) only_adp;
+    (void) deadline;
+    (void) late;
     return sent;
+}
+
+/* Answer the TLB flush requests made of this hart so far, as its IPI handler
+ * does, for a hart that waits with interrupts off for one who may be waiting
+ * for its answer (refresh_grace, which another refresh's shootdown may wait
+ * for). Interrupts are off around it, so that the handler does not answer a
+ * later ticket in between and have this store an older one over it.
+ */
+void cpu_tlb_flush_poll(void)
+{
+#if CONFIG_PROCESSORS_MAX > 1
+    unsigned cpu = get_cpunum();
+    unsigned long sie = interrupt_save();
+    unsigned req = atomic_load_explicit(&pcpu_array[cpu].pc_tlb_flush_req,
+                                        memory_order_acquire);
+
+    if (req != atomic_load_explicit(&pcpu_array[cpu].pc_tlb_flush_done,
+                                    memory_order_relaxed)) {
+        __asm__ volatile("sfence.vma" ::: "memory");
+        atomic_store_explicit(&pcpu_array[cpu].pc_tlb_flush_done, req,
+                              memory_order_release);
+    }
+    interrupt_restore(sie);
+#endif
 }
 
 unsigned cpu_tlb_flush_complete(void)
 {
-    return tlb_flush_harts(NULL, NULL);
+    return tlb_flush_harts(NULL, NULL, 0, NULL);
 }
 
 unsigned cpu_tlb_flush_as(const process_t *prp)
 {
-    return tlb_flush_harts(prp, NULL);
+    return tlb_flush_harts(prp, NULL, 0, NULL);
 }
 
 /* Once this returns no hart can use an entry changed in adp: a hart on another
@@ -186,7 +222,18 @@ unsigned cpu_tlb_flush_as(const process_t *prp)
  */
 unsigned cpu_tlb_flush_adp(const void *adp)
 {
-    return tlb_flush_harts(NULL, adp);
+    return tlb_flush_harts(NULL, adp, 0, NULL);
+}
+
+/* As cpu_tlb_flush_adp, waiting until deadline (r_time) at most: false if a
+ * hart had not flushed by then, and may still use the old entries.
+ */
+bool cpu_tlb_flush_adp_by(const void *adp, uint64_t deadline)
+{
+    bool late = false;
+
+    (void) tlb_flush_harts(NULL, adp, deadline, &late);
+    return !late;
 }
 
 /* Zeroed table from pa_alloc(), marked PTE_SW_PA so cpu_pgdir_free returns it

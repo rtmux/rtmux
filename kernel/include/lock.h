@@ -24,8 +24,11 @@ typedef struct kspinlock {
     struct intrspin spin;
     uint8_t class_id;
 
-    /* Owner hart for gdb, 0xFF = unheld: set after acquire, cleared before
-     * release.
+    /* Owner hart, 0xFF = unheld: set after acquire, cleared before release
+     * (KERNEL_INTERNAL builds). Read by gdb, and by the store fault that breaks
+     * a page refresh's mark (user_fault_stale), which takes as_slock only if
+     * this hart does not hold it: a hart reads its own number here only while
+     * it holds the lock.
      */
     uint8_t owner_hart;
 } kspinlock_t;

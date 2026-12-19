@@ -32,7 +32,7 @@ instance-ordering rule.
 | 16 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
 | 17 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held but, with `CONFIG_DEBUG_INJECT`, the `LOCK_CLASS_DEBUG` lock of the busy-return settle sample (`busy_slock`, `kernel/debug/inject.c`). |
 | 18 | `LOCK_CLASS_MSG_COPY` | the msg copier's job queue (`msg_copy_slock`, `kernel/ipc/fastmsg.c`): priority buckets of long sends matched with parked receivers (urgent jobs first in each), every job record (`thread_t.copy_job`) and the copier's parking and `pend_loan` word | Leaf: nothing is acquired while it is held but, with `CONFIG_DEBUG_INJECT`, the `LOCK_CLASS_DEBUG` lock of the copier hold fixture (`copier_hold_slock`, `kernel/debug/inject.c`). Taken with no lock held by the matcher publishing a job, by the copier picking and requeueing one and by a channel drain giving one up; under the channel lock by `force_ready_msgxfer` deferring a wake to a job's claim; and after `sync_pi_slock` is dropped, possibly under a sync chain lock, by `prio_apply` reporting a claimed thread's priority change. `chp->destroying` is read under it with an acquire load: both destroy paths store it with release before their drains. |
-| 19 | `LOCK_CLASS_SS_REPL` | the sporadic replenishment list (`ss_repl_slock`, `kernel/sched/dispatch.c`): the list `ss_replenish_list`, the earliest due time `ss_replenish_time`, each sporadic thread's replenishment entry, parameters and `org_priority`, and the base priority (`real_priority`) of a sporadic thread | Leaf: nothing is acquired while it is held. Taken by `sched_ss_update` (a blocking, preempted or expired sporadic thread, under this hart's dispatch lock and possibly a sync chain lock, or with none), by `sched_ss_adjust` (the replenishment check of `resched_default`, and of the boot hart's idle loop, with none), by `sched_thread` (a change of priority, parameters or policy) and by `sched_ss_cleanup` (a thread leaving the policy or exiting, with none). Every hold is one list walk, at most one entry per sporadic thread, plus a few field stores. The base and `org_priority` (non-zero while dropped: the priority to go back to) change together in one hold, in a drop, a restore and a `sched_thread` alike, so each of them starts from a finished step of the others: a thread blocked or found out of budget before its restore has been applied is charged and dropped again, and a new priority for a dropped thread goes into `org_priority`, the base staying at the low one (or below it). The thread is brought to the new base after the lock is released, since that takes other locks, and always by a step that reads the base afresh: `thread_prio_update_dpp` (priority store, full fence, base read again), or in a drop made under the dispatch lock, where the PI lock cannot be taken, a store that only lowers, a full fence and one more look, which queues the thread for a recomputation at kernel exit if the base has moved. Each writer of the base fences before it reads the priority, so of two steps that overlap one sees the other and none can leave the loser's value. `sched_ss_adjust` raises `ticker_using` on the thread whose priority it restores and keeps interrupts off (a held nesting depth, as `clock_catch_up` does) until it drops it, so the hart cannot be preempted into `sched_ss_cleanup` meanwhile, and `sched_ss_cleanup` waits for it (before the grace period and again after the last unlink) before freeing the thread's schedinfo; no step reads the schedinfo after it has released the lock, but for a charge under the dispatch lock, which clears `sched_locked` (and in `block_and_ready` starts the next activation) before its hart can report a quiescent state. It unlinks the entry before the grace period, so that a due entry does not keep the clock firing through it, and again after it, when no update that saw the policy can still run, to take one put back meanwhile. An update that puts an entry at the head of the list kicks the boot hart (`timer_kick_boot_clock`), so an idle boot hart recomputes the composite idle deadline (which includes `ss_replenish_time`) instead of sleeping past the new time; a running one checks the time at its next tick, as before. An idle system runs no resched, so on SMP the boot hart, whose timer is armed for that time, makes the due replenishments in its idle loop; on a single hart an entry that comes due while it idles waits for the next resched with a thread on the hart, a tick at the latest. That is accepted: a priority change from the idle loop would swap a READY thread with the active one, the idle thread, so none is made there. Until then the thread keeps its low priority, and one between its two priorities that wakes at the same time runs ahead of it; it gets no more than its budget. A hart whose every busy stretch is shorter than a tick can put the replenishment off for as long as that lasts, and while an entry is overdue its idle timer fires every `TIMER_BACKLOG_DELTA_NS`. The clock handler and the idle deadline read only `ss_replenish_time`, one word that is `SS_REPL_NONE` with the list empty, so they never pair a head with another entry's time. |
+| 19 | `LOCK_CLASS_SS_REPL` | the sporadic replenishment list (`ss_repl_slock`, `kernel/sched/dispatch.c`): the list `ss_replenish_list`, the earliest due time `ss_replenish_time`, each sporadic thread's replenishment entry, parameters and `org_priority`, and the base priority (`real_priority`) of a sporadic thread | Leaf: nothing is acquired while it is held. Taken by `sched_ss_update` (a blocking or preempted sporadic thread, under this hart's dispatch lock and possibly a sync chain lock, or with none; an expired one only from `resched_default` at kernel exit, with none, which the tick asks for while the budget is spent: never from a `ready()` made inside the thread's own kernel call, whose drop would take the PI and dispatch locks under the caller's and could requeue the thread in the middle of a wait transition), by `sched_ss_adjust` (the replenishment check of `resched_default`, and of the boot hart's idle loop, with none), by `sched_thread` (a change of priority, parameters or policy) and by `sched_ss_cleanup` (a thread leaving the policy or exiting, with none). Every hold is one list walk, at most one entry per sporadic thread, plus a few field stores. The base and `org_priority` (non-zero while dropped: the priority to go back to) change together in one hold, in a drop, a restore and a `sched_thread` alike, so each of them starts from a finished step of the others: a thread blocked or found out of budget before its restore has been applied is charged and dropped again, and a new priority for a dropped thread goes into `org_priority`, the base staying at the low one (or below it). The thread is brought to the new base after the lock is released, since that takes other locks, and always by a step that reads the base afresh: `thread_prio_update_dpp` (priority store, full fence, base read again), or in a drop made under the dispatch lock, where the PI lock cannot be taken, a store that only lowers, a full fence and one more look, which queues the thread for a recomputation at kernel exit if the base has moved. Each writer of the base fences before it reads the priority, so of two steps that overlap one sees the other and none can leave the loser's value. `sched_ss_adjust` raises `ticker_using` on the thread whose priority it restores and keeps interrupts off (a held nesting depth, as `clock_catch_up` does) until it drops it, so the hart cannot be preempted into `sched_ss_cleanup` meanwhile, and `sched_ss_cleanup` waits for it (before the grace period and again after the last unlink) before freeing the thread's schedinfo; no step reads the schedinfo after it has released the lock, but for a charge under the dispatch lock, which clears `sched_locked` (and in `block_and_ready` starts the next activation) before its hart can report a quiescent state. It unlinks the entry before the grace period, so that a due entry does not keep the clock firing through it, and again after it, when no update that saw the policy can still run, to take one put back meanwhile. An update that puts an entry at the head of the list kicks the boot hart (`timer_kick_boot_clock`), so an idle boot hart recomputes the composite idle deadline (which includes `ss_replenish_time`) instead of sleeping past the new time; a running one checks the time at its next tick, as before. An idle system runs no resched, so on SMP the boot hart, whose timer is armed for that time, makes the due replenishments in its idle loop; on a single hart an entry that comes due while it idles waits for the next resched with a thread on the hart, a tick at the latest. That is accepted: a priority change from the idle loop would swap a READY thread with the active one, the idle thread, so none is made there. Until then the thread keeps its low priority, and one between its two priorities that wakes at the same time runs ahead of it; it gets no more than its budget. A hart whose every busy stretch is shorter than a tick can put the replenishment off for as long as that lasts, and while an entry is overdue its idle timer fires every `TIMER_BACKLOG_DELTA_NS`. The clock handler and the idle deadline read only `ss_replenish_time`, one word that is `SS_REPL_NONE` with the list empty, so they never pair a head with another entry's time. Two scheduling changes of one thread do not overlap: see [Scheduling claim](#scheduling-claim). `ready_default` does not check the active thread's budget on any build. |
 | 20 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
 
 `CONFIG_LOCK_DEBUG` records nested acquisitions and rejects rank cycles.  It is
@@ -235,34 +235,98 @@ the slot and drops through `connect_client_drop()`.  The slot belongs to the
 detaching thread meanwhile (`thread_t.detach_cop`): a call restarted at a
 checkpoint goes on with it, another detach of the coid fails with `EINVAL`, and
 a thread killed or cancelled first finishes the detach on its way out of the
-call (`connect_detach_complete`).  Because every sender is counted before it
-is visible, the party that sees the last drop is unique: the detaching client, or
-the reply-side drop of the last blocked sender.  A sender that looked the
-connection up before the last fd was closed either wins the race (its reference
-makes the client's drop not the last) or loses it and fails with `EBADF`.  A
-read, write or event delivery forwarded to the remote IPC service takes its
-reference the same way (`remote_ipc_send`) and fails with `ESRCH` instead.  It
-first waits out `WAIT_PENDING` on the virtual thread: a hand-off to a waiting
-receiver readies the receiver before the send names its connection.  A reply,
-an error and a channel destroy end a virtual thread's send under its channel's
-lock, where `force_ready()` ends it too, so only one of them does; a reply that
-lost fails with `ESRCH`.  Every
-client-side last drop clears `cop->process` (a release store) before any notice:
-an fd close, a send that did not block, and the drop of a sender's reference
-when process exit kills it all go through `connect_client_drop()`.  Only a drop
-that frees the connection itself (its channel already destroyed, so nothing can
-look it up) keeps the client, for the limits the free returns it to.
-The reply side's last drop (`connect_detach`) clears it before a notice, or
-unpublishes and frees the connection.  The client process can be
-freed once its last reference is gone, so a connection that outlives it names
-no client: `lookup_rcvid`, `ConnectClientInfo` and `MsgKeyData` on its scoid or
-rcvid fail with `ESRCH` instead of reading the freed process.  The last drop of
-a `CHF_DISCONNECT` connection then sends the disconnect notice, after which the
-server's `ConnectDetach` of its scoid frees the soul; the clear is ordered
-before the notice is queued, so a server that has the notice finds the scoid
-naming no client.  A connection whose channel is already destroyed is freed by
-the dropping client.  Any other last client drop leaves the soul to channel
-destroy or process exit.
+call (`connect_detach_complete`), with the same checkpoints: a pending
+preemption stops it in its special return, which goes on from there when the
+thread runs again.  A checkpoint of either also gives way to a reschedule
+posted on the thread (`RESCHED_POSTED`), which is how a wake of a
+higher-priority thread on its hart, one of its own wakes included, asks for the
+hart; the special return marks the thread (`RTMUX_ITF_SPECRET_YIELD`), and the
+kernel exit takes it before it calls the special return again.  A
+thread a debugger moves out of the call keeps the coid hidden until its next
+`ConnectDetach` (which finishes the old one first, with checkpoints), its kill
+or cancel, or its exit; an exit that has stamped such a thread dead finishes it
+with no checkpoint, one walk of the threads (and of the virtual threads, for a
+network connection) per thread so moved.  Each wake of a sibling names the
+wait it looked at the same way as the drain below (`force_ready_wait`).  A
+reply wait on a channel created with `CHF_UNBLOCK` is not ended by the detach:
+the server gets an unblock pulse and the wait ends when it answers, as for any
+other unblock of such a wait.  The last step of a network
+connection's detach by the remote IPC service, which ends the reply waits of
+the server's threads on it and then tells the service, has the same
+checkpoints: one that stops records the server thread it is at and the lowest
+priority ended so far, and drops its pin on the service channel; the run that
+goes on looks the service and the connection's channel up again, and the
+service is told once the walk is whole.  Every run goes on only with the service
+registration the connection was attached under (`remote_ipc.gen`, recorded at
+the attach in `un.remote.sgen` under `vthread_slock`): a service destroyed and
+registered again since, before the detach or during one of its stops, is told
+nothing of the old one's connection, whose destroy drains its own queue.  Such a
+connection carries nothing to the new service either (`remote_ipc_current`,
+under `vthread_slock`): the service's send on it for a virtual thread and a
+forward from its server fail with `EREMOTE`, so no reply wait for it can reach a
+queue that its detach no longer drains.  Before the walk the detach closes
+forwarding on the connection under the service channel's lock
+(`connect_t.net_detached`), the lock a forward queues its reply wait under
+(`remote_ipc_send_on`): a forward queued before is visible to the walk, and one
+queued after ends its own wait with `ESRCH` and does not tell the service.  A
+forward publishes its reply wait under `WAIT_PENDING`, set with a fence before
+the state, as a local send does, so a wake that reads the wait before it is
+queued waits for the queue instead of unlinking a thread not yet linked.  Each
+server thread's wake names the wait it looked at by the thread's wake count,
+read before its state and connection (`force_ready_wait`), so a wait a reply or
+a timeout ended meanwhile is not followed into the next one.  Because every
+sender is counted before it is visible, the party that sees the last drop is
+unique: the detaching client, or the reply-side drop of the last blocked sender.
+A sender that looked the connection up before the last fd was closed either wins
+the race (its reference makes the client's drop not the last) or loses it and
+fails with `EBADF`.  A send that looked the coid up before a detach hid it, and
+is published only once the detach's wakes have passed it, ends itself with
+`EBADF`: its lookup leaves the coid in `thread_t.send_coid` under the
+`vec_slock` the detach hides the slot under, the detach's wakes mark it there,
+and the send takes it back with an exchange after the fence that follows its
+publication, so either the send sees the mark or the wakes see the sender
+(`send_detach_recheck`).  The wakes read the mark and then take an acquire
+fence, their compare-and-swap acquires also when it fails, and a lookup stores
+the mark with a release: what they read is the exchange or a later lookup's
+mark, both after the publication, so their loads of the thread's state that
+follow see it.  The wake count that names the wait is read with an acquire after
+the mark and before the state, so it is never older than the wait the mark
+shows.  The send's own wake treats a `CHF_UNBLOCK` reply wait the same way.  A
+coid detached and attached again meanwhile, to the same connection or another,
+does not let the send stand: it was made on the attach that is gone.  A virtual
+thread's send on a network connection is ended the same way, by taking it out of
+the virtual thread vector as the detach's own loop does (`detach_vthread_end`).
+Both go by the coid the service sent on, which the send records in the virtual
+thread (`un.remote.coid`), not by the remote thread's coid in the description
+the service passes (`_vtid_info.coid`).  A virtual thread has no wake count, so
+the recheck names the send by the identity it records (`un.remote.send_gen`, the
+`req_gen` of the service's call): a later send for the same virtual thread is
+left alone.  The detach's wakes also end a receive on a global connection's
+coid, which has no recheck; no receive blocks there today (`ksys_msg_receivev`
+refuses an id that is not a channel with `ESRCH` and a global channel with
+`ENOSYS`), and one that did would have the same window.  A read, write or event
+delivery forwarded to the remote IPC service takes its reference the same way
+(`remote_ipc_send`) and fails with `ESRCH` instead.  It first waits out
+`WAIT_PENDING` on the virtual thread: a hand-off to a waiting receiver readies
+the receiver before the send names its connection.  A reply, an error and a
+channel destroy end a virtual thread's send under its channel's lock, where
+`force_ready()` ends it too, so only one of them does; a reply that lost fails
+with `ESRCH`.  Every client-side last drop clears `cop->process` (a release
+store) before any notice: an fd close, a send that did not block, and the drop
+of a sender's reference when process exit kills it all go through
+`connect_client_drop()`.  Only a drop that frees the connection itself (its
+channel already destroyed, so nothing can look it up) keeps the client, for the
+limits the free returns it to.  The reply side's last drop (`connect_detach`)
+clears it before a notice, or unpublishes and frees the connection.  The client
+process can be freed once its last reference is gone, so a connection that
+outlives it names no client: `lookup_rcvid`, `ConnectClientInfo` and
+`MsgKeyData` on its scoid or rcvid fail with `ESRCH` instead of reading the
+freed process.  The last drop of a `CHF_DISCONNECT` connection then sends the
+disconnect notice, after which the server's `ConnectDetach` of its scoid frees
+the soul; the clear is ordered before the notice is queued, so a server that has
+the notice finds the scoid naming no client.  A connection whose channel is
+already destroyed is freed by the dropping client.  Any other last client drop
+leaves the soul to channel destroy or process exit.
 
 ### Who frees a server connection
 
@@ -444,18 +508,26 @@ fence added 1.93 to 2.07 ns per iteration in the instruction-clock model (shift
 host scheduling noise, including a negative paired delta. Hardware latency
 requires a board measurement.
 
-The priority settle and the chain walk do not run here. When the departure
+The priority settle and the chain walk do not run here.  When the departure
 ended a loan, `force_ready` only queues the server on its hart's list, unless a
 hart's list already holds it (`thread_prio_defer_settle`, under the leaf lock
-`LOCK_CLASS_PRIO_DEFER`); `kernel_exit` on the hart holding it settles that
-list before the hart resumes or idles, in thread context, and follows the chain a blocked server
-waits in. An interrupt taken in the idle loop's wake window returns to the idle
-loop without passing `kernel_exit`, so on SMP the idle loop settles the list
-too, with interrupts off, before its final re-pick and `wfi`
-(`idle_settle_deferred`). The loan-end store precedes the list lock's release
+`LOCK_CLASS_PRIO_DEFER`); `kernel_exit` on the hart holding it settles that list
+before the hart resumes or idles, in thread context, and follows the chain a
+blocked server waits in.  A server woken while its settle is still queued, or
+popped and not yet made (`prio_defer_owed` counts both until the settle ends),
+is marked by the wake (`thread_note_wakeup` sets `RTMUX_ATF_PRIO_SETTLE`), and
+its own `kernel_exit` takes it off the list, in constant time through the link
+that points at it (`prio_defer_pprev`), and recomputes its priority
+(`thread_prio_settle_own`), so it does not return to user mode at the priority
+of the departed loan while the hart holding the list is still busy.  A departure
+not ordered before the wake is settled by the hart that queued it, as before.
+An interrupt taken in the idle loop's wake window returns to the idle loop
+without passing `kernel_exit`, so on SMP the idle loop settles the list too,
+with interrupts off, before its final re-pick and `wfi`
+(`idle_settle_deferred`).  The loan-end store precedes the list lock's release
 and the settle pops under the same lock, so it reads the store; a departure that
 finds the server already queued adds nothing because the settle has not popped
-it. `thread_destroy` takes a queued server off the list after the RCU drain and
+it.  `thread_destroy` takes a queued server off the list after the RCU drain and
 before the pin wait, so no entry outlives its thread and a settle in progress
 holds a pin the destroy waits out.
 
@@ -787,6 +859,30 @@ change).  The wakeup stores `dpp` before it publishes READY
 linked on the queue locked.  A priority change that took the thread off its old
 queue in that window wrote through NULL links.  The case `priority change while a
 wakeup moves the thread` of `tests/userland/sync.c` holds both sides there.
+Every path that acts on a READY thread it does not itself hold takes the queue
+this way: a priority change, a move within a level (`SchedSet` ADJTOHEAD and
+ADJTOTAIL, and the head move after a lowering SETPRIO,
+`dispatch_move_in_level`), and `unready()` of a thread that is not running
+(a stop, a teardown).  `idle_pick_thread` takes threads only off queues; there
+is no scan for a READY thread on none.
+
+A thread that `select_thread` took off a queue (its own hart's, or stolen) and
+that the caller will not run is put back (`dispatch_requeue_head`): lowering
+the running thread in `adjust_priority` takes the best thread at the new
+priority, and the one it took may rank below that (the local scan goes by the
+list a thread is on, not its priority).  A priority change cannot land in the
+steal's window: every one runs under `sync_pi_slock`, which the lowering holds
+across `select_thread`.
+
+A wakeup reads the priority it queues the thread at only after it has stored
+READY (`ready_queue_prio`, a full fence between).  A priority change that finds
+the thread waiting stores the priority, fences, and looks at the state and
+`dpp` again (`reprio_missed_wake`); if either moved it goes round, under the
+lock of the queue the thread is on now.  One of the two loads sees the other's
+store, so the thread is never left on the list of a priority it no longer has.
+The cases `move within a level of a thread a steal takes`, `stop while a wakeup
+moves the thread` and `priority raise while the thread is being readied` hold
+each window.
 
 | RTMux state/policy | Linux-familiar analogue | Notes |
 | --- | --- | --- |
@@ -795,6 +891,52 @@ wakeup moves the thread` of `tests/userland/sync.c` holds both sides there.
 | `STATE_NANOSLEEP` | timed interruptible sleep analogue | Timeout path must preserve bridge-bit and scheduler ordering. |
 | `SCHED_FIFO`, `SCHED_RR`, `SCHED_OTHER`, `SCHED_SPORADIC` | POSIX scheduler policies | Names are already POSIX; RTMux policy enums stay unchanged. |
 | `pc_curthread` (current thread) | `rq->curr`, `p->on_cpu` | A thread is current on at most one hart. Only the owning hart writes its slot, through `set_active_thread`. A thread becomes current from `STATE_READY` only by being unlinked from a dispatch queue under that queue's `LOCK_CLASS_SCHED` lock, or from a wait state when its waker hands it the waker's own hart (`block_and_ready`). A hart that queues its current thread READY (`resched`, `yield`, `adjust_priority`) switches away from it before it drops that lock. A wait has one waker: it claims the wait under the wait's own lock (a receiver: by unlinking it from the channel's receive queue under `chp->lock`; `force_ready` leaves an unlinked receiver to the claimer) and readies the thread once. `ready()` first waits until the thread's hart has switched away from it, and ignores a thread that is current and runnable; a past-deadline timeout armed by `block()` is delivered after the switch. `CONFIG_DEBUG_DISPATCH_OWNER` crashes on a second claim of a current thread or on queueing one. |
+
+### Scheduling claim
+
+Two scheduling changes of one thread do not overlap: `sched_thread` holds the
+thread's `sched_setting` claim, so a change cannot free or overwrite (as a
+round-robin time slice over the union) the sporadic data another one is
+installing or writing, and `thread_destroy` closes it for good
+(`sched_set_final`) before its sporadic cleanup, on every path a thread dies by
+(a thread that process exit stamped dead included) and before it clears the
+schedinfo union, so a later change (from a caller that pinned the thread) fails
+with `ESRCH` instead of giving the dying thread sporadic data again; the pass
+that closes the claim owns the cleanup.
+
+A change can wait a grace period while it holds the claim, so a second one waits
+with interrupts on and reports a quiescent state (`rcu_sched_quiescent`) on each
+turn of its wait, which keeps the first one's grace period from waiting for it;
+an interrupt it takes ends before its next report.  A waiting change looks at
+its hart after every failed take, on each turn of its wait and once more when it
+has taken the claim after a wait: as soon as the hart has a thread to switch to
+(`NEED_PREEMPT`, a reschedule or timeslice flag) it reports a quiescent state,
+hands back a claim it took and gives the hart up with nothing changed yet, so a
+thread woken there does not wait out the holder's grace period.  A `SchedSet`
+restarts the call from its entry; the creation's special return
+(`thread_specret`, an explicit policy) leaves its work pending
+(`args.wa.sched_pending`, `RTMUX_ITF_SPECRET_YIELD`), `kernel_exit` takes the
+posted reschedule before it runs the special return again, and that goes on at
+the policy.
+
+`thread_destroy` cannot give way: past its point of no return the thread is dead
+and nothing calls the destroy again.  One atomic step sets `SCHED_SET_CLOSED`,
+which refuses every later take with `ESRCH`, so only a holder of that moment can
+be left, and the destroy waits for it no longer than `SCHED_SET_CLOSE_WAIT_NS`
+(1 ms, the reap's own grace-period budget), and not past a preemption or a
+reschedule posted on the destroying hart: the holder's change may
+wait a grace period, during which the destroying hart would run nothing else.  A holder still
+there is handed the rest (`SCHED_SET_HANDED`; of the hand-over and the holder's
+release, the one that comes second sees the other, so exactly one of them cleans
+up): its release does the sporadic cleanup and clears the schedinfo while it
+still pins the thread, and the destroy goes on without them and leaves the free
+to `thread_reap_poll`, which waits for that pin.  Two reaps still wait for the
+pin in place: the instrumented reap, which waits out its whole grace period for
+its statistics, and one with timers disabled (`kopt.disable_timer`), where no
+later poll may come.  The handed cleanup waits a grace period of its own, which
+needs the destroying hart too, so that wait (`tthread_wait_unpinned`) takes
+interrupts and reports `rcu_sched_quiescent` each pass, as `sched_set_final`
+does; it lasts the rest of that one change, its grace period included.
 
 ## Turnstile Prerequisite
 

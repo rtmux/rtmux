@@ -21,7 +21,13 @@ static unsigned radix_value(char c)
     return 37;
 }
 
-paddr_t strtopaddr(const char *nptr, char **endptr, int base)
+/* strtopaddr, and *overflow set if the number does not fit (the value is then
+ * the largest), else cleared.
+ */
+paddr_t strtopaddr_checked(const char *nptr,
+                           char **endptr,
+                           int base,
+                           bool *overflow)
 {
     const char *p;
     const char *startp;
@@ -45,6 +51,7 @@ paddr_t strtopaddr(const char *nptr, char **endptr, int base)
     }
     startp = p;
     value = 0;
+    *overflow = false;
     for (;;) {
         digit = radix_value(*p);
         if (digit >= (unsigned) base)
@@ -53,9 +60,10 @@ paddr_t strtopaddr(const char *nptr, char **endptr, int base)
         /* Saturate rather than wrap, as libc's strtoul does: a number too large
          * for the type must not come back as a small one.
          */
-        if (value > ((paddr_t) -1 - digit) / (unsigned) base)
+        if (*overflow || value > ((paddr_t) -1 - digit) / (unsigned) base) {
             value = (paddr_t) -1;
-        else
+            *overflow = true;
+        } else
             value = value * (unsigned) base + digit;
         ++p;
     }
@@ -64,6 +72,13 @@ paddr_t strtopaddr(const char *nptr, char **endptr, int base)
     if (endptr)
         *endptr = (char *) p;
     return value;
+}
+
+paddr_t strtopaddr(const char *nptr, char **endptr, int base)
+{
+    bool overflow;
+
+    return strtopaddr_checked(nptr, endptr, base, &overflow);
 }
 
 unsigned long strtoul(const char *nptr, char **endptr, int base)

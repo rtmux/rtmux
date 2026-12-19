@@ -271,7 +271,8 @@ extern int mm_map_xfer(process_t *actprp,
                        iov_t *niov,
                        iov_t *uva,
                        int *pnparts,
-                       unsigned flags);
+                       unsigned flags,
+                       uint32_t *pmarked);
 extern void proc_threads_destroyed(process_t *prp, struct sigevent *evp);
 
 void init_vm_ops(void)

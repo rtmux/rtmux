@@ -150,8 +150,15 @@
 
 /* SITE_STATUS(site): 1 once that injection was taken. SITE_RELEASE(site) ends
  * its stall early.
+ *
+ * Two kinds of release report: an INJECT_SITE_*_RELEASED selector of a site
+ * says a release was seen by the end of its last hold, whatever ended the hold;
+ * SITE_STATUS(site, INJECT_STATUS_RELEASE_ENDED) says the last hold since the
+ * arm ended on a release made while it held rather than on its time or
+ * otherwise (1 or 0), for any stall site.
  */
 #define INJECT_OP_SITE_STATUS 20
+#define INJECT_STATUS_RELEASE_ENDED 1
 #define INJECT_OP_SITE_RELEASE 21
 #define INJECT_OP_STALL_SYNC_WAKER 22
 #define INJECT_OP_SYNC_WAKE_CLAIMS 23
@@ -222,8 +229,9 @@ enum {
  */
 #define INJECT_OP_INTR_SELECT_SEEN 32
 
-/* STALL_READY(pid, tid << 32 | ms): thread tid's next wakeup stalls ms at the
- * start of ready(), after the wait is claimed.
+/* STALL_READY(pid, tid << 32 | ms): thread tid's next wakeup stalls at the
+ * start of ready(), after the wait is claimed, until the site is released or ms
+ * milliseconds pass. SITE_STATUS(STALL_READY, INJECT_STATUS_RELEASE_ENDED).
  */
 #define INJECT_OP_STALL_READY 36
 
@@ -255,9 +263,21 @@ enum {
 /* SCHED_STATS(what, mask): 0 remote dispatch locks a steal scan took on an
  * empty queue; 1 thread_as_slock takes by thread_set_as_prp; 2 and 3 remote
  * locks taken without stealing by select_thread (2) or the idle loop (3) on the
- * CPUs in mask (0: all). Counts are mod 2^31.
+ * CPUs in mask (0: all); 4 scheduling changes that waited for another one of
+ * the same thread (sched_thread). Counts are mod 2^31. 5: 1 if the last change
+ * that waited was of the thread mask names (pid << 32 | tid, the tid as user
+ * space numbers it), else 0. 6: wakeups an interrupt made while its hart ran a
+ * sporadic thread whose budget was spent and not yet dropped
+ * (inject_note_spent_wake), mod 2^31; reset to 0 after the read if mask is 1.
+ * 7: reaps that waited in place for a pin held by the change their destroy
+ * handed the sporadic cleanup (inject_note_handed_pin_wait), reset the same
+ * way.
  */
 #define INJECT_OP_SCHED_STATS 42
+#define INJECT_SCHED_SET_WAITS 4U        /* changes that waited */
+#define INJECT_SCHED_SET_WAITED 5U       /* the last was of this thread */
+#define INJECT_SCHED_SPENT_WAKES 6U      /* wakeups on a spent budget */
+#define INJECT_SCHED_HANDED_PIN_WAITS 7U /* reaps that waited for a pin */
 
 /* STALL_CANCEL(pid, ms): the next cross-thread cancel in pid stalls ms after
  * reading the wait as cancelable and before posting.
@@ -759,6 +779,56 @@ enum {
 #define INJECT_OP_STALL_DETACH_PREEMPT 257
 #define INJECT_OP_STALL_DETACH_WOKE 258
 
+/* STALL_SCHED_SET(pid, tid << 32 | ms): the next scheduling change of thread
+ * tid (as pthread_t) of pid that makes it sporadic holds the changing hart once
+ * it has the thread's sporadic data in hand and before it writes the new
+ * parameters there, until the site is released or ms milliseconds pass.
+ */
+#define INJECT_OP_STALL_SCHED_SET 259
+
+/* STALL_PRIO_SETTLE(pid, tid << 32 | ms): the next deferred priority settle of
+ * thread tid (as pthread_t) of pid, made by the hart it was queued on
+ * (thread_prio_run_deferred), holds that hart once it has taken the thread off
+ * its list and before it recomputes the thread's priority, until the site is
+ * released or ms milliseconds pass. An arm first waits for a hold of the
+ * previous arm to end, or fails with EBUSY, so a hold of an earlier arm reports
+ * nothing to a later one. SITE_STATUS(STALL_PRIO_SETTLE,
+ * INJECT_STATUS_RELEASE_ENDED).
+ */
+#define INJECT_OP_STALL_PRIO_SETTLE 260
+
+/* STALL_SCHED_SET_FREE(pid, tid << 32 | ms): the next scheduling change of
+ * thread tid (as pthread_t) of pid that waited for another one and has seen the
+ * claim free holds its hart before it tries to take the claim again
+ * (sched_set_claim), until the site is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_SCHED_SET_FREE_YIELD) is 0 until the hold has seen
+ * that hart with a thread queued above the waiting thread and a reschedule
+ * posted for it (a wake there, a reschedule or the end of a timeslice), then
+ * the hart + 1 | the waiting thread's tid (as pthread_t) << 8.
+ * SITE_STATUS(STALL_SCHED_SET_FREE, INJECT_STATUS_RELEASE_ENDED).
+ */
+#define INJECT_OP_STALL_SCHED_SET_FREE 261
+
+/* STALL_REMOTE_FORWARD(pid, ms): pid's next operation forwarded to the remote
+ * IPC service holds before it publishes its reply wait, until the site is
+ * released or ms milliseconds pass.
+ */
+#define INJECT_OP_STALL_REMOTE_FORWARD 262
+
+/* STALL_PAGE_REFRESH(pid, ms): the next page refresh made for pid holds with
+ * the write access of the page's entries taken, before it looks at them again
+ * and merges, until the site is released or ms milliseconds pass, answering TLB
+ * flushes meanwhile.
+ */
+#define INJECT_OP_STALL_PAGE_REFRESH 263
+
+/* STALL_XFER_STORE(pid, ms): the next transfer step that writes a tracked page
+ * of pid holds once it has translated the page and marked its step, before it
+ * copies, until the site is released or ms milliseconds pass, answering TLB
+ * flushes meanwhile.
+ */
+#define INJECT_OP_STALL_XFER_STORE 264
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -826,8 +896,14 @@ enum inject_site {
     STALL_NOTIFY_STATUS,
     STALL_SS_DROP,
     STALL_SS_RESTORE,
+    STALL_SCHED_SET_FREE,
     STALL_REPRIO_LOCK,
     STALL_READY_LINK,
+    STALL_SCHED_SET,
+    STALL_PRIO_SETTLE,
+    STALL_REMOTE_FORWARD,
+    STALL_PAGE_REFRESH,
+    STALL_XFER_STORE,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -852,7 +928,8 @@ enum inject_site {
     INJECT_SITE_SEEN_READY_DONE,
     INJECT_SITE_NOTIFY_STATUS_RELEASED,
     INJECT_SITE_SS_DROP_DONE,
-    INJECT_SITE_SS_RESTORE_DONE
+    INJECT_SITE_SS_RESTORE_DONE,
+    INJECT_SITE_SCHED_SET_FREE_YIELD
 };
 
 #define INJECT_SPIN_MAX_MS 10000

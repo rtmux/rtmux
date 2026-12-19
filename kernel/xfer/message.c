@@ -7,6 +7,7 @@
 
 #include <unistd.h>
 #include <core/globals.h>
+#include <page-refresh.h>
 
 #define XFER_CHUNKSIZE 4096
 
@@ -51,6 +52,22 @@ static int xfer_entry(const iov_t *e,
     return 0;
 }
 
+/* Break the mark of the page w->dst maps, if mm_map_xfer noted one there, just
+ * before the walk's first byte into it: PTE_W only, which fails the refresh,
+ * and the record of the bytes copied gives PTE_D (mm_xfer_stored). A part the
+ * walk does not reach is left marked, so its page takes the refresh.
+ */
+static void xfer_break_marked(struct xfer_walk *w)
+{
+    ptrdiff_t i = w->dst - w->dfirst;
+
+    if (i < 0 || i >= XFER_MARKED_MAX || !(w->dmarked & (1u << i)))
+        return;
+    w->dmarked &= ~(1u << i);
+    mm_refresh_break(w->dprp, (uintptr_t) GETIOVBASE(&w->duva[i]) + w->doff,
+                     PTE_W);
+}
+
 /* Move data until a vector runs out or a bounded walk's step is done. On a
  * fault in_copy says whether a copy or an entry read stopped; on XFER_YIELD w
  * holds the resume position and msglen the bytes moved.
@@ -74,6 +91,15 @@ static int xferiov_walk(thread_t *sthp, struct xfer_walk *w)
         n = min_size(dtot - w->doff, stot - w->soff);
         if (sp)
             n = min_size(n, XFER_STEP_BYTES - sp->bytes);
+
+        /* One byte of the source is read before a break, with in_copy still
+         * clear: a source that faults there stops the walk as an entry read,
+         * which marks no byte, before the page loses its mark.
+         */
+        if (w->dmarked && n) {
+            (void) *(volatile const char *) (sbase + w->soff);
+            xfer_break_marked(w);
+        }
         w->in_copy = true;
         __atomic_signal_fence(__ATOMIC_SEQ_CST); /* a fault must find it set */
         xfer_cpy(sthp, dbase + w->doff, sbase + w->soff, n);

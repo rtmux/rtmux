@@ -88,6 +88,45 @@ int kernel_page_merge(paddr_t paddr,
                       const void *new,
                       size_t len,
                       size_t *merged);
+
+/* The most tracked mappings of one page a refresh takes write access from: one
+ * TLB shootdown each (kernel/mm/page-refresh.c). A page with more is left as it
+ * is, and msync() fails with EAGAIN; so is a growth over it.
+ */
+#define PAGE_REFRESH_ALIAS_MAX 16
+
+/* One tracked mapping of a page to refresh: the process and the user address of
+ * the page in it.
+ */
+struct kpage_refresh_alias {
+    pid_t pid;
+    uintptr_t va;
+};
+
+/* The arguments of KPAGE_REFRESH (kernel/mm/page-refresh.c): paddr and len are
+ * bytes within one page; base is what roottask read them as, and new what they
+ * are to become (both in roottask's address space; new NULL means zeros). The
+ * call merges as KPAGE_MERGE does (page-merge.h), after taking the write access
+ * from the page's entries in the alias mappings, and gives it back before it
+ * returns. merged is set to how many of the bytes have the new value.
+ */
+struct kcall_args_kpage_refresh {
+    paddr_t paddr;
+    const uint8_t *base;
+    const uint8_t *new;
+    size_t len;
+    const struct kpage_refresh_alias *alias;
+    unsigned nalias;
+    size_t merged;
+};
+
+int kernel_page_refresh(paddr_t paddr,
+                        const void *base,
+                        const void *new,
+                        size_t len,
+                        const struct kpage_refresh_alias *alias,
+                        unsigned nalias,
+                        size_t *merged);
 int kernel_icache_sync_all(address_t *adp);
 struct _thread_local_storage *thread_tls(struct _thread_local_storage *tls,
                                          uintptr_t stackaddr,

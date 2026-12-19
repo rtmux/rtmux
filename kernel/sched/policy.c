@@ -264,7 +264,18 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
             goto out;
         }
         prp->process_priority = (uint8_t) param.sched_priority;
+    } else if ((status = sched_set_claim(thp, act)) != EOK) {
+        /* ESRCH: thread_destroy is past its scheduling cleanup. EAGAIN: another
+         * change holds the claim and this hart has a thread to run; nothing is
+         * changed yet, so the call runs again once it has.
+         */
+        if (status == EAGAIN) {
+            KCALL_RESTART(act);
+            status = ENOERROR;
+        }
+        goto out;
     } else if (sched_set_noop_status(thp, kap->policy, &param, &status)) {
+        sched_set_release(thp);
         if (status != EOK)
             goto out;
     } else {
@@ -276,6 +287,7 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
         if (self)
             ITF_SET(act, RTMUX_ITF_DEFER_DISPLACE);
         status = sched_thread(thp, kap->policy, &param);
+        sched_set_release(thp);
 
         /* A SchedSet that changed the parameters does not leave the thread at
          * the priority of a send that is no longer queued. Only after the

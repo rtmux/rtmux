@@ -12,7 +12,8 @@
 #include "as.h"          /* address_t, pagetable_t, pte_t, paddr_t */
 #include <limits.h>      /* INT_MAX */
 #include <sv39-lookup.h> /* cpu_pte_lookup, sv39_leaf_paddr, PGSIZE */
-#include <unistd.h>      /* iov_t, GETIOVBASE / GETIOVLEN / SETIOV */
+#include <page-refresh.h>
+#include <unistd.h> /* iov_t, GETIOVBASE / GETIOVLEN / SETIOV */
 
 #ifndef MAPADDR_FLAGS_SYSPRP
 #define MAPADDR_FLAGS_SYSPRP 0x2
@@ -126,7 +127,13 @@ static bool entry_in_bound(const iov_t *e, unsigned flags, uintptr_t bound)
  * *poff and *pnparts are updated to the progress made. uva (may be NULL)
  * receives each entry's user range for mm_xfer_stored, or its kernel address
  * when it has no mark to set. Flags: SYSPRP bypasses bounds, IOVKERNEL skips
- * translating the IOV array, WRITE fails on a page without PTE_W.
+ * translating the IOV array, WRITE fails on a page without PTE_W but for one
+ * whose access a page refresh holds: that one is mapped as one part within the
+ * page, with bit i of *pmarked set for part i, and the caller breaks the mark
+ * just before it copies into the part (xferiov_walk), so that a page it does
+ * not reach keeps the mark and the refresh its merge. A WRITE that reaches a
+ * tracked page marks the hart's step first (xfer_write_step_begin), which the
+ * caller ends after mm_xfer_stored. pmarked and uva are needed with WRITE.
  * Return value: bytes mapped, 0 if exhausted, -1 on error.
  */
 int mm_map_xfer(process_t *actprp,
@@ -137,7 +144,8 @@ int mm_map_xfer(process_t *actprp,
                 iov_t *niov,
                 iov_t *uva,
                 int *pnparts,
-                unsigned flags)
+                unsigned flags,
+                uint32_t *pmarked)
 {
     address_t *adp;
     pagetable_t pgdir;
@@ -151,6 +159,7 @@ int mm_map_xfer(process_t *actprp,
     uintptr_t cache_va = (uintptr_t) -1;
     paddr_t cache_pa = 0;
     bool xlate_iov;
+    bool step_marked = false;
 
     /* A stepped call maps one step of work, returning XFER_MAP_YIELD with the
      * position updated when a skip or empty entries use it up.
@@ -161,6 +170,8 @@ int mm_map_xfer(process_t *actprp,
 
     (void) actprp;
 
+    if (pmarked)
+        *pmarked = 0;
     if (!prp || !(adp = prp->memory))
         return -1;
     pgdir =
@@ -238,14 +249,33 @@ int mm_map_xfer(process_t *actprp,
             pte_t te;
             paddr_t pa = sv39_va_to_pa(pgdir, addr, &contig, &te);
 
+            /* The step is marked before the entry is read again: a refresh that
+             * takes the access after this read waits for the step.
+             */
+            if (pa != (paddr_t) -1 && (flags & MAPADDR_FLAGS_WRITE) &&
+                (te & PTE_SW_TRK) && !step_marked) {
+                xfer_write_step_begin();
+                step_marked = true;
+                pa = sv39_va_to_pa(pgdir, addr, &contig, &te);
+            }
             if (pa == (paddr_t) -1)
                 return -1;
 
             /* A write never lands in a page a store would fault on: a read-only
-             * or copy-pending page is shared with others.
+             * or copy-pending page is shared with others. One whose access a
+             * page refresh holds is writable, but only once the copy breaks the
+             * mark, as it reaches the part (xferiov_walk): the part ends at the
+             * page's end, so one break covers it.
              */
-            if ((flags & MAPADDR_FLAGS_WRITE) && !(te & PTE_W))
-                return -1;
+            if ((flags & MAPADDR_FLAGS_WRITE) && !(te & PTE_W)) {
+                if (!(te & PTE_SW_WP) || !pmarked || !uva ||
+                    nparts >= XFER_MARKED_MAX)
+                    return -1;
+                *pmarked |= 1u << nparts;
+                atomic_fetch_add_explicit(&page_refresh_xfer_marked, 1,
+                                          memory_order_relaxed);
+                contig = PGSIZE - (addr & (PGSIZE - 1));
+            }
             kva = (uintptr_t) pa + KERNEL_VIRT_BASE;
             mark = (te & PTE_SW_TRK) ? addr : kva; /* only a tracked page */
             if (contig < size)
@@ -317,6 +347,9 @@ static void xfer_stored_locked(process_t *prp,
             pte_t *pte = sv39_track_slot(pgdir, va, &e);
             const pte_t want = PTE_V | PTE_U | PTE_SW_TRK;
 
+            if (pte && (e & PTE_SW_WP) && (e & want) == want &&
+                PTE2PA(e) == pa + (va - first))
+                e = page_refresh_break(pte, PTE_W | PTE_D);
             while (pte && (e & want) == want &&
                    PTE2PA(e) == pa + (va - first) && !(e & PTE_D) &&
                    !__atomic_compare_exchange_n(pte, &e, e | PTE_D, 0,
@@ -341,10 +374,12 @@ static void xfer_stored_locked(process_t *prp,
  * tables. Tracked pages are 4 KiB and a step names at most XFER_IOV_NUM (32)
  * entries, so the lock covers at most 32 walks and compare-and-swaps.
  *
- * A store into a page being unmapped has no defined outcome. MS_INVALIDATE can
- * lose a store with no fault: it drops a clean page, and a read() whose copy
- * has landed but whose mark has not is one; the drop is not ordered with the
- * mark.
+ * A store into a page being unmapped has no defined outcome. The debug arm that
+ * has MS_INVALIDATE drop the clean pages (PGRP_DEBUG_MSYNC_DISCARD) can lose a
+ * store with no fault: a read() whose copy has landed but whose mark has not is
+ * one, as the drop is not ordered with the mark. A refresh in place waits for
+ * the step that makes both (page-refresh.h). An entry whose access a refresh
+ * holds takes PTE_W back with its PTE_D, which breaks the refresh.
  */
 void mm_xfer_stored(process_t *prp,
                     const iov_t *uva,

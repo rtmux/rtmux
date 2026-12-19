@@ -665,6 +665,7 @@ if ! awk '
     in_set && /rcu_read_unlock\(&tthread_rcu\);/ && saw_copyin {
         saw_pinned_unlock = NR
     }
+    in_set && /sched_set_claim\(thp, act\)/ { saw_claim = NR }
     in_set && /sched_thread\(thp, kap->policy, &param\)/ { saw_sched = NR }
     in_set && /tthread_unpin\(thp\)/ { saw_unpin = NR }
     in_set && /process_unpin\(prp\)/ { saw_prp_unpin = NR }
@@ -681,7 +682,7 @@ if ! awk '
                saw_thp_lock && saw_initial_vec &&
                saw_initial_unlock && saw_copyin && saw_priority_copy &&
                saw_priority_source && saw_priority_size && saw_prp_pin &&
-               saw_pinned_vec && saw_pin && saw_pinned_unlock && saw_sched &&
+               saw_pinned_vec && saw_pin && saw_pinned_unlock && saw_claim && saw_sched &&
                saw_unpin && saw_prp_unpin &&
                saw_self < saw_denied && saw_denied < saw_thp_lock && saw_thp_lock < saw_initial_vec &&
                saw_initial_vec < saw_initial_unlock &&
@@ -690,12 +691,13 @@ if ! awk '
                saw_priority_copy < saw_priority_source && saw_priority_source < saw_priority_size &&
                saw_priority_size < saw_prp_pin &&
                saw_prp_pin < saw_pinned_vec && saw_pinned_vec < saw_pin &&
-               saw_pin < saw_pinned_unlock && saw_pinned_unlock < saw_sched &&
+               saw_pin < saw_pinned_unlock && saw_pinned_unlock < saw_claim &&
+               saw_claim < saw_sched &&
                saw_sched < saw_unpin && saw_sched < saw_prp_unpin &&
                !saw_plain)
     }
 ' kernel/sched/policy.c; then
-    echo "RCU-sched: sched_set pid/tid path must copy in outside RCU, then pin process/thread before sched_thread" >&2
+    echo "RCU-sched: sched_set pid/tid path must copy in outside RCU, then pin process/thread and claim it outside RCU before sched_thread" >&2
     exit 1
 fi
 
@@ -1388,10 +1390,15 @@ if ! awk '
         saw_unpin = NR
     }
     in_detach && /rcu_read_unlock\(&connobj_rcu\);/ { saw_conn_unlock = NR }
-    in_detach && /return detach_run\(act, true\);/ { saw_start = NR }
+    in_detach && /return detach_run\(act, DETACH_RESTART\);/ { saw_start = NR }
     in_detach && /^}/ { in_detach = 0 }
-    /^static int detach_run\(thread_t \*act, bool step\)$/ { in_run = 1 }
-    in_run && /KSYS_PREEMPT\(act, ENOERROR\);/ { saw_preempt = NR }
+    /^static bool detach_(wake_siblings|end_vthreads|drain_service)\(thread_t \*act,$/ {
+        in_phase = 1
+    }
+    in_phase && /if \(detach_preempted\(act, stop\)\) {/ { saw_preempt = NR }
+    in_phase && /^}/ { in_phase = 0 }
+    /^static int detach_run\(thread_t \*act, enum detach_stop stop\)$/ { in_run = 1 }
+    in_run && /if \(detach_wake_siblings\(act, stop,/ { saw_phases = NR }
     in_run && /detach_revoke\(prp, cop, act->detach_handle, coid_context\);/ {
         saw_revoke = NR
     }
@@ -1403,7 +1410,8 @@ if ! awk '
                saw_conn_lock && saw_cap && saw_vec_lock && saw_vec &&
                saw_type && saw_cap_check && saw_vec_rem && saw_hide &&
                saw_own && saw_vec_unlock && saw_unpin && saw_conn_unlock &&
-               saw_start && saw_preempt && saw_revoke && saw_finish &&
+               saw_start && saw_preempt && saw_phases && saw_revoke &&
+               saw_finish &&
                saw_cap_branch < saw_revoke_handle &&
                saw_revoke_handle < saw_revoke_else &&
                saw_revoke_else < saw_revoke_context &&
@@ -1414,7 +1422,8 @@ if ! awk '
                saw_vec_rem < saw_hide && saw_hide < saw_own &&
                saw_own < saw_vec_unlock && saw_vec_unlock < saw_unpin &&
                saw_unpin < saw_conn_unlock && saw_conn_unlock < saw_start &&
-               saw_preempt < saw_revoke && saw_revoke < saw_finish)
+               saw_preempt < saw_phases && saw_phases < saw_revoke &&
+               saw_revoke < saw_finish)
     }
 ' kernel/ipc/connect.c; then
     echo "RCU-sched: connect_detach must keep generated endpoint cap/object pinned through vector validation, and free a hidden slot only after its last checkpoint" >&2
@@ -3151,7 +3160,7 @@ if ! awk '
     }
     # The wrapper opens the window; sendv_body must not open another.
     in_send && /lookup_rcvid_open\(\);/ { saw_inner_open = NR }
-    in_send && /connect_lookup_in\(actprp, kap->coid, &cap_context\)/ {
+    in_send && /connect_lookup_in\(actprp, kap->coid, &cap_context,/ {
         saw_lookup = NR
     }
     in_send && /chp = cop->channel/ { saw_channel = NR }

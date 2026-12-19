@@ -129,9 +129,28 @@ static size_t BufferSize, AtomicSize;
 static int SelWrite1;
 static int NotifyCounts[IOSERV_NOTIFY_COUNT];
 
+/* The lock inherits priority (pipe_attr_mutex_init), and a contended one can
+ * fail where a plain one would have blocked: EAGAIN when the kernel has no
+ * turnstile to give, EDEADLK when its priority walk meets a cycle, which can be
+ * one already gone: the walk reads each owner and wait in turn, unlocked.
+ * Sleep, letting a lower-priority owner run and release it, as roottask's
+ * root_mutex_lock does, and try again. A re-lock by the owner, or any other
+ * error, goes back to the caller.
+ */
 static int pipe_attr_lock(pipe_attr_t *attr)
 {
-    return pthread_mutex_lock(&attr->mutex);
+    /* The lock is private to this process: the owner word's tid is enough. */
+    const unsigned long tid_mask = (1UL << RTMUX_SYNC_OWNER_PID_SHIFT) - 1;
+    int status;
+
+    while ((status = pthread_mutex_lock(&attr->mutex)) == EAGAIN ||
+           (status == EDEADLK &&
+            (attr->mutex.owner & tid_mask) != (unsigned long) pthread_self())) {
+        struct timespec delay = {.tv_nsec = 1000000};
+
+        (void) nanosleep(&delay, NULL);
+    }
+    return status;
 }
 
 static int pipe_attr_trylock(pipe_attr_t *attr)
@@ -145,6 +164,21 @@ static int pipe_attr_trylock(pipe_attr_t *attr)
 static int pipe_attr_unlock(pipe_attr_t *attr)
 {
     return pthread_mutex_unlock(&attr->mutex);
+}
+
+/* Workers serving clients of any priority take the lock, and one that answers
+ * its own client from inside a handler (read_from_pipe) still holds it, back at
+ * its own priority. Without inheritance a worker serving a higher client waits
+ * on it behind every thread in between, forever on a hart they keep busy.
+ */
+static void pipe_attr_mutex_init(pthread_mutex_t *mutex)
+{
+    pthread_mutexattr_t ma;
+
+    (void) pthread_mutexattr_init(&ma);
+    (void) pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
+    (void) pthread_mutex_init(mutex, &ma);
+    (void) pthread_mutexattr_destroy(&ma);
 }
 
 static void pipe_attr_init(pipe_attr_t *attr,
@@ -165,7 +199,7 @@ static void pipe_attr_init(pipe_attr_t *attr,
         attr->gid = info ? info->cred.egid : getgid();
     }
     attr->nlink = 1;
-    pthread_mutex_init(&attr->mutex, NULL);
+    pipe_attr_mutex_init(&attr->mutex);
 }
 
 static int pipe_client_info(ioserv_context_t *ctp,

@@ -25,7 +25,8 @@ struct avoid_entry {
 static int sysram_added;
 
 /* Set once the syspage is written out: the published asinfo no longer follows
- * the local lists, so alloc_ram, avoid_ram and add_ram crash after that.
+ * the local lists, so alloc_ram, avoid_ram, add_ram and add_ram_unused crash
+ * after that (ram_open).
  */
 static int ram_closed;
 static paddr_t ws_early_next;
@@ -182,6 +183,16 @@ static paddr_t find_ram(size_t size, unsigned align)
     return NULL_PADDR;
 }
 
+/* Stop startup if the syspage was written: what, a change of RAM from start of
+ * size bytes, would not reach the published asinfo.
+ */
+static void ram_open(const char *what, paddr64_t start, paddr64_t size)
+{
+    if (ram_closed)
+        crash("%s(%lx, %lx) after the syspage was written\n", what, start,
+              size);
+}
+
 /* Carve [addr, addr + size) out of RAM; addr NULL_PADDR picks a free block. */
 paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align)
 {
@@ -192,9 +203,7 @@ paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align)
     LOGF_T("alloc_ram(%lx, %lx, %d) => ", (paddr64_t) addr, (paddr64_t) size,
            align);
 
-    if (ram_closed)
-        crash("alloc_ram(%lx, %lx) after the syspage was written\n",
-              (paddr64_t) addr, (paddr64_t) size);
+    ram_open(__func__, addr, size);
 
     if (addr == NULL_PADDR) {
         addr = find_ram(size, align);
@@ -280,13 +289,10 @@ void close_ram(void)
     ram_closed = 1;
 }
 
-void add_ram(paddr_t start, uint64_t size)
+/* The asinfo section and its "memory" entry, before the first RAM entry. */
+static void ram_asinfo_start(void)
 {
     unsigned mem;
-
-    if (ram_closed)
-        crash("add_ram(%lx, %lx) after the syspage was written\n",
-              (paddr64_t) start, (paddr64_t) size);
 
     if (lsp.asinfo.size == 0) {
         mem = as_default();
@@ -296,6 +302,27 @@ void add_ram(paddr_t start, uint64_t size)
         mem = as_add(0, mem_end, AS_ATTR_NONE, "memory", AS_NULL_OFF);
         init_asinfo(mem);
     }
+}
+
+/* RAM that --limit-ram leaves out: no allocation takes it, and it is not
+ * mapped, but it stays a "ram" entry of the asinfo, so that what tells RAM from
+ * device space by those entries (roottask's check of a physical mapping) does
+ * not take it for a device.
+ */
+void add_ram_unused(paddr_t start, uint64_t size)
+{
+    ram_open(__func__, start, size);
+    if (size == 0 || size - 1 > ~(paddr_t) 0 - start)
+        return;
+    ram_asinfo_start();
+    as_add_containing(start, start + size - 1, AS_ATTR_RAM, "ram", "memory");
+}
+
+void add_ram(paddr_t start, uint64_t size)
+{
+    ram_open(__func__, start, size);
+
+    ram_asinfo_start();
     as_add_containing(start, start + size - 1, AS_ATTR_RAM, "ram", "memory");
 
     add_mem(start, size);
@@ -363,9 +390,7 @@ void avoid_ram(paddr_t start, size_t size)
 
     LOGF_T("%s (%#p, %#x)\n", __func__, start, size);
 
-    if (ram_closed)
-        crash("avoid_ram(%lx, %lx) after the syspage was written\n",
-              (paddr64_t) start, (paddr64_t) size);
+    ram_open(__func__, start, size);
 
     ws_init();
     if (avoid_list_size + sizeof(*avoid) > MAX_AVOID_LIST_SIZE)

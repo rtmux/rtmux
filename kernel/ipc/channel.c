@@ -218,6 +218,8 @@ retry_add:
         kspinlock_lock(&vthread_slock);
         remote_ipc.prp = prp;
         remote_ipc.chp = chp;
+        if (!++remote_ipc.gen)
+            remote_ipc.gen = 1;
         service_registering = false;
         kspinlock_unlock(&vthread_slock);
     }

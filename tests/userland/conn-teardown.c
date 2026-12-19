@@ -580,6 +580,8 @@ out:
  * of a higher priority than the detaching thread wait on the coid, on its hart.
  * The call restarts once it has woken the first, which runs then: an attach it
  * makes is not given the coid. The wakes go on after it and reach the others.
+ * With ordinary, no preemption is left pending: the wake of the first sender
+ * alone is to have the call restart, as it asks for the hart.
  */
 #define DETACH_SENDERS 3
 #define DETACH_SENDER_PRIO 20
@@ -604,10 +606,11 @@ static void *detach_probe_sender(void *arg)
     return NULL;
 }
 
-static void detach_window_midway(struct inject_serve *srv)
+static void detach_window_midway(struct inject_serve *srv, bool ordinary)
 {
-    static const char *const name =
-        "connect_detach restarted midway ends every send";
+    const char *const name =
+        ordinary ? "connect_detach restarted by its own wake ends every send"
+                 : "connect_detach restarted midway ends every send";
     struct detach_probe p[DETACH_SENDERS];
     struct detach_call c = {.coid = -1, .rc = -2};
     pthread_t st[DETACH_SENDERS], ct;
@@ -630,7 +633,8 @@ static void detach_window_midway(struct inject_serve *srv)
             break;
         blocked += test_thread_blocked(st[started], STATE_SEND) != 0;
     }
-    if (inject_serve_cmd(srv, "stall-detach-woke %d 1", (int) getpid()) == 0 &&
+    if ((ordinary ||
+         inject_serve_cmd(srv, "stall-detach-woke %d 1", (int) getpid()) == 0) &&
         pthread_create(&ct, NULL, detach_caller, &c) == 0)
         (void) pthread_join(ct, NULL);
     for (int i = 0; i < started; i++)
@@ -658,6 +662,260 @@ out:
     check(started == DETACH_SENDERS && blocked == started && pinned &&
               !atomic_load(&c.unpinned) && c.rc == 0 && woken == started &&
               during >= 1 && settled && after == before,
+          name, detail);
+}
+
+/* A thread killed, or cancelled, inside a detach finishes it with the same
+ * checkpoints. Held as detach_window_killed is, with senders of a higher
+ * priority on its hart as detach_window_midway has; the finish is preempted
+ * once it has woken the first (STALL_DETACH_WOKE), which runs then: an attach
+ * it makes is not given the coid. The finish goes on after it and reaches the
+ * others. A finish with no checkpoint woke them all before any ran. With
+ * ordinary, STALL_DETACH_WOKE is not armed and leaves no preemption pending:
+ * the wake of the first sender alone is to stop the finish, as it asks for the
+ * hart, and a finish that looked only for a pending preemption woke them all.
+ */
+static void detach_window_killed_midway(struct inject_serve *srv,
+                                        bool cancel,
+                                        bool ordinary)
+{
+    static const char *const names[2][2] = {
+        {"a killed connect_detach is preempted as it finishes",
+         "a cancelled connect_detach is preempted as it finishes"},
+        {"a killed connect_detach is preempted by its own wake as it finishes",
+         "a cancelled connect_detach is preempted by its own wake as it "
+         "finishes"},
+    };
+    const char *const name = names[ordinary][cancel];
+    void *const want = cancel ? PTHREAD_CANCELED : (void *) 42;
+    struct detach_probe p[DETACH_SENDERS];
+    struct detach_call c = {.coid = -1, .rc = -2};
+    pthread_t st[DETACH_SENDERS], ct;
+    long before = -1, after = -1;
+    int chid = -1, started = 0, blocked = 0, woken = 0, during = 0;
+    int killed = -1;
+    char detail[288];
+    bool held = false, inside = false, joined = false, settled;
+    bool pinned = true;
+    struct timespec armed;
+    void *status = NULL;
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "no kstats sample or no channel");
+        goto out;
+    }
+    for (; started < DETACH_SENDERS; started++) {
+        p[started] = (struct detach_probe) {.send = {.coid = c.coid, .rc = -2},
+                                            .chid = chid,
+                                            .coid = -1};
+        if (test_start_thread(&st[started], SCHED_FIFO, DETACH_SENDER_PRIO,
+                              detach_probe_sender, &p[started]) != 0)
+            break;
+        blocked += test_thread_blocked(st[started], STATE_SEND) != 0;
+    }
+    if (started == DETACH_SENDERS)
+        c.sender = &p[DETACH_SENDERS - 1].send;
+    (void) clock_gettime(CLOCK_MONOTONIC, &armed);
+    if (started == DETACH_SENDERS &&
+        (ordinary ||
+         inject_serve_cmd(srv, "stall-detach-woke %d 1", (int) getpid()) == 0) &&
+        inject_serve_cmd(srv, "stall-detach-preempt %d %d", (int) getpid(),
+                         DETACH_WINDOW_HOLD_MS) == 0 &&
+        pthread_create(&ct, NULL, detach_caller, &c) == 0) {
+        held = inject_serve_cmd(srv, "site-wait detach-preempt") == 0;
+        if (held)
+            killed = cancel ? pthread_cancel(ct)
+                            : __thread_destroy((int) ct, 0, (void *) 42);
+        inside = ms_since(&armed) < DETACH_WINDOW_HOLD_MS;
+        (void) inject_serve_cmd(srv, "site-release detach-preempt");
+        joined = pthread_join(ct, &status) == 0;
+    }
+    for (int i = 0; i < started; i++)
+        woken += test_wait_flag(&p[i].send.done, 1, 1000) &&
+                 p[i].send.rc == -1 && p[i].send.err == EBADF;
+out:
+    /* Disarms a site the finish did not reach. */
+    (void) inject_serve_cmd(srv, "stall-detach-woke 2147483647 1");
+    /* Wakes the senders a detach that lost its way left blocked. */
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    for (int i = 0; i < started; i++) {
+        (void) pthread_join(st[i], NULL);
+        pinned = pinned && !atomic_load(&p[i].unpinned);
+        during += p[i].coid != -1 && p[i].coid != c.coid;
+    }
+    if (chid == -1)
+        return;
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "%d senders, %d blocked, pinned %d; hold taken %d, %s rc=%d "
+             "inside %d, joined %d exit status %ld; %d ended with EBADF, %d of "
+             "them inside the detach, woken for the cleanup %d; %s %ld before "
+             "%ld after",
+             started, blocked, pinned && !atomic_load(&c.unpinned), held,
+             cancel ? "cancel" : "kill", killed, inside, joined,
+             (long) (intptr_t) status, woken, during, c.sender_woken, used_key,
+             before, after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(started == DETACH_SENDERS && blocked == started && pinned &&
+              !atomic_load(&c.unpinned) && held && killed == 0 && inside &&
+              joined && status == want && c.rc == -2 &&
+              c.sender_woken == cancel && woken == started && during >= 1 &&
+              settled && after == before,
+          name, detail);
+}
+
+/* A send that looked its coid up before a detach of it took the coid out of
+ * sight, and is published only after the detach's wakes have passed it, ends
+ * with EBADF as the wakes would have ended it. The send is held once it has
+ * looked the connection up and found no receiver (STALL_SEND_PICK) while this
+ * thread detaches the coid. Without a recheck it waited on the queue for a
+ * receive that never came. With reattach, the connection has a second coid, and
+ * this thread attaches the channel again once the detach is done, which shares
+ * the connection and gives the same coid back: the send still ends, as one made
+ * on the attach that is gone; a recheck that looked the coid up again found the
+ * same connection and left it waiting. With unblock, the channel asks for
+ * unblock pulses and a receiver waits on it, so the held send is handed over
+ * and is in its reply wait when it ends itself: as for a wait the wakes see,
+ * the server gets the pulse and the send waits for its answer.
+ */
+struct detach_late {
+    struct detach_send send;
+    atomic_int go;
+    atomic_int unpinned;
+};
+
+static void *detach_late_sender(void *arg)
+{
+    struct detach_late *l = arg;
+
+    if (test_pin_mask(CONN_TEARDOWN_HELD_MASK) != 0)
+        atomic_store(&l->unpinned, 1);
+    (void) test_wait_flag(&l->go, 1, 10000);
+    return detach_sender(&l->send);
+}
+
+/* The receiver of detach_window_missed's unblock case: one receive. */
+struct detach_receiver {
+    int chid, rcvid;
+    atomic_int done;
+};
+
+static void *detach_receiver_run(void *arg)
+{
+    struct detach_receiver *r = arg;
+    char m;
+
+    test_receive_within(DETACH_WINDOW_WAIT_NS);
+    r->rcvid = msg_receive(r->chid, &m, sizeof m, NULL);
+    atomic_store(&r->done, 1);
+    return NULL;
+}
+
+static void detach_window_missed(struct inject_serve *srv,
+                                 bool reattach,
+                                 bool unblock)
+{
+    const char *const name =
+        unblock    ? "a send held past a detach's wakes into its reply wait "
+                     "pulses the server and waits for its answer"
+        : reattach ? "a send held past a detach's wakes ends with EBADF though "
+                     "its coid is attached again"
+                   : "a send held past a detach's wakes ends with EBADF";
+    struct detach_late l = {.send = {.coid = -1, .rc = -2}};
+    struct detach_receiver r = {.chid = -1, .rcvid = -2};
+    union {
+        char c;
+        struct _notification n;
+    } pm = {0};
+    int reply_rc = -2, pulse = -2;
+    bool receiving = false, early = false;
+    pthread_t rt;
+    char detail[384], tid[16];
+    long before = -1, after = -1;
+    int chid = -1, coid = -1, detach_rc = -2, detach_err = 0;
+    int alias = -1, again = -1;
+    bool started = false, held = false, ended = false, settled;
+    pthread_t st;
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        !test_chan_open(unblock ? RTMUX_FLG_CHF_UNBLOCK : 0, &chid, &coid) ||
+        (reattach && (alias = connect_attach(0, getpid(), chid,
+                                             RTMUX_SIDE_CHANNEL, 0)) == -1)) {
+        test_fail(name, "no kstats sample, channel or second coid");
+        goto out;
+    }
+    l.send.coid = coid;
+    r.chid = chid;
+    if (unblock &&
+        (!(receiving = pthread_create(&rt, NULL, detach_receiver_run, &r) ==
+                       0) ||
+         !test_thread_blocked(rt, STATE_RECEIVE))) {
+        test_fail(name, "no receiver");
+        goto out;
+    }
+    if (!(started = pthread_create(&st, NULL, detach_late_sender, &l) == 0)) {
+        test_fail(name, "pthread_create failed");
+        goto out;
+    }
+    snprintf(tid, sizeof tid, "%d", (int) st);
+    if (inject_serve_cmd(srv, "stall-send-pick %d %s", (int) getpid(), tid) !=
+        0) {
+        test_fail(name, "arm failed");
+        atomic_store(&l.go, 1);
+        goto out;
+    }
+    atomic_store(&l.go, 1);
+    held = inject_serve_cmd(srv, "site-wait send-pick") == 0;
+    if (held) {
+        errno = 0;
+        detach_rc = __connect_detach((uint64_t) coid);
+        detach_err = detach_rc == -1 ? errno : 0;
+        if (reattach && detach_rc == 0)
+            again = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    }
+    (void) inject_serve_cmd(srv, "site-release send-pick");
+    if (receiving && test_wait_flag(&r.done, 1, 2000) && r.rcvid > 0) {
+        /* The server is told, and the send stays until it answers. */
+        test_receive_within(DETACH_WINDOW_WAIT_NS);
+        pulse = msg_receive(chid, &pm, sizeof pm, NULL);
+        early = atomic_load(&l.send.done) != 0;
+        reply_rc = msg_reply(r.rcvid, 0, &pm.c, 1);
+    }
+    ended = test_wait_flag(&l.send.done, 1, 2000);
+out:
+    /* Wakes a sender left waiting, which then ends with ESRCH. */
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (started)
+        (void) pthread_join(st, NULL);
+    if (receiving)
+        (void) pthread_join(rt, NULL);
+    if (again != -1)
+        (void) __connect_detach((uint64_t) again);
+    if (alias != -1)
+        (void) __connect_detach((uint64_t) alias);
+    if (chid == -1)
+        return;
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "pinned %d, hold taken %d; detach of %#x rc=%d errno=%d, "
+             "attached again as %#x; send ended before the destroy %d rc=%d "
+             "errno=%d; receiver rcvid %d, pulse %d code %d, ended before "
+             "the reply %d, reply rc=%d; %s %ld before %ld after",
+             !atomic_load(&l.unpinned), held, (unsigned) coid, detach_rc,
+             detach_err, (unsigned) again, ended, l.send.rc, l.send.err,
+             r.rcvid, pulse, pm.n.code, early, reply_rc, used_key, before,
+             after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(!atomic_load(&l.unpinned) && held && detach_rc == 0 &&
+              (!reattach || again == coid) && ended &&
+              (unblock ? r.rcvid > 0 && pulse == 0 &&
+                             pm.n.code == _NOTIFICATION_CODE_UNBLOCK &&
+                             !early && reply_rc == 0 && l.send.rc == 0
+                       : l.send.rc == -1 && l.send.err == EBADF) &&
+              settled && after == before,
           name, detail);
 }
 
@@ -793,6 +1051,63 @@ out:
           detail);
 }
 
+/* A sibling reply-blocked on the coid, on a channel that asks for unblock
+ * pulses: the detach does not end its wait. The server gets the pulse, and the
+ * wait ends with the server's answer, as for any other unblock of it.
+ */
+static void detach_reply_unblock(void)
+{
+    static const char name[] =
+        "connect_detach leaves a reply wait on an unblock channel to the server";
+    struct detach_send s = {.coid = -1, .rc = -2};
+    char detail[288], m;
+    union {
+        char c;
+        struct _notification n;
+    } pm = {0};
+    long before = -1, after = -1;
+    int chid = -1, rcvid = -1, detach_rc = -2, reply_rc = -2, pulse = -2;
+    bool sender = false, early = false, ended = false, settled;
+    pthread_t st;
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        !test_chan_open(RTMUX_FLG_CHF_UNBLOCK, &chid, &s.coid)) {
+        test_fail(name, "no kstats sample or no channel");
+        return;
+    }
+    sender = pthread_create(&st, NULL, detach_sender, &s) == 0;
+    if (sender) {
+        test_receive_within(DETACH_WINDOW_WAIT_NS);
+        rcvid = msg_receive(chid, &m, sizeof m, NULL);
+    }
+    if (rcvid > 0 && test_thread_blocked(st, STATE_REPLY)) {
+        detach_rc = __connect_detach((uint64_t) s.coid);
+        test_receive_within(DETACH_WINDOW_WAIT_NS);
+        pulse = msg_receive(chid, &pm, sizeof pm, NULL);
+        early = atomic_load(&s.done) != 0;
+        reply_rc = msg_reply(rcvid, 0, &m, 1);
+        ended = test_wait_flag(&s.done, 1, 1000) == 1;
+    } else if (rcvid > 0) {
+        (void) msg_reply(rcvid, 0, &m, 1);
+    }
+    (void) channel_destroy(chid);
+    if (sender)
+        (void) pthread_join(st, NULL);
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "rcvid %d, detach rc=%d, pulse %d code %d, ended before the "
+             "reply %d, reply rc=%d, ended %d send rc=%d errno=%d; %s %ld "
+             "before %ld after",
+             rcvid, detach_rc, pulse, pm.n.code, early, reply_rc, ended, s.rc,
+             s.err, used_key, before, after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(rcvid > 0 && detach_rc == 0 && pulse == 0 &&
+              pm.n.code == _NOTIFICATION_CODE_UNBLOCK && !early &&
+              reply_rc == 0 && ended && s.rc == 0 && settled &&
+              after == before,
+          name, detail);
+}
+
 int detach_window(void)
 {
     struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
@@ -812,15 +1127,25 @@ int detach_window(void)
     detach_window_case(&srv, "detach-preempt", "restarted", true);
     detach_window_case(&srv, "detach", "held", false);
     detach_window_case(&srv, "detach", "held", true);
-    detach_window_midway(&srv);
+    detach_window_midway(&srv, false);
+    detach_window_midway(&srv, true);
     detach_window_killed(&srv, false);
     detach_window_killed(&srv, true);
+    detach_window_killed_midway(&srv, false, false);
+    detach_window_killed_midway(&srv, true, false);
+    detach_window_killed_midway(&srv, false, true);
+    detach_window_killed_midway(&srv, true, true);
+    detach_window_missed(&srv, false, false);
+    detach_window_missed(&srv, true, false);
+    detach_window_missed(&srv, false, true);
+    detach_reply_unblock();
     detach_window_diverted(&srv);
 out:
     inject_serve_stop(&srv);
     (void) inject_run("stall-detach", "2147483647", "1"); /* disarm */
     (void) inject_run("stall-detach-preempt", "2147483647", "1");
     (void) inject_run("stall-detach-woke", "2147483647", "1");
+    (void) inject_run("stall-send-pick", "2147483647", "0");
     (void) test_pin_mask(~0U);
     return 0;
 }

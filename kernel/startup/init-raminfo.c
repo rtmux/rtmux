@@ -53,14 +53,21 @@ static void handle_property_meminfo(const char *node,
             if (limit < ram_phys_start)
                 limit = (paddr_t) -1;
 
-            if (base >= limit)
+            /* What the limit leaves out is still RAM to the asinfo, and not
+             * device space (add_ram_unused).
+             */
+            if (base >= limit) {
+                add_ram_unused(base, size);
                 continue;
+            }
 
             /* base < limit proven above, so limit - base can't overflow; avoid
              * base + size which can wrap on a malformed FDT range.
              */
-            if (size > limit - base)
+            if (size > limit - base) {
+                add_ram_unused(limit, size - (limit - base));
                 size = limit - base;
+            }
         }
 
         add_ram(base, size);

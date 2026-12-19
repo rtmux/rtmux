@@ -1713,6 +1713,28 @@ check_boot_reserve()
     return 1
 }
 
+# check_limit_ram LOG START END matches a 'ram' asinfo entry [START..END]
+# (hexadecimal, without 0x): the RAM a --limit-ram boot leaves out.
+check_limit_ram()
+{
+    local off line
+
+    off="$(grep -aoE "\[[0-9]+\]'ram'" "$1" | head -n 1 | tr -dc '0-9')"
+    if [ -z "$off" ]; then
+        echo "  FAIL     ${MODE} the strings section has no 'ram'"
+        return 1
+    fi
+    while read -r line; do
+        [[ $line =~ \)\ 0*([0-9a-f]+)-0*([0-9a-f]+)\  ]] || continue
+        (( 0x${BASH_REMATCH[1]} == 0x$2 && 0x${BASH_REMATCH[2]} == 0x$3 )) || continue
+        echo "  PASS     ${MODE} RAM left out by --limit-ram is ram [$2..$3]"
+        return 0
+    done < <(grep -aE "\) [0-9a-f]+-[0-9a-f]+ o:.* n:${off}[[:space:]]*\$" "$1" | tr -d '\r')
+    echo "  FAIL     ${MODE} no ram asinfo entry [$2..$3] (name offset ${off})"
+    grep -aE '\) [0-9a-f]+-[0-9a-f]+ o:' "$1" | tail -n 40
+    return 1
+}
+
 mode_needs_lkl_ext4_seed()
 {
     case "$MODE" in
@@ -2235,8 +2257,15 @@ case "$MODE" in
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
-        if [ "$MODE" = "loan-privatize" ] && [ "$CPUS" -lt 3 ]; then
-            echo "qemu-regress: loan-privatize needs CPUS >= 3" >&2
+
+        # pte-partial expects the held page refresh cases, whose held refresh
+        # and held transfer each keep a hart busy and which need a third hart
+        # for their controller, to pass rather than skip. loan-privatize's held
+        # loan move keeps a sender held in its loan match on one hart and the
+        # watcher that lets it go spinning on another, while the case's server
+        # goes on with a third.
+        if [ "$CPUS" -lt 3 ]; then
+            echo "qemu-regress: ${MODE} needs CPUS >= 3" >&2
             exit 2
         fi
         ;;
@@ -2758,6 +2787,11 @@ fi
 if [ "$MODE" = "sporadic-budget" ] && [ -z "${CPUS:-}" ]; then
     CPUS=4
     export CPUS
+fi
+# On one hart it requires a wakeup while a spent budget waits for kernel exit,
+# which the kernel counts under fault injection.
+if [ "$MODE" = "sporadic-budget" ] && [ "$CPUS" = 1 ]; then
+    NEEDS_DEBUG_INJECT=1
 fi
 
 # The *-isolated LKL modes pin the LKL server to CPU1 and the *-split modes pin
@@ -4407,12 +4441,14 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  mem_offset fails closed on zero error[[:space:]]*$' \
             '^  PASS  mem_offset zero failure was injected[[:space:]]*$' \
             '^  PASS  mem_offset retries same mapping[[:space:]]*$' \
-            '^  PASS  msync invalidates contained alias range' \
+            '^  PASS  msync invalidate keeps the contained alias range mapped' \
             '^  PASS  msync leaves nonoverlapping alias pages intact' \
             '^  PASS  msync leaves disjoint alias intact[[:space:]]*$' \
             '^  PASS  msync leaves adjacent mapping intact' \
-            '^  PASS  msync invalidates only overlapping aliases' \
-            '^  PASS  msync invalidates its full range[[:space:]]*$' \
+            '^  PASS  msync invalidate keeps every alias mapped' \
+            "^  PASS  msync invalidate gives both aliases the file's new bytes[[:space:]]*\$" \
+            '^  PASS  msync invalidate keeps its full range mapped and reads it[[:space:]]*$' \
+            '^  PASS  msync invalidate refreshes the range in place[[:space:]]*$' \
             '^  PASS  msync reports a failed write-back and stores nothing[[:space:]]*$' \
             '^  PASS  msync stores a page whose earlier write-back failed[[:space:]]*$' \
             '^  PASS  msync reports a short write-back[[:space:]]*$' \
@@ -4427,7 +4463,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync writes nothing when the size query is interrupted[[:space:]]*$' \
             '^  PASS  msync writes nothing when a shrink cannot be applied[[:space:]]*$' \
             '^  PASS  msync invalidate with no size keeps the mapping[[:space:]]*$' \
-            '^  PASS  msync invalidate with no second size drops nothing[[:space:]]*$' \
+            '^  PASS  msync invalidate fails a read that claims too much[[:space:]]*$' \
+            '^  PASS  msync invalidate waits for a held page write[[:space:]]*$' \
+            '^  PASS  msync invalidate gives up on a held flush[[:space:]]*$' \
+            '^  PASS  msync invalidate keeps a store made during its write-back[[:space:]]*$' \
             '^  PASS  msync writes nothing when a growth loses the size[[:space:]]*$' \
             '^  PASS  munmap writes when the size cannot be asked[[:space:]]*$' \
             '^  PASS  exit writes when the size cannot be asked[[:space:]]*$' \
@@ -4457,6 +4496,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  munmap of a mapping of a read-only file collects nothing[[:space:]]*$' \
             '^  PASS  munmap whose collection failed keeps a store made meanwhile[[:space:]]*$' \
             "^  PASS  a shrunk file's lost page does not hold back a reload[[:space:]]*\$" \
+            '^  PASS  a reload keeps a store made as it changes the page[[:space:]]*$' \
+            '^  PASS  a reload keeps a store of the byte it holds[[:space:]]*$' \
+            '^  PASS  msync invalidate gives way to a store[[:space:]]*$' \
+            '^  PASS  msync invalidate gives way to a pipe read[[:space:]]*$' \
+            '^  PASS  msync invalidate gives way to a held transfer[[:space:]]*$' \
+            '^  PASS  msync invalidate takes a page a short read only maps[[:space:]]*$' \
+            '^  PASS  msync invalidate waits for a transfer before its copy[[:space:]]*$' \
             '^  PASS  msync keeps bytes appended before the writable mmap[[:space:]]*$' \
             '^  PASS  msync writes a page again after a shrink and regrowth[[:space:]]*$' \
             '^  PASS  msync does not return bytes a truncation removed[[:space:]]*$' \
@@ -4711,6 +4757,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$#" -gt 1 ]; then
         check_boot_reserve "$log" "${@:2}" || return 1
+    fi
+    if [ -n "${LIMIT_RAM_MB:-}" ]; then
+        # The machine's RAM starts at 0x80000000; the limit keeps its first
+        # LIMIT_RAM_MB MiB and leaves out the rest of EMU_MEM_MB.
+        check_limit_ram "$log" \
+            "$(printf '%x' $((0x80000000 + LIMIT_RAM_MB * 1048576)))" \
+            "$(printf '%x' $((0x80000000 + EMU_MEM_MB * 1048576 - 1)))" || return 1
     fi
 
     # Here rather than in the caller: a passing log is removed below.
@@ -5194,7 +5247,8 @@ while [ "$i" -le "$REPEAT" ]; do
         run_one "$i" $((1 << 32)) || exit 1
 
         for reserve_arg in -R512M -R17179869184G -R4K,17179869184G \
-            -R1.5G -R08M -R4K,1.5M -RM; do
+            -R1.5G -R08M -R4K,1.5M -RM --limit-ram=1.5G --limit-ram=M \
+            --limit-ram=18446744073709551616; do
             (
                 export EMU_MEM_MB=256 EMU_EXTRA_CMDLINE="$reserve_arg"
                 IDLES_AT_LOGIN=0
@@ -5207,6 +5261,14 @@ while [ "$i" -le "$REPEAT" ]; do
                     -R1.5G | -R08M | -R4K,1.5M | -RM)
                         BEGIN_MARKER="${reserve_arg#-}: expected size[,alignment]"
                         ;;
+                    --limit-ram=18446744073709551616)
+                        BEGIN_MARKER="size overflows physical address range"
+                        ;;
+                    --limit-ram=*)
+                        # Without its dashes, which grep would take for an
+                        # option.
+                        BEGIN_MARKER="${reserve_arg#--}: expected a size"
+                        ;;
                 esac
                 PASS_MARKER="=== END CRASH DUMP ==="
                 PASS_GREP=-F
@@ -5214,6 +5276,16 @@ while [ "$i" -le "$REPEAT" ]; do
                 run_one "$i$reserve_arg"
             ) || exit 1
         done
+
+        # RAM that --limit-ram leaves out is still RAM in the asinfo, so that a
+        # physical mapping of it is not taken for device space: 512 MiB from
+        # 0x80000000 limited to 384 MiB must list [98000000..9fffffff] as ram.
+        (
+            export EMU_MEM_MB=512
+            LIMIT_RAM_MB=384
+            export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings --limit-ram=${LIMIT_RAM_MB}M"
+            run_one "$i-limit-ram"
+        ) || exit 1
 
         # Last: without dtc this leaves the mode, after the cases above ran.
         if [ -z "$FDT_RESV_DTB" ]; then

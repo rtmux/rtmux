@@ -255,8 +255,11 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
              * or moved an entry has drained them itself.
              */
             if (stamped_dead) {
+                /* Runs through with no checkpoint: one walk of the threads, and
+                 * of the virtual threads for a network connection.
+                 */
                 if (thp->detach_cop)
-                    connect_detach_complete(thp);
+                    (void) connect_detach_complete(thp, false);
 
                 thread_exit_handover(prp, thp);
                 atomic_or(&thp->flags, RTMUX_FLG_THR_DETACHED);

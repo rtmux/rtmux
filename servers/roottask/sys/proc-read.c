@@ -56,6 +56,11 @@ static int server_wait_disarm(void)
  *   wait_ns : if not 0, the most the message may wait for the server
  *          (server_wait_arm); past it the read fails with ETIMEDOUT. Only one
  *          message is sent: a short reply is returned as it is.
+ *   strict : a reply that claims more bytes than were asked for fails the read
+ *          (EIO), as its count cannot be trusted for the rest; else it is cut
+ *          to what was asked. The kernel cuts the count of a reply that
+ *          carries data to the room given, so only a reply of the count alone
+ *          (msg_reply with no bytes) can claim more.
  * Return value: the number of bytes read, or -1 with errno set on failure.
  */
 static ssize_t proc_readv_wait(int fd,
@@ -64,7 +69,8 @@ static ssize_t proc_readv_wait(int fd,
                                off64_t off,
                                unsigned *nmsg,
                                uint64_t wait_ns,
-                               bool *local_expired)
+                               bool *local_expired,
+                               bool strict)
 {
     struct offset_read {
         struct _io_read read;
@@ -137,8 +143,13 @@ static ssize_t proc_readv_wait(int fd,
         }
         if (got == 0)
             break;
-        if ((size_t) got > msg.read.nbytes)
+        if ((size_t) got > msg.read.nbytes) {
+            if (strict) {
+                errno = EIO;
+                return -1;
+            }
             got = (ssize_t) msg.read.nbytes;
+        }
         received += (size_t) got;
         if (wait_ns)
             break; /* the caller asks again for the rest, when it wants it */
@@ -167,11 +178,12 @@ ssize_t proc_readv(int fd,
                    off64_t off,
                    unsigned *nmsg)
 {
-    return proc_readv_wait(fd, iov, niov, off, nmsg, 0, NULL);
+    return proc_readv_wait(fd, iov, niov, off, nmsg, 0, NULL, false);
 }
 
 /* Read up to nbytes at off into buff with one message, which waits at most
- * wait_ns for the server (proc_readv_wait). 0 is the end of the file.
+ * wait_ns for the server (proc_readv_wait). 0 is the end of the file, and a
+ * reply that claims more than nbytes fails it (EIO).
  */
 ssize_t proc_read_wait(int fd,
                        void *buff,
@@ -179,7 +191,10 @@ ssize_t proc_read_wait(int fd,
                        off64_t off,
                        uint64_t wait_ns)
 {
-    return proc_read_wait_ex(fd, buff, nbytes, off, wait_ns, NULL);
+    iov_t iov;
+
+    SETIOV(&iov, buff, nbytes);
+    return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns, NULL, true);
 }
 
 ssize_t proc_read_wait_ex(int fd,
@@ -192,7 +207,21 @@ ssize_t proc_read_wait_ex(int fd,
     iov_t iov;
 
     SETIOV(&iov, buff, nbytes);
-    return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns, local_expired);
+    return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns, local_expired,
+                           false);
+}
+
+/* The end of a call to a server made with server_wait_arm: rc is its result,
+ * and a call that failed (not 0) takes the bound back off. 0, or -1 with errno
+ * set.
+ */
+static int server_wait_done(int rc)
+{
+    if (rc != 0) {
+        (void) server_wait_disarm();
+        return -1;
+    }
+    return 0;
 }
 
 /* fstat() that waits at most wait_ns, which is not 0, for the server
@@ -202,11 +231,18 @@ int proc_fstat_wait(int fd, struct stat *sbuf, uint64_t wait_ns)
 {
     if (server_wait_arm(wait_ns) == -1)
         return -1;
-    if (fstat(fd, sbuf) != 0) {
-        (void) server_wait_disarm();
+    return server_wait_done(fstat(fd, sbuf));
+}
+
+/* fdatasync() that waits at most wait_ns, which is not 0, for the server
+ * (server_wait_arm). No write is given up this way: the server is not told, and
+ * a write it went on with could land over a later one.
+ */
+int proc_fdatasync_wait(int fd, uint64_t wait_ns)
+{
+    if (server_wait_arm(wait_ns) == -1)
         return -1;
-    }
-    return 0;
+    return server_wait_done(fdatasync(fd));
 }
 
 /* Read bytes from a file descriptor at an absolute offset: proc_readv with one

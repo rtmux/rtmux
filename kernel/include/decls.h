@@ -194,6 +194,11 @@ int rdecl thread_create(thread_t *act,
                         const struct _thread_attr *kattr);
 void rdecl thread_destroy(thread_t *thp);
 
+/* How long thread_destroy waits for its grace period before deferring the rest
+ * to thread_reap_poll; a longer one means a hart held in a long kernel call.
+ */
+#define THREAD_REAP_WAIT_NS 1000000ULL
+
 /* Finish reaps whose grace periods have passed. A poll temporarily takes the
  * entire list. Called with no kspinlock held, from kernel_exit and idle.
  */
@@ -362,6 +367,10 @@ void rdecl sched_ss_block(thread_t *thp, int preempted);
 void rdecl sched_ss_queue(thread_t *thp);
 
 int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param);
+bool rdecl sched_set_final(thread_t *thp);
+bool rdecl sched_set_handed(const thread_t *thp);
+int rdecl sched_set_claim(thread_t *thp, thread_t *act);
+void rdecl sched_set_release(thread_t *thp);
 
 void rdecl timeout_start(thread_t *thp);
 void rdecl timeout_start_deferred(thread_t *thp);

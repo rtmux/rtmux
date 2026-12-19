@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <generated/autoconf.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -110,6 +111,11 @@ struct sr_ctl {
     atomic_int trickle_from; /* the offset such reads start at, or above */
     atomic_int write_maps; /* a write maps and unmaps memory of its own */
     atomic_int pace_ms; /* a read gives 1 KiB at most, so late for each */
+    atomic_int read_claim; /* bytes a read claims beyond those it gives */
+    atomic_int write_hold; /* ms the next write waits for 0, once taken */
+    atomic_int write_held; /* a write is waiting for that */
+    atomic_int sync_hold;  /* ms the next sync waits for 0 */
+    atomic_int sync_held;  /* a sync is waiting for that */
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -290,6 +296,20 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
     }
     _IO_SET_READ_NBYTES(ctp, n);
 
+    /* A read that claims more than it was asked for: the bytes go first, then
+     * a reply of the count alone. A count with data in its reply is cut by the
+     * kernel to what the reader made room for, so only this way does a reader
+     * see the claim.
+     */
+    int claim = atomic_load(&sr_server_ctl->read_claim);
+
+    if (claim > 0) {
+        if (msg_write(ctp->rcvid, GETIOVBASE(ctp->iov), (int) n, 0) == -1)
+            return errno;
+        (void) msg_reply(ctp->rcvid, (int) n + claim, NULL, 0);
+        return IOSERV_NOREPLY;
+    }
+
     /* A reply whose source stops being mapped part way: the kernel moves the
      * bytes before it and fails the reply, and the client's read with it.
      */
@@ -372,6 +392,11 @@ static int sr_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
     if ((int) (pos + n) > atomic_load(&sr_server_ctl->write_end))
         atomic_store(&sr_server_ctl->write_end, (int) (pos + n));
     _IO_SET_WRITE_NBYTES(ctp, n + (size_t) atomic_load(&sr_server_ctl->claim));
+    /* Taken, and answered when let go. */
+    if (atomic_load(&sr_server_ctl->write_hold) &&
+        !atomic_exchange(&sr_server_ctl->write_held, 1))
+        sr_late(&sr_server_ctl->write_hold,
+                atomic_load(&sr_server_ctl->write_hold));
     return EOK;
 }
 
@@ -380,6 +405,10 @@ static int sr_sync(ioserv_context_t *ctp, io_sync_t *msg, void *ocb)
     (void) ctp;
     (void) msg;
     (void) ocb;
+    if (atomic_load(&sr_server_ctl->sync_hold) &&
+        !atomic_exchange(&sr_server_ctl->sync_held, 1))
+        sr_late(&sr_server_ctl->sync_hold,
+                atomic_load(&sr_server_ctl->sync_hold));
     return EOK;
 }
 
@@ -505,19 +534,18 @@ static int sr_hold(void)
     if (p[0] != 'A' || p[SR_PAGE - 1] != 'A')
         return 23;
     atomic_store(&ctl->held, 1);
-    /* Load all the while: no reload takes the page away. */
-    for (int ms = 0; !atomic_load(&ctl->go); ms += 10) {
-        uint64_t start;
+    /* Load all the while: no reload takes the page away. Yield after each
+     * load: at the parent's priority on one hart, a holder that spins starves
+     * the reloads it waits for.
+     */
+    for (uint64_t start = test_mono_ns(); !atomic_load(&ctl->go);) {
+        unsigned char c = p[0];
 
-        if (ms >= SR_WAIT_MS)
+        if (c < 'A' || c > 'B')
+            return 25;
+        if (test_mono_ns() - start >= (uint64_t) SR_WAIT_MS * 1000000)
             return 24;
-        start = test_mono_ns();
-        while (test_mono_ns() - start < 10000000) {
-            unsigned char c = p[0];
-
-            if (c < 'A' || c > 'B')
-                return 25;
-        }
+        (void) sched_yield();
     }
     atomic_store(&ctl->seen, p[SR_PAGE - 1]); /* a fault here is the failure */
     atomic_store(&ctl->held, 2);
@@ -596,8 +624,8 @@ static bool sr_child_file_starts(int c)
     return pread(sr_child_fd, &got, 1, 0) == 1 && got == c;
 }
 
-/* Store while msync(MS_INVALIDATE) has written the page and not yet dropped it:
- * 0 if the store reaches the file all the same.
+/* Store while msync(MS_INVALIDATE) has written the page and not yet read it
+ * again: 0 if the store stays, for the next msync to take it to the file.
  */
 static int sr_child_invalidate_store(void)
 {
@@ -621,7 +649,8 @@ static int sr_child_invalidate_store(void)
         }
     }
     (void) pthread_join(t, NULL);
-    if (!stored || synced != 0)
+    if (!stored || synced != 0 ||
+        msync((void *) sr_child_map, SR_PAGE, MS_SYNC) != 0)
         return 57;
     return sr_child_file_starts('z') ? 0 : 58;
 }
@@ -1860,6 +1889,44 @@ void sticky_range_written(int *writes, int *end)
 {
     *writes = sr_range_ctl ? atomic_load(&sr_range_ctl->writes) : -1;
     *end = sr_range_ctl ? atomic_load(&sr_range_ctl->write_end) : -1;
+}
+
+/* Have each read claim extra bytes beyond those it was asked for. */
+void sticky_range_read_claim(int extra)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->read_claim, extra);
+}
+
+/* Hold the next write, once taken, or the next sync, for at most ms (0 lets it
+ * go), and whether one is held.
+ */
+void sticky_range_write_hold(int ms)
+{
+    if (!sr_range_ctl)
+        return;
+    if (ms)
+        atomic_store(&sr_range_ctl->write_held, 0);
+    atomic_store(&sr_range_ctl->write_hold, ms);
+}
+
+int sticky_range_write_held(void)
+{
+    return sr_range_ctl ? atomic_load(&sr_range_ctl->write_held) : 0;
+}
+
+void sticky_range_sync_hold(int ms)
+{
+    if (!sr_range_ctl)
+        return;
+    if (ms)
+        atomic_store(&sr_range_ctl->sync_held, 0);
+    atomic_store(&sr_range_ctl->sync_hold, ms);
+}
+
+int sticky_range_sync_held(void)
+{
+    return sr_range_ctl ? atomic_load(&sr_range_ctl->sync_held) : 0;
 }
 
 /* Have each write claim extra bytes beyond those it took. */

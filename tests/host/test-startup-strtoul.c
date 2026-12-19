@@ -5,6 +5,7 @@
  */
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -16,6 +17,10 @@
 #define _STARTUP_API_H
 typedef uint64_t paddr_t;
 paddr_t strtopaddr(const char *nptr, char **endptr, int base);
+paddr_t strtopaddr_checked(const char *nptr,
+                           char **endptr,
+                           int base,
+                           bool *overflow);
 #define strtoul startup_strtoul
 unsigned long startup_strtoul(const char *nptr, char **endptr, int base);
 #include "../../kernel/startup/lib/strtoul.c"
@@ -23,10 +28,18 @@ unsigned long startup_strtoul(const char *nptr, char **endptr, int base);
 static void expect(const char *s, int base, paddr_t want, size_t used)
 {
     char *end;
+    bool overflow;
     paddr_t v = strtopaddr(s, &end, base);
 
     assert(v == want);
     assert((size_t) (end - s) == used);
+
+    /* The checked form gives the same, and says whether it saturated. */
+    v = strtopaddr_checked(s, &end, base, &overflow);
+    assert(v == want);
+    assert((size_t) (end - s) == used);
+    assert(overflow == (want == UINT64_MAX && strcmp(s, "18446744073709551615") &&
+                        strcmp(s, "0xffffffffffffffff")));
 }
 
 int main(void)

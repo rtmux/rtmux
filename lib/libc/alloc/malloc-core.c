@@ -41,6 +41,9 @@
 #include <align.h>
 #include <sys/mman.h>
 #include "malloc-core.h"
+#ifndef MALLOC_HOST_TEST
+#include "pi-lock.h"
+#endif
 
 #define RTMUX_PAGE_SIZE 4096
 #define CHUNK_SIZE (256 * 1024) /* backing requested per refill */
@@ -139,21 +142,25 @@ static union overhead *nextf[NBUCKETS];
  * higher-priority thread spinning on a lock held by a preempted lower-priority
  * thread on the same hart starves the holder forever (roottask hung exactly
  * this way). The mutex blocks the waiter and boosts the holder. It is
- * statically initialized, so no allocation is needed to take it, and PRIONONE
- * is left clear, which selects priority inheritance. It must not use
- * CONFIG_ULOCK_DEBUG tracking, whose acquire hook allocates and would recurse.
+ * statically initialized (pi-lock.h), so no user allocation is needed to take
+ * it. It must not use CONFIG_ULOCK_DEBUG tracking, whose acquire hook allocates
+ * and would recurse.
  */
 #ifdef MALLOC_HOST_TEST
 static pthread_mutex_t alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
-#else
-static pthread_mutex_t alloc_mutex = {RTMUX_SYNC_NONRECURSIVE,
-                                      RTMUX_SYNC_INITIALIZER};
-#endif
 
 static inline void alloc_lock(void)
 {
     (void) pthread_mutex_lock(&alloc_mutex);
 }
+#else
+static pthread_mutex_t alloc_mutex = LIBC_PI_MUTEX_INITIALIZER;
+
+static inline void alloc_lock(void)
+{
+    __libc_pi_lock(&alloc_mutex);
+}
+#endif
 
 static inline void alloc_unlock(void)
 {

@@ -65,6 +65,7 @@
 #include <string.h>
 
 #include "env-lock.h"
+#include "pi-lock.h"
 
 #define ENV_MIN_SLOTS 16
 
@@ -87,15 +88,14 @@ static struct {
 
 #ifdef RTMUX_SYNC_INITIALIZER
 /* Priority-inheriting, like the allocator lock it is taken before. */
-static pthread_mutex_t env_mutex = {RTMUX_SYNC_NONRECURSIVE,
-                                    RTMUX_SYNC_INITIALIZER};
+static pthread_mutex_t env_mutex = LIBC_PI_MUTEX_INITIALIZER;
 #else
 static pthread_mutex_t env_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 void __env_lock(void)
 {
-    (void) pthread_mutex_lock(&env_mutex);
+    __libc_pi_lock(&env_mutex);
 }
 
 void __env_unlock(void)

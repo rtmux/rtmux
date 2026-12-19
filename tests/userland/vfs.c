@@ -1464,6 +1464,10 @@ static void test_sys_kstats(void)
               kstats_get(snap, "tlb.load_over_half") >= 0 &&
               kstats_get(snap, "icache.remote_syncs") >= 0 &&
               kstats_get(snap, "tlb.remote_extra_targets") >= 0 &&
+              kstats_get(snap, "tlb.refresh_breaks") >= 0 &&
+              kstats_get(snap, "tlb.refresh_xfer_marked") >= 0 &&
+              kstats_get(snap, "tlb.refresh_flush_timeouts") >= 0 &&
+              kstats_get(snap, "tlb.refresh_drain_timeouts") >= 0 &&
               kstats_get(snap, "mmapfd.objects") >= 0 &&
               kstats_get(snap, "mmapfd.handoffs") >= 0 &&
               kstats_get(snap, "mmapfd.stranded") >= 0 &&
@@ -1480,7 +1484,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_maps") >= 0 &&
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 47 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 51 +
                               (size_t) rt_heap + (size_t) precheck_fields +
                               (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",

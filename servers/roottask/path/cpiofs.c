@@ -30,6 +30,7 @@
 #include <sys/mman.h> /* mmap, MAP_PHYS|MAP_SHARED, NOFD */
 #include <devctl/common.h>
 #include "externs.h"
+#include "root-mutex.h"
 #include "pinode.h"
 #include <ioserv-reply.h>
 
@@ -77,8 +78,14 @@ struct cpiofs_ocb {
     uint32_t uid;        /* file owner */
     uint32_t gid;        /* file group */
     bool readable;       /* the open asked to read, and was checked for it */
-    off_t pos;           /* current read position */
-    char *prefix;        /* directory path for readdir, NULL otherwise */
+    pthread_mutex_t pos_lock; /* held from reading pos to storing it */
+    off_t pos;                /* current read position */
+    /* A directory read's cursor, under pos_lock: the entries of the directory
+     * before archive offset dir_off number dir_idx.
+     */
+    off_t dir_idx;
+    size_t dir_off;
+    char *prefix; /* directory path for readdir, NULL otherwise */
     int prefix_len;
     bool mapping; /* bound to a VM mapping connection, not a client open */
 };
@@ -146,6 +153,12 @@ static struct cpiofs_ocb *ocb_alloc(void)
         ocb_fail_note("roottask heap exhausted allocating an OCB");
         return NULL;
     }
+    if (root_mutex_init_pi_r(&ocb->pos_lock) != EOK) {
+        free(ocb);
+        __atomic_sub_fetch(&ocb_live, 1, __ATOMIC_RELAXED);
+        ocb_fail_note("no offset lock for an OCB");
+        return NULL;
+    }
 
     /* The peak counts OCBs that exist, not reservations a failed calloc would
      * give back.
@@ -163,6 +176,7 @@ static void ocb_free(struct cpiofs_ocb *ocb)
 {
     if (ocb->mapping)
         __atomic_sub_fetch(&ocb_mappings, 1, __ATOMIC_RELAXED);
+    (void) pthread_mutex_destroy(&ocb->pos_lock);
     free(ocb->prefix);
     free(ocb);
     __atomic_sub_fetch(&ocb_made, 1, __ATOMIC_RELAXED);
@@ -431,51 +445,48 @@ static int cpiofs_read(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     if (!ocb->readable)
         return EBADF;
 
+    /* A directory has only its cursor: a pread fails, and neither reads from
+     * the cursor nor moves it.
+     */
     if (S_ISDIR(ocb->mode))
-        return cpiofs_readdir(ctp, msg, handle);
+        return (msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE
+                   ? cpiofs_readdir(ctp, msg, handle)
+                   : EISDIR;
 
     if (!ocb->data)
         return EBADF;
 
-    off_t readpos = ocb->pos;
-    int offset_read = 0;
-    switch (msg->i.xtype & _IO_XTYPE_MASK) {
-    case _IO_XTYPE_NONE:
-        break;
-    case _IO_XTYPE_OFFSET: {
-        struct _xtype_offset *xoff = (void *) (&msg->i + 1);
+    off_t readpos = 0;
+    bool at_offset = false; /* reads and moves the offset of ocb */
+    int status = ioserv_read_at(ctp, msg, &at_offset, &readpos);
 
-        /* The offset rides after the header: a short message must not supply
-         * stale receive-buffer bytes as the position.
-         */
-        if ((size_t) ctp->size < sizeof msg->i + sizeof *xoff)
-            return EBADMSG;
-        readpos = (off_t) xoff->offset;
-        offset_read = 1;
-        break;
-    }
-    default:
-        return ENOSYS;
+    if (status != EOK)
+        return status;
+
+    /* The archive does not change, so the reply can go after the unlock: the
+     * lock makes reading the offset and storing the new one a single step for
+     * the threads that share this open file description.
+     */
+    if (at_offset) {
+        root_mutex_lock(&ocb->pos_lock);
+        readpos = ocb->pos;
     }
 
-    size_t nbytes = msg->i.nbytes;
-    if (readpos < 0)
-        return EINVAL;
-    if (readpos >= (off_t) ocb->size) {
-        _IO_SET_READ_NBYTES(ctp, 0);
+    size_t nbytes = 0;
+    if (readpos < (off_t) ocb->size)
+        nbytes = min((size_t) msg->i.nbytes, ocb->size - (size_t) readpos);
+    if (at_offset) {
+        proc_pgrp_loader_window(PGRP_WINDOW_FILE_POS, ctp->info.pid);
+        ocb->pos = readpos + (off_t) nbytes;
+        pthread_mutex_unlock(&ocb->pos_lock);
+    }
+
+    _IO_SET_READ_NBYTES(ctp, nbytes);
+    if (nbytes == 0)
         return EOK;
-    }
-
-    size_t avail = ocb->size - (size_t) readpos;
-    if (nbytes > avail)
-        nbytes = avail;
 
     /* Reply directly from the in-memory CPIO data */
     SETIOV(ctp->iov, (void *) (ocb->data + readpos), nbytes);
-    if (!offset_read)
-        ocb->pos += (off_t) nbytes;
-
-    _IO_SET_READ_NBYTES(ctp, nbytes);
     return IOSERV_NPARTS(1);
 }
 
@@ -523,6 +534,7 @@ static int cpiofs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
     struct cpiofs_ocb *ocb = handle;
     char path[CPIOFS_PREFIX_MAX + 1];
+    off_t pos;
 
     if (!ocb) {
         root_log("cpiofs: NULL OCB in %s (pid=%d tid=%d)\n", __func__,
@@ -535,14 +547,18 @@ static int cpiofs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
     if (snprintf(path, sizeof path, "/%s", ocb->prefix_len ? ocb->prefix : "") <
         0)
         return EINVAL;
-    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) ocb->pos,
+    root_mutex_lock(&ocb->pos_lock); /* a directory read may be moving it */
+    pos = ocb->pos;
+    pthread_mutex_unlock(&ocb->pos_lock);
+    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) pos,
                                (uint64_t) ocb->size, path);
 }
 
 static int cpiofs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
 {
     struct cpiofs_ocb *ocb = handle;
-    off_t newpos;
+    off_t newpos = 0;
+    int err;
 
     if (!ocb) {
         root_log("cpiofs: NULL OCB in %s (pid=%d tid=%d)\n", __func__,
@@ -550,38 +566,15 @@ static int cpiofs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
         return EBADF;
     }
 
-    switch (msg->i.whence) {
-    case SEEK_SET:
-        newpos = (off_t) msg->i.offset;
-        break;
+    root_mutex_lock(&ocb->pos_lock);
+    err = ioserv_seek_pos(msg, ocb->pos, (off_t) ocb->size, &newpos);
+    if (err == EOK)
+        ocb->pos = newpos;
+    pthread_mutex_unlock(&ocb->pos_lock);
 
-    /* The client's offset is added in off_t: overflow is undefined, and a
-     * wrapped sum could pass the negative check below.
-     */
-    case SEEK_CUR:
-        if (__builtin_add_overflow(ocb->pos, (off_t) msg->i.offset, &newpos))
-            return EOVERFLOW;
-        break;
-    case SEEK_END:
-        if (__builtin_add_overflow((off_t) ocb->size, (off_t) msg->i.offset,
-                                   &newpos))
-            return EOVERFLOW;
-        break;
-    default:
-        return EINVAL;
-    }
-
-    if (newpos < 0)
-        return EINVAL;
-
-    ocb->pos = newpos;
-
-    /* Combined message (lseek + read): just update position, no reply */
-    if (msg->i.combine_len & _IO_COMBINE_FLAG)
-        return EOK;
-
-    msg->o = (uint64_t) ocb->pos;
-    return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
+    if (err != EOK)
+        return err;
+    return ioserv_seek_reply(ctp, msg, newpos);
 }
 
 static int cpiofs_close_ocb(ioserv_context_t *ctp, void *reserved, void *handle)
@@ -595,46 +588,58 @@ static int cpiofs_close_ocb(ioserv_context_t *ctp, void *reserved, void *handle)
     return EOK;
 }
 
-/* Readdir context for the CPIO iteration callback */
-struct readdir_ctx {
-    ioserv_context_t *ctp;
-    struct dirent *dp;
-    size_t max_bytes;
-    size_t used_bytes;
-    int entry_idx;
-    int skip;           /* entries to skip (for offset) */
-    const char *prefix; /* directory prefix filter */
-    int prefix_len;
-    bool full; /* an entry did not fit: it and the rest go in the next read */
-};
+/* Readdir context for the CPIO iteration callback How many archive entries a
+ * directory read looks at with the offset lock held: one that has given no
+ * entry by then lets the lock go and goes on.
+ */
+#define CPIOFS_DIR_SCAN 64
 
-static void readdir_cb(const cpio_file_info_t *info, void *user_data)
+/* One hold of the offset lock of a directory read: take the entries from the
+ * cursor on, skipping to pos (a seek moves pos alone), into dp, until it is
+ * full, the archive ends, or CPIOFS_DIR_SCAN entries have been looked at. True
+ * once the read is done: an entry given, the end, or the first entry too large.
+ */
+static bool readdir_step(struct cpiofs_ocb *ocb,
+                         struct dirent *dp,
+                         size_t max_bytes,
+                         size_t *used,
+                         bool *full)
 {
-    struct readdir_ctx *ctx = user_data;
-    const char *name =
-        cpio_child_name(info->filename, ctx->prefix, (size_t) ctx->prefix_len);
+    const char *prefix = ocb->prefix_len > 0 ? ocb->prefix : NULL;
+    cpio_file_info_t info;
 
-    if (ctx->full)
-        return;
-
-    if (!name)
-        return;
-
-    /* Skip entries before the read offset */
-    if (ctx->entry_idx < ctx->skip) {
-        ctx->entry_idx++;
-        return;
+    if (ocb->pos < ocb->dir_idx) {
+        ocb->dir_idx = 0;
+        ocb->dir_off = 0;
     }
+    for (unsigned n = 0; n < CPIOFS_DIR_SCAN; ++n) {
+        size_t next = ocb->dir_off;
+        const char *name;
 
-    if (ioserv_dirent_add(ctx->dp, ctx->max_bytes, &ctx->used_bytes,
-                          cpiofs_inode(info->data), 0, name,
-                          strlen(name)) < 0) {
-        ctx->full = true;
-        return;
+        if (!cpio_next(cpio_base, cpio_size, &next, &info))
+            return true; /* the end */
+        name = cpio_child_name(info.filename, prefix, (size_t) ocb->prefix_len);
+        if (name && ocb->dir_idx >= ocb->pos) {
+            if (ioserv_dirent_add(dp, max_bytes, used, cpiofs_inode(info.data),
+                                  0, name, strlen(name)) < 0) {
+                *full = true;
+                return true; /* it and the rest go in the next read */
+            }
+            ocb->pos = ocb->dir_idx + 1;
+        }
+        if (name)
+            ocb->dir_idx++;
+        ocb->dir_off = next;
     }
-    ctx->entry_idx++;
+    return *used != 0;
 }
 
+/* A read of a directory gives the entries from the offset on, one index per
+ * entry. A cursor in the archive makes each read go on from where the last one
+ * stopped; one after a seek back starts from the beginning. The offset lock is
+ * held for CPIOFS_DIR_SCAN entries at most at a time, and the entries of one
+ * read are taken in one hold, so each goes to one reader.
+ */
 static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
 {
     struct cpiofs_ocb *ocb = handle;
@@ -644,27 +649,26 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
 
     /* Use the message buffer area for directory entries */
     struct dirent *dp = (struct dirent *) (void *) msg;
-    struct readdir_ctx ctx = {
-        .ctp = ctp,
-        .dp = dp,
-        .max_bytes = min((size_t) msg->i.nbytes, ioserv_msg_room(ctp)),
-        .used_bytes = 0,
-        .entry_idx = 0,
-        .skip = (int) ocb->pos,
-        .prefix = ocb->prefix_len > 0 ? ocb->prefix : NULL,
-        .prefix_len = ocb->prefix_len,
-    };
+    size_t max_bytes = min((size_t) msg->i.nbytes, ioserv_msg_room(ctp));
+    size_t used = 0;
+    bool full = false;
+    bool done;
 
-    cpio_iterate(cpio_base, cpio_size, readdir_cb, &ctx);
-    if (ctx.full && ctx.used_bytes == 0)
+    /* The entries go out in this worker's own message buffer, so the lock ends
+     * with each step.
+     */
+    do {
+        root_mutex_lock(&ocb->pos_lock);
+        done = readdir_step(ocb, dp, max_bytes, &used, &full);
+        proc_pgrp_loader_window(PGRP_WINDOW_FILE_POS, ctp->info.pid);
+        pthread_mutex_unlock(&ocb->pos_lock);
+    } while (!done);
+    if (full && used == 0)
         return EINVAL;
 
-    /* Update position for next readdir call */
-    ocb->pos = ctx.entry_idx;
-
-    _IO_SET_READ_NBYTES(ctp, ctx.used_bytes);
-    if (ctx.used_bytes > 0) {
-        SETIOV(ctp->iov, dp, ctx.used_bytes);
+    _IO_SET_READ_NBYTES(ctp, used);
+    if (used > 0) {
+        SETIOV(ctp->iov, dp, used);
         return IOSERV_NPARTS(1);
     }
     return EOK;

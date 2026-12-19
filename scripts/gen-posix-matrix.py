@@ -753,9 +753,36 @@ STUB_OVERRIDES = {
         "is overwritten. Only pages marked modified are "
         "written: the first store to a clean page sets its dirty bit, and the "
         "kernel sets it for its own stores, also for a page a faulted copy may "
-        "not have reached",
+        "not have reached. MS_INVALIDATE reads the range's cached pages again "
+        "in place, below the file's size, and every mapping keeps them; a "
+        "page holding a store not written below the size the call takes is "
+        "left as it is, also one made while the call runs, whatever it "
+        "stores (the kernel holds the page's tracked write access while it "
+        "changes it, and such a store breaks that with no wait); a page mapped by more than 16 "
+        "tracked mappings that can store, or whose refresh cannot take that "
+        "access in time, is left too and fails the call with EAGAIN after the "
+        "rest (ENOMEM for one the kernel has no memory to stage); a store past that size is zeroed, and a page "
+        "wholly past it dropped, as a write-back drops it; when the size cannot be taken the "
+        "call fails as a write-back does and reads nothing again, the pages "
+        "staying modified. The file's bytes go over stores through a "
+        "MAP_NOSYNCFILE mapping; a page whose dirty-bit look fails is left too "
+        "and fails the call (ENOMEM, EBUSY or EINVAL as the look gives it, "
+        "else EIO), and the object locks, the sizes, the MS_SYNC flush and the "
+        "reads of all the range's mappings have 5 seconds in all from the "
+        "call's start (ETIMEDOUT); no page write is begun past that, but one "
+        "begun is waited for, as one given up could land over a later one",
     ),
 }
+
+# An exit publishes its status before its unmap writes the child's MAP_SHARED
+# stores back (docs/shared-file-dirty-tracking.md, "Exit status and write-back").
+EXIT_BEFORE_WRITEBACK = (
+    "a call made while a child is exiting can return its status before the "
+    "exit has written back the child's stores through a tracked MAP_SHARED "
+    "file mapping; a parent already waiting is answered after that write-back, "
+    "whose failures are only logged. A child that needs its stores in the file "
+    "first calls msync(MS_SYNC) on the range and checks that it succeeded"
+)
 
 DESIGN_NOTES = {
     "pwrite": "a growing shared-memory write publishes EOF after its destination "
@@ -799,7 +826,10 @@ DESIGN_NOTES = {
     "signal() installs without SA_RESTART, so a caught signal interrupts a "
     "blocked call with EINTR",
     "sigprocmask": "signal masks retained for POSIX signal APIs",
-    "waitpid": "returns -1/EINTR for a caught signal (signals-test.c eintr_waitpid)",
+    "waitpid": "returns -1/EINTR for a caught signal (signals-test.c eintr_waitpid); "
+    + EXIT_BEFORE_WRITEBACK,
+    "wait": EXIT_BEFORE_WRITEBACK,
+    "waitid": EXIT_BEFORE_WRITEBACK,
     "pthread_cond_timedwait": "a caught signal is a spurious wakeup returning 0, never EINTR",
     "pthread_cond_wait": "a caught signal is a spurious wakeup returning 0, never EINTR (signals-test.c eintr_cond_wait)",
     "sem_timedwait": "returns -1/EINTR for a caught signal on unnamed semaphores",

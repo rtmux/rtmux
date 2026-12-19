@@ -341,6 +341,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A notification send held between its unlock and its lend must not lend
     # once its notification, replaced or new, has been received.
     stage suite --notification-lend-window
+    # A receive that ends a pending loan as it blocks must not come back at
+    # the lent priority while the settle on the hart it left is held.
+    stage suite --pending-loan-held
     # An inherited fd closed and reopened while its spawn's loader is held
     # before the dup key or before the _IO_DUP must never pass its new file on.
     stage suite --dup-reopen
@@ -378,6 +381,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # size alone, held before its copy or failed at its reserve or its copy.
     # First, shared mappings that fail: each object is released once.
     stage suite --write-undo
+    # A read at the offset of /, /sys or /cap, held after it read the offset:
+    # a second read, a seek or a directory read on the descriptor waits for it.
+    stage suite --file-offset
     # A request that reaches the mapped-file cleaner after its pass walked
     # the list must get a pass of its own, not wait for the stale timer.
     stage suite --sticky-cleaner-window
@@ -757,9 +763,11 @@ fi
 
 # Sporadic-server budget probe: a SPORADIC thread must drop to its low priority
 # when its budget is spent so a mid-priority competitor on the same hart runs.
+# On one hart it talks to the fault-injection helper over pipes.
 if test "$rtmux_run" = "sporadic-budget"; then
     echo "RTMux sporadic-budget: BEGIN"
-    if /bin/sporadic-budget; then
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && /bin/sporadic-budget; then
         echo "RTMux sporadic-budget: PASS"
     else
         echo "RTMux sporadic-budget: FAIL"

@@ -26,7 +26,12 @@ int kdecl ksys_connect_detach(thread_t *act,
                               struct kcall_args_connect_detach *kap);
 int kdecl ksys_connect_client_info(thread_t *act,
                                    struct kcall_args_connect_client_info *kap);
-void connect_detach_complete(thread_t *thp);
+bool connect_detach_complete(thread_t *thp, bool preemptible);
+int detach_vthread_end(process_t *prp,
+                       const connect_t *cop,
+                       uint64_t coid_context,
+                       unsigned i,
+                       uint64_t send_gen);
 int kdecl ksys_connect_server_info(thread_t *act,
                                    struct kcall_args_connect_server_info *kap);
 int kdecl ksys_connect_flags(thread_t *act,
@@ -296,6 +301,12 @@ int xfer_iov_sum(thread_t *act,
                  unsigned slot,
                  size_t *bytes);
 
+/* The parts of one mapping step of a transfer (struct xfer_walk's dmarked, and
+ * mm_map_xfer's *pmarked) can note as marked: one bit each. A step maps
+ * XFER_IOV_NUM parts at most (kernel/xfer/core.c).
+ */
+#define XFER_MARKED_MAX 32
+
 /* A copy position over two iov vectors. dst/src, dparts/sparts and doff/soff
  * are the current entry, the entries left from it and the bytes already moved
  * within it; xferiov advances them as it goes. A bound is the process boundary
@@ -310,7 +321,17 @@ struct xfer_walk {
     uintptr_t dbound, sbound;
     struct xfer_spent *spent;
     bool in_copy; /* set while bytes move: a fault then is not an entry's */
+
+    /* Bit i: dfirst[i] maps a page through an entry whose write access a page
+     * refresh holds (mm_map_xfer), whose mark the walk breaks in dprp at the
+     * user address duva[i] names before the first byte it copies there.
+     */
+    uint32_t dmarked;
+    const iov_t *dfirst, *duva;
+    process_t *dprp;
 };
+_Static_assert(XFER_MARKED_MAX <= 8 * sizeof(((struct xfer_walk *) 0)->dmarked),
+               "dmarked has a bit for each part it can note");
 
 int(xferiov)(thread_t *sthp, struct xfer_walk *w);
 
@@ -547,6 +568,8 @@ bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
 void inject_thread_create_counted(const process_t *prp);
 void inject_timer_settime_window(const process_t *prp);
+void inject_page_refresh_window(const thread_t *act);
+void inject_xfer_store_window(const process_t *dprp);
 void inject_notification_lend_window(void);
 void inject_stop_window(const thread_t *thp);
 void inject_exit_heir_window(const process_t *prp);
@@ -568,6 +591,7 @@ void inject_send_handoff_window(const process_t *prp);
 void inject_cap_sweep_window(const process_t *swept);
 void inject_netcon_ready_window(const process_t *prp);
 void inject_remote_end_window(const process_t *prp);
+void inject_remote_forward_window(const process_t *prp);
 void inject_runmask_move_window(const process_t *prp);
 void inject_netcon_ready_passed(void);
 void inject_loan_match_window(const channel_t *chp);
@@ -599,11 +623,28 @@ void inject_steal_stall(thread_t *thp);
 void inject_reprio_stall(thread_t *thp);
 void inject_reprio_lock_stall(thread_t *thp);
 void inject_ready_link_stall(thread_t *thp);
+void inject_sched_set_stall(thread_t *thp);
+void inject_sched_set_free_stall(thread_t *thp);
+void inject_note_spent_wake(const thread_t *act);
+void inject_note_handed_pin_wait(void);
+void inject_prio_settle_stall(thread_t *thp);
 void inject_switch_unblock(unsigned cpu);
 extern atomic_uint inject_empty_steal_locks;
 extern atomic_uint inject_as_slock_takes;
+extern atomic_uint inject_sched_set_waits;
+extern atomic_ullong
+    inject_sched_set_waited; /* pid << 32 | tid + 1, the last */
 #define inject_note_as_slock() \
     atomic_fetch_add_explicit(&inject_as_slock_takes, 1, memory_order_relaxed)
+#define inject_note_sched_set_wait(thp)                                        \
+    do {                                                                       \
+        atomic_store_explicit(                                                 \
+            &inject_sched_set_waited,                                          \
+            (unsigned long long) (thp)->process->pid << 32 | ((thp)->tid + 1), \
+            memory_order_relaxed);                                             \
+        atomic_fetch_add_explicit(&inject_sched_set_waits, 1,                  \
+                                  memory_order_release);                       \
+    } while (0)
 #define inject_note_empty_steal_lock(dpp)                           \
     do {                                                            \
         if (!DISPATCH_ANY(dpp))                                     \
@@ -705,6 +746,23 @@ static inline void inject_ready_link_stall(thread_t *thp)
 {
     (void) thp;
 }
+static inline void inject_sched_set_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_sched_set_free_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_note_spent_wake(const thread_t *act)
+{
+    (void) act;
+}
+static inline void inject_note_handed_pin_wait(void) {}
+static inline void inject_prio_settle_stall(thread_t *thp)
+{
+    (void) thp;
+}
 static inline void inject_switch_unblock(unsigned cpu)
 {
     (void) cpu;
@@ -712,6 +770,7 @@ static inline void inject_switch_unblock(unsigned cpu)
 #define inject_note_empty_steal_lock(dpp) ((void) 0)
 #define inject_note_futile_steal_lock(scan, src) ((void) 0)
 #define inject_note_as_slock() ((void) 0)
+#define inject_note_sched_set_wait(thp) ((void) (thp))
 static inline void inject_ready_stall(thread_t *thp)
 {
     (void) thp;
@@ -897,6 +956,14 @@ static inline void inject_timer_settime_window(const process_t *prp)
 {
     (void) prp;
 }
+static inline void inject_page_refresh_window(const thread_t *act)
+{
+    (void) act;
+}
+static inline void inject_xfer_store_window(const process_t *dprp)
+{
+    (void) dprp;
+}
 static inline void inject_notification_lend_window(void) {}
 static inline void inject_stop_window(const thread_t *thp)
 {
@@ -984,6 +1051,10 @@ static inline void inject_netcon_ready_window(const process_t *prp)
 }
 static inline void inject_netcon_ready_passed(void) {}
 static inline void inject_remote_end_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_remote_forward_window(const process_t *prp)
 {
     (void) prp;
 }

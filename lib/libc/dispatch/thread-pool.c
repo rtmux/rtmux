@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/dispatch.h>
+#include "pi-lock.h"
 #include "state.h"
 
 static void thread_pool_attr_normalize(thread_pool_attr_t *tpattr)
@@ -26,7 +27,11 @@ thread_pool_t *thread_pool_create(thread_pool_attr_t *attr, unsigned flags)
 {
     thread_pool_t *pool;
     struct _pool_properties *props;
-    static const pthread_mutex_t _pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+    /* Priority inheritance: a worker back from its reply takes the lock at its
+     * own priority, and one just handed a request takes it at the client's.
+     */
+    static const pthread_mutex_t _pool_mutex = LIBC_PI_MUTEX_INITIALIZER;
 
     if (!(pool = malloc(sizeof *pool))) {
         return NULL;

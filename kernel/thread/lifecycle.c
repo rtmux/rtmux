@@ -57,7 +57,8 @@ static void thread_recycle_reset(thread_t *thp)
      * free: a stale link would misqueue a later departure or cancel.
      */
     thp->prio_defer_next = NULL;
-    thp->prio_defer_cpu = 0;
+    thp->prio_defer_pprev = NULL;
+    thp->prio_defer_owed = 0;
     thp->blocked_on = NULL;
     atomic_store_explicit(&thp->sync_owner_flags, 0, memory_order_relaxed);
     atomic_store_explicit(&thp->sync_wait_key, 0, memory_order_relaxed);
@@ -100,6 +101,7 @@ static void thread_recycle_reset(thread_t *thp)
     thp->trap_aux.kernel_tp = 0;
     memset(thp->kcall_c_args, 0, sizeof(thp->kcall_c_args));
     thp->destroy_claim = 0;
+    thp->sched_setting = 0;
     thp->pin_count = 0;
     memset(thp->held_ceilings, 0, sizeof(thp->held_ceilings));
     thp->held_ceiling_n = 0;
@@ -621,12 +623,27 @@ void rdecl tthread_unpin(thread_t *thp)
     }
 }
 
+/* Wait until no pin of thp is left. One of them may be a scheduling change that
+ * a destroy handed its sporadic cleanup (sched_set_handed): its release waits a
+ * grace period, which needs this hart too, so that wait takes interrupts and
+ * reports a quiescent state each pass, as sched_set_final does. Only a reap
+ * that waits in place gets here with that pin still held: thread_reap_poll,
+ * which runs masked, takes thp only once its pins are gone.
+ */
 static bool tthread_wait_unpinned(thread_t *thp)
 {
     bool waited = false;
+    bool handed = false;
 
     while (__atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE) != 0) {
+        if (!waited && sched_set_handed(thp)) {
+            handed = true;
+            inject_note_handed_pin_wait();
+            interrupt_enable_unnested();
+        }
         waited = true;
+        if (handed)
+            rcu_sched_quiescent();
         __asm__ __volatile__("" ::: "memory");
     }
     return waited;
@@ -1096,6 +1113,7 @@ retry_add:
 
     /* Stash some stuff for use in the WAAA special return code */
     thp->args.wa.creation_loan = start != inherit;
+    thp->args.wa.sched_pending = false;
     thp->args.wa.attr = NULL;
     if (kattr) {
         thp->args.wa.kattr = *kattr;
@@ -1354,11 +1372,6 @@ static void thread_reap_finish(process_t *prp, thread_t *thp)
     thread_soul_free(prp, thp);
     thread_reap_done(prp);
 }
-
-/* How long thread_destroy waits for its grace period before deferring the rest
- * to thread_reap_poll; a longer one means a hart held in a long kernel call.
- */
-#define THREAD_REAP_WAIT_NS 1000000ULL
 
 /* Reaps whose grace period outlasted thread_destroy's wait, newest first.
  * Lock-free: a push races only another push or the poll's whole-list take.
@@ -1711,11 +1724,6 @@ void rdecl thread_destroy(thread_t *thp)
 
         thread_exit_handover(prp, thp);
 
-        /* Clean up after a SPORADIC thread */
-        if (thp->policy == SCHED_SPORADIC) {
-            sched_ss_cleanup(thp);
-        }
-
         /* Release attached interrupts (the process's own list). With the timers
          * handed over, a detach that released or moved an entry has drained
          * handlers on every hart; otherwise flush to wait out a timer or
@@ -1740,6 +1748,19 @@ void rdecl thread_destroy(thread_t *thp)
                                  -1, 0, NULL);
         }
     }
+
+    /* Clean up after a SPORADIC thread, not while a scheduling change on
+     * another hart (a SchedSet that pinned thp) is at it, and refuse any that
+     * comes after. Here, not in the teardown above, which a thread process exit
+     * stamped dead skips: every thread passes before its schedinfo is cleared,
+     * and the first pass, which closes the claim, is the one that cleans up (a
+     * zombie's reap comes back here). A change that outlasts the close's wait
+     * is handed the cleanup instead (sched_set_handed): the schedinfo is then
+     * its own until it drops its pin, and the reap below leaves the free to
+     * thread_reap_poll, which waits for that.
+     */
+    if (sched_set_final(thp) && thp->policy == SCHED_SPORADIC)
+        sched_ss_cleanup(thp);
 
     (void) thread_set_as_prp(thp, NULL);
 
@@ -1864,8 +1885,9 @@ void rdecl thread_destroy(thread_t *thp)
         post_cpu_cycles = t1 - post_vec_end_cycles;
     }
 
-    thp->schedinfo.rr_ticks =
-        0; /* sanity check before we return it to the pool */
+    /* sanity check before we return it to the pool */
+    if (!sched_set_handed(thp))
+        thp->schedinfo.rr_ticks = 0;
 
     /* Free the name if it was allocated */
     if (thp->name) {
@@ -1923,11 +1945,15 @@ void rdecl thread_destroy(thread_t *thp)
         /* A grace period outlasting the wait (a hart in a long kernel call)
          * finishes in thread_reap_poll rather than hold this hart, and on the
          * boot hart every timer. Idle harts poll on their bounded idle timer.
-         * With timers disabled no later poll may come, so wait here.
+         * With timers disabled no later poll may come, so wait here. So does
+         * one whose scheduling change still holds the claim: the free waits for
+         * its pin, which it drops once it has cleaned up.
          */
         if (kopt.disable_timer) {
             rcu_sched_synchronize();
-        } else if (!rcu_sched_try_synchronize(THREAD_REAP_WAIT_NS, &gp)) {
+        } else if (!rcu_sched_try_synchronize(THREAD_REAP_WAIT_NS, &gp) ||
+                   (sched_set_handed(thp) &&
+                    __atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE))) {
             thread_reap_queue(thp, &gp);
             return;
         }
@@ -2005,6 +2031,14 @@ void rdecl thread_specret(thread_t *thp)
     uintptr_t stack_top;
     uintptr_t new_sp;
     int verify;
+
+    /* A pass that gave its hart up before the explicit policy goes on there:
+     * everything before it is done, the creator woken included.
+     */
+    if (thp->args.wa.sched_pending) {
+        attr = thp->args.wa.real_attr;
+        goto explicit_sched;
+    }
 
     thp->status = (void *) (uintptr_t) EFAULT;
     if ((attr = thp->args.wa.attr)) {
@@ -2194,10 +2228,29 @@ void rdecl thread_specret(thread_t *thp)
             ready(parent);
     }
 
-    /* Change priority only once the creator runs, to avoid an inversion. */
-    if (attr && (attr->flags & PTHREAD_EXPLICIT_SCHED))
-        (void) sched_thread(thp, attr->policy,
-                            (struct sched_param *) &attr->sched_param);
+    /* Change priority only once the creator runs, to avoid an inversion. A
+     * SchedSet of thp on another hart may hold the claim through a grace
+     * period: rather than wait it out with a thread to switch to, give the hart
+     * up and come back here (sched_pending), the special return still pending;
+     * kernel_exit takes the reschedule first (RTMUX_ITF_SPECRET_YIELD).
+     */
+explicit_sched:
+    if (attr && (attr->flags & PTHREAD_EXPLICIT_SCHED)) {
+        int status = sched_set_claim(thp, thp);
+
+        if (status == EAGAIN) {
+            thp->args.wa.sched_pending = true;
+            ITF_SET(thp, RTMUX_ITF_SPECRET_YIELD);
+            unspecret_kernel();
+            return;
+        }
+        thp->args.wa.sched_pending = false;
+        if (status == EOK) {
+            (void) sched_thread(thp, attr->policy,
+                                (struct sched_param *) &attr->sched_param);
+            sched_set_release(thp);
+        }
+    }
 
     /* The creator runs again: end its creation loan, after any explicit policy
      * has set the new base. A SchedSet since the create has already ended it.

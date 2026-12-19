@@ -26,6 +26,7 @@ the exact configuration of that run.
 | Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time lateness under abuse, non-blocking lane |
 | Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time soak on the instruction-count clock, whole-run lateness rather than one path's count, nightly |
 | Merge into a live cached page (`KPAGE_MERGE`) | one 4 KiB page per call; a pending preemption waits for at most one piece of 256 bytes (64 compare-and-swaps), and interrupts are off around one attempt of one compare-and-swap at a time; a thread that stores to the same word without a pause can make them fail, and roottask gives up after 1000 calls in a row that changed nothing (a growth fails with `EAGAIN`, a zeroing leaves the rest of the page) | bound by construction (`kernel/ext/as-memcpy.c`, `scripts/preempt-inventory.txt`); no time sample in any lane: the interrupts-off counter of `rt-check-instr` times spin-lock holds and the trap and idle-exit windows that open it themselves, and the call is in neither | qemu-only PB-TIMER-RDTIME | observation-only: a bound by construction, not a time |
+| Refresh a cached file page in place (`KPAGE_REFRESH`), and a store that meets it | one 4 KiB page per call, not preempted: two walks of at most `PAGE_REFRESH_ALIAS_MAX` (16) tracked entries and the merge of the page from a kernel copy (16 pieces of 256 bytes, 64 compare-and-swaps each at most) under `as_slock` with interrupts off; between them, with no lock held, one TLB shootdown per address space marked and one transfer step of each other hart (`XFER_STEP_BYTES`, 8 KiB), both waits letting interrupts in on every pass and cut at `KREFRESH_WAIT_US` (2 ms), after which the access goes back with no merge (`EAGAIN`); roottask makes a timed-out call again, 4 calls in all (`KREFRESH_CALLS`). No writer waits for a refresh: a user or `SUM` store through a marked entry, a transfer that meets the mark, and a robust hand-off or a dead owner's cleanup break the mark, at the cost of one `as_slock` hold and one entry update per page broken, at most 32 in a transfer step (`page_refresh_break`), and the refresh then merges nothing (`EBUSY`) | bound by construction (`kernel/mm/page-refresh.c`, `scripts/preempt-inventory.txt`); no time sample in any lane | qemu-only PB-TIMER-RDTIME | observation-only: a bound by construction, not a time |
 | LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
 | Null kernel call instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Null kernel call instruction count |
 | Same-priority yield round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Yield round trip instruction count |
@@ -5627,19 +5628,42 @@ The rows below are the segments gated so far:
 - direct message round trip: `msg_send` to a higher-priority thread of the same
   process, which receives and replies, so one send, one receive and one reply.
 - priority-donating and notification round trips: the same send with a server below
-  the client, and a notification sent and taken off again;
+  the client, and a notification sent and taken off again. The message round
+  trips rose by 13 and by 54 when a wakeup came to read the priority it goes by
+  only after it has made the thread READY or RUNNING, behind a full fence, and a
+  priority change of a waiting thread to look again behind one
+  (`ready_queue_prio`, `reprio_missed_wake`), by a further 3 each when kernel
+  exit's test for special-return work left its straight line (the exit that
+  follows a reschedule now jumps to it and back), and by a further 10 and 5 when
+  each wake came to look whether a settle of the thread's priority is still
+  queued and mark it to settle itself before it resumes (`thread_note_wakeup`,
+  `RTMUX_ATF_PRIO_SETTLE`), by a further 3 and 4 when each checkpoint of a
+  detach came to test for a reschedule posted on the thread as well
+  (`RESCHED_POSTED`), and by a further 25 and 23 when each send came to leave
+  its coid on the thread for a detach's wakes to mark, then take it back with an
+  exchange and test it, and its hand-off to fence before it publishes the wait
+  (`send_coid`, `send_detach_recheck`);
 - semaphore round trip: `sem_post` to a same-priority peer and `sem_wait` for its
   post, so a sync wait on a chain, a wake and two context switches. Sync chains
   are keyed by physical address, so a semaphore that shares its chain with an
   unrelated waiter pays a longer walk depending on page placement alone; the row
   measures four adjacent semaphore pairs and keeps the lowest settled count.
-  The walk past an unrelated waiter on a shared chain is therefore not gated;
+  The walk past an unrelated waiter on a shared chain is therefore not gated.
+  The row rose by 14 when the wake came to read the priority it queues the
+  thread at only after it has made the thread READY, behind a full fence, so
+  that a priority change racing the wake is never lost (`ready_queue_prio`),
+  and by a further 10 when the wake came to look for a queued settle of the
+  thread's priority (`thread_note_wakeup`);
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
 - connection lifecycle: a channel created, one connection attached and detached, the
   channel destroyed, one sample each. Its count above the channel row is the
-  connection's share;
+  connection's share. It rose by 11 when each checkpoint of the detach came to
+  test for a reschedule posted on the thread as well (`RESCHED_POSTED`), and by
+  a further 25 when the detach's wakes came to read each thread's send mark,
+  fence, and read its wake count before its state (`send_coid`,
+  `force_ready_wait`);
 - connection reuse: one connection attached and detached on a channel kept across the
   samples. A last client detach from a channel made without the disconnect notice used
   to leave the server's side of the connection published until the channel was
@@ -5647,7 +5671,11 @@ The rows below are the segments gated so far:
   (the count rose by 12 per cycle, and the attach failed after 8400 to 12900 cycles);
   the next attach to the server now reaps it and defers the free past a grace period,
   so this row repeats and includes the reap but not that grace period, which an attach
-  in four waits for (the gate keeps the lowest samples).
+  in four waits for (the gate keeps the lowest samples). It rose by 17 when each
+  checkpoint of the detach came to test for a reschedule posted on the thread as
+  well (`RESCHED_POSTED`), and by a further 25 when the detach's wakes came to
+  read each thread's send mark, fence, and read its wake count before its state
+  (`send_coid`, `force_ready_wait`).
 
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
@@ -5719,9 +5747,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6196
-p99-count: 6196
-budget-count: 6196
+max-count: 6250
+p99-count: 6250
+budget-count: 6250
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5738,9 +5766,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7780
-p99-count: 7780
-budget-count: 7780
+max-count: 7869
+p99-count: 7869
+budget-count: 7869
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5776,9 +5804,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5415
-p99-count: 5415
-budget-count: 5415
+max-count: 5439
+p99-count: 5439
+budget-count: 5439
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5814,9 +5842,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10820
-p99-count: 10820
-budget-count: 10820
+max-count: 10856
+p99-count: 10856
+budget-count: 10856
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5833,9 +5861,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 4360
-p99-count: 4360
-budget-count: 4360
+max-count: 4402
+p99-count: 4402
+budget-count: 4402
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

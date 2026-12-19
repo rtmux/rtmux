@@ -153,7 +153,7 @@ static const struct toolbox_applet applets[] = {
     {"inject", applet_inject,
      "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "
      "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status "
-     "SITE | site-release "
+     "SITE | site-ended SITE | site-release "
      "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
      "imto-arm-is PID | "
      "imto-disarmed | check-stall-arm SITE | check-snapshot | "
@@ -168,8 +168,13 @@ static const struct toolbox_applet applets[] = {
      "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
      "MS | "
      "stall-reprio PID TID MS | stall-reprio-lock PID TID MS | "
-     "stall-ready-link PID TID MS | stall-timer-fire PID TID MS | "
+     "stall-ready-link PID TID MS | stall-sched-set PID TID MS | "
+     "stall-sched-set-free PID TID MS | "
+     "stall-prio-settle PID TID MS | "
+     "stall-timer-fire PID TID MS | "
      "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "
+     "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "
+     "handed-pin-waits [reset] | "
      "as-lock-stats | "
      "serve | "
      "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "
@@ -198,7 +203,7 @@ static const struct toolbox_applet applets[] = {
      "stall-loan-match PID CHID | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-netcon-ready PID MS | stall-runmask-move PID MS | "
-     "stall-remote-end PID MS | "
+     "stall-remote-end PID MS | stall-remote-forward PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
      "exit-overlaps MIN | stall-thread-counted PID MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
@@ -231,7 +236,8 @@ static const struct toolbox_applet applets[] = {
      "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "
      "stall-attach-publish PID MS | stall-event-copied PID MS | "
      "stall-detach PID MS | stall-detach-preempt PID MS | "
-     "stall-detach-woke PID MS | "
+     "stall-detach-woke PID MS | stall-page-refresh PID MS | "
+     "stall-xfer-store PID MS | "
      "fail-cred-alloc PID | "
      "soul-grow POOL PID | soul-grow-status"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
@@ -3452,6 +3458,18 @@ struct inject_arm_case {
     unsigned op, site;
 };
 
+/* Print SCHED_STATS count which as name=N, reset to 0 by the read if reset; the
+ * applet's exit status.
+ */
+static int inject_sched_stat(const char *name, unsigned which, bool reset)
+{
+    int rc = inject_call(INJECT_OP_SCHED_STATS, which, reset);
+
+    if (rc >= 0)
+        printf("%s=%d\n", name, rc);
+    return rc >= 0 ? 0 : 1;
+}
+
 static int inject_parse_u64(const char *text, uint64_t *value)
 {
     char *end;
@@ -3496,8 +3514,12 @@ static int inject_check_stall_arm(const char *name)
         {"timer-fire", INJECT_OP_STALL_TIMER_FIRE, STALL_TIMER_FIRE},
         {"steal", INJECT_OP_STALL_STEAL, STALL_STEAL},
         {"reprio", INJECT_OP_STALL_REPRIO, STALL_REPRIO},
+        {"sched-set-free", INJECT_OP_STALL_SCHED_SET_FREE,
+         STALL_SCHED_SET_FREE},
         {"reprio-lock", INJECT_OP_STALL_REPRIO_LOCK, STALL_REPRIO_LOCK},
         {"ready-link", INJECT_OP_STALL_READY_LINK, STALL_READY_LINK},
+        {"sched-set", INJECT_OP_STALL_SCHED_SET, STALL_SCHED_SET},
+        {"prio-settle", INJECT_OP_STALL_PRIO_SETTLE, STALL_PRIO_SETTLE},
         {"block", INJECT_OP_STALL_BLOCK, STALL_BLOCK},
         {"cap-peek", INJECT_OP_STALL_CAP_PEEK, STALL_CAP_PEEK},
         {"send-pick", INJECT_OP_STALL_SEND_PICK, STALL_SEND_PICK},
@@ -4231,6 +4253,7 @@ static int applet_inject(int argc, char **argv)
                              !strcmp(argv[1], "site-watch") ||
                              !strcmp(argv[1], "site-watch-spin") ||
                              !strcmp(argv[1], "site-status") ||
+                             !strcmp(argv[1], "site-ended") ||
                              !strcmp(argv[1], "site-release"))) {
         static const char *const names[] = {
             [STALL_LOCK] = "lock",
@@ -4250,8 +4273,13 @@ static int applet_inject(int argc, char **argv)
             [STALL_STEAL] = "steal",
             [STALL_CANCEL] = "cancel",
             [STALL_REPRIO] = "reprio",
+            [STALL_SCHED_SET_FREE] = "sched-set-free",
+            /* Not a flag: sched-set-free-ack reads what it holds. */
+            [INJECT_SITE_SCHED_SET_FREE_YIELD] = "sched-set-free-yield",
             [STALL_REPRIO_LOCK] = "reprio-lock",
             [STALL_READY_LINK] = "ready-link",
+            [STALL_SCHED_SET] = "sched-set",
+            [STALL_PRIO_SETTLE] = "prio-settle",
             [STALL_UNBLOCK_FORCE] = "unblock-force",
             [STALL_UNBLOCK_REPLY] = "unblock-reply",
             [STALL_KPAGE_ZERO] = "kpage-zero",
@@ -4285,11 +4313,14 @@ static int applet_inject(int argc, char **argv)
             [STALL_KEYDATA] = "keydata",
             [STALL_CAP_SWEEP] = "cap-sweep",
             [STALL_REMOTE_END] = "remote-end",
+            [STALL_REMOTE_FORWARD] = "remote-forward",
             [STALL_ATTACH_PUBLISH] = "attach-publish",
             [STALL_EVENT_COPIED] = "event-copied",
             [STALL_DETACH] = "detach",
             [STALL_DETACH_PREEMPT] = "detach-preempt",
             [STALL_DETACH_WOKE] = "detach-woke",
+            [STALL_PAGE_REFRESH] = "page-refresh",
+            [STALL_XFER_STORE] = "xfer-store",
             [STALL_ARM] = "arm",
             [STALL_NETCON_READY] = "netcon-ready",
             [INJECT_SITE_TURNSTILE] = "turnstile",
@@ -4338,8 +4369,16 @@ static int applet_inject(int argc, char **argv)
             return 2;
         if (!strcmp(argv[1], "site-release"))
             return inject_call(INJECT_OP_SITE_RELEASE, site, 0) != 0;
-        if (!strcmp(argv[1], "site-status")) {
-            rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
+        if (!strcmp(argv[1], "site-status") || !strcmp(argv[1], "site-ended")) {
+            /* site-ended: whether the site's last hold ended on a release made
+             * while it held, for a stall site only.
+             */
+            bool ended = !strcmp(argv[1], "site-ended");
+
+            if (ended && site >= STALL_SITES)
+                return 2;
+            rc = inject_call(INJECT_OP_SITE_STATUS, site,
+                             ended ? INJECT_STATUS_RELEASE_ENDED : 0);
             return rc < 0 ? 4 : rc == 1 ? 0 : rc == 0 ? 3 : 4;
         }
         bool spin = !strcmp(argv[1], "site-watch-spin");
@@ -4456,8 +4495,17 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 5 && !strcmp(argv[1], "stall-reprio-lock")) {
         return inject_tid_arm(INJECT_OP_STALL_REPRIO_LOCK, argv[2], argv[3],
                               argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-sched-set-free")) {
+        return inject_tid_arm(INJECT_OP_STALL_SCHED_SET_FREE, argv[2], argv[3],
+                              argv[4]);
     } else if (argc == 5 && !strcmp(argv[1], "stall-ready-link")) {
         return inject_tid_arm(INJECT_OP_STALL_READY_LINK, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-sched-set")) {
+        return inject_tid_arm(INJECT_OP_STALL_SCHED_SET, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-prio-settle")) {
+        return inject_tid_arm(INJECT_OP_STALL_PRIO_SETTLE, argv[2], argv[3],
                               argv[4]);
     } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "stall-block")) {
         return inject_tid_arm(INJECT_OP_STALL_BLOCK, argv[2], argv[3],
@@ -4604,6 +4652,46 @@ static int applet_inject(int argc, char **argv)
         if (idle >= 0)
             printf("futile-steal-locks=%d %d\n", rc, idle);
         return idle >= 0 ? 0 : 1;
+    } else if (argc == 4 && !strcmp(argv[1], "sched-set-waits")) {
+        uint64_t pid, tid;
+        int last;
+
+        if (inject_parse_u64(argv[2], &pid) || pid > UINT32_MAX ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_SCHED_STATS, INJECT_SCHED_SET_WAITS, 0);
+        last = rc >= 0 ? inject_call(INJECT_OP_SCHED_STATS,
+                                     INJECT_SCHED_SET_WAITED, pid << 32 | tid)
+                       : rc;
+        if (last >= 0)
+            printf("sched-set-waits=%d last=%d\n", rc, last);
+        return last >= 0 ? 0 : 1;
+    } else if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "reset"))) &&
+               !strcmp(argv[1], "spent-wakes")) {
+        /* Wakeups on a spent sporadic budget, reset after the read with reset.
+         */
+        return inject_sched_stat("spent-wakes", INJECT_SCHED_SPENT_WAKES,
+                                 argc == 3);
+    } else if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "reset"))) &&
+               !strcmp(argv[1], "handed-pin-waits")) {
+        /* Reaps that waited in place for a pin of a handed change, reset after
+         * the read with reset.
+         */
+        return inject_sched_stat("handed-pin-waits",
+                                 INJECT_SCHED_HANDED_PIN_WAITS, argc == 3);
+    } else if (argc == 2 && !strcmp(argv[1], "sched-set-free-ack")) {
+        /* What the sched-set-free hold saw: exit 3 until it saw a thread queued
+         * above the waiter on its hart and a reschedule posted.
+         */
+        rc = inject_call(INJECT_OP_SITE_STATUS,
+                         INJECT_SITE_SCHED_SET_FREE_YIELD, 0);
+        if (rc < 0)
+            return 1;
+        if (rc == 0)
+            return 3;
+        printf("sched-set-free-ack hart=%d waiter=%d\n", (rc & 0xff) - 1,
+               rc >> 8);
+        return 0;
     } else if (argc == 2 && !strcmp(argv[1], "as-lock-stats")) {
         rc = inject_call(INJECT_OP_SCHED_STATS, 1, 0);
         if (rc >= 0)
@@ -4855,6 +4943,9 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-remote-end")) {
         rc = inject_call(INJECT_OP_STALL_REMOTE_END, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-remote-forward")) {
+        rc = inject_call(INJECT_OP_STALL_REMOTE_FORWARD,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-netcon-ready")) {
         rc = inject_call(INJECT_OP_STALL_NETCON_READY,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
@@ -5107,6 +5198,20 @@ static int applet_inject(int argc, char **argv)
                         : !strcmp(at, "-woke") ? INJECT_OP_STALL_DETACH_WOKE
                                                : INJECT_OP_STALL_DETACH_PREEMPT,
                         pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-page-refresh")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_PAGE_REFRESH, pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-xfer-store")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_XFER_STORE, pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-keydata")) {
         uint64_t pid, ms;
 
