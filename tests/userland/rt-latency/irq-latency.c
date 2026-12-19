@@ -76,6 +76,7 @@ struct drain {
     uint32_t seen_seq[NBUF];
     unsigned seen_events[NBUF];
     unsigned long total, dispatches, unexpected;
+    int no_raw;
 };
 
 /* Print one raw ring record. The "tracelogger:" prefix is the token both
@@ -122,7 +123,8 @@ static int drain_ring(volatile tracebuf_t *ring, struct drain *d)
             uint32_t header = tb->data[e].header;
             unsigned class = RTMUX_TRACE_GETEVENT_C(header);
 
-            print_raw_event(b, e, &tb->data[e]);
+            if (!d->no_raw)
+                print_raw_event(b, e, &tb->data[e]);
             d->total++;
             if (class == _TRACE_KER_CALL_C)
                 d->unexpected++;
@@ -157,8 +159,10 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "--seed=", 7)) {
             seed = strtoull(argv[i] + 7, NULL, 0);
+        } else if (!strcmp(argv[i], "--no-raw")) {
+            d.no_raw = 1;
         } else {
-            printf("irq-latency: usage: irq-latency [--seed=N]\n");
+            puts("irq-latency: usage: irq-latency [--seed=N] [--no-raw]");
             return 1;
         }
     }

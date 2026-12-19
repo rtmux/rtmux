@@ -896,7 +896,11 @@ if test "$rtmux_run" = "tracelogger-irq"; then
     /sbin/virtio-mmio
     /sbin/virtio-mmio --register-boot
     echo "RTMux tracelogger-irq: BEGIN"
-    if /bin/irq-latency; then
+    # The kcall probe sleeps, so a missed reset would trace thread states.
+    # Check the IRQ reset with kcall exits, then allocate the ring again.
+    if /bin/tracelogger --leave-thread && /bin/tracelogger 1 5 kcall &&
+       /bin/tracelogger --leave-kcall && /bin/irq-latency &&
+       /bin/irq-latency --no-raw; then
         echo "RTMux tracelogger-irq: PASS"
     else
         echo "RTMux tracelogger-irq: FAIL"
