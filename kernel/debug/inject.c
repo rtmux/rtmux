@@ -11,6 +11,7 @@
 
 #ifdef CONFIG_DEBUG_INJECT
 #include "as.h"
+#include <ipc/reply-client.h>
 #include <sv39-lookup.h>
 #include <private/inject.h>
 #include <page-refresh.h>
@@ -66,10 +67,80 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_POISON_PROCESS || op == INJECT_OP_STALL_REMOTE_PIN ||
            op == INJECT_OP_SOUL_GROW_CHECK ||
            op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_WAKE_CLAIM ||
-           op == INJECT_OP_TAKE_RACE || op == INJECT_OP_SS_STATS;
+           op == INJECT_OP_TAKE_RACE || op == INJECT_OP_SS_STATS ||
+           op == INJECT_OP_DEFER_EXIT || op == INJECT_OP_EXIT_STATUS;
 }
 
 atomic_ullong inject_spin_state;
+
+static atomic_int exit_pid; /* 0 idle, positive pid armed, -1 busy */
+static atomic_int exit_deferred_pid;
+static thread_t *_Atomic exit_held;
+
+/* Hold the exiting main thread as a transfer would. Both real teardown passes
+ * must leave it on roottask's reply queue. Release the claim when the second
+ * pass defers, delivering the wake the first pass left to the claimer. No real
+ * transfer is performed.
+ *
+ * This is the one exception to reply_client_claim's one-entry bound. Other
+ * claimers restart until the second pass calls inject_exit_take. If it never
+ * does, the claim stays held and defer-exit returns -EBUSY until reboot.
+ */
+void inject_exit_hold(process_t *prp)
+{
+    int pid = prp->pid;
+    thread_t *thp, *empty = NULL;
+    connect_t *cop;
+    channel_t *chp;
+    int held = 0;
+
+    if (!atomic_compare_exchange_strong(&exit_pid, &pid, -1))
+        return;
+    kspinlock_lock(&prp->vec_slock);
+    thp = vector_lookup2(&prp->threads, 0);
+    kspinlock_unlock(&prp->vec_slock);
+    if (thp)
+        thread_join_wait_ready(thp);
+    if (!(prp->flags & RTMUX_FLG_PROC_TERMING) ||
+        __atomic_load_n(&prp->num_active_threads, __ATOMIC_ACQUIRE) != 1 ||
+        !thp || thp->state != STATE_REPLY)
+        goto missed;
+    cop = thp->blocked_on;
+    if (!cop || TYPE_MASK(cop->type) != TYPE_CONNECTION ||
+        !(chp = cop->channel))
+        goto missed;
+    kspinlock_lock(&chp->lock);
+    if (thp->state == STATE_REPLY && thp->blocked_on == cop &&
+        thp->prev.thread && cop->channel == chp && chp->process &&
+        chp->process->pid == ROOTTASK_PID &&
+        !(thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) &&
+        atomic_compare_exchange_strong(&exit_held, &empty, thp)) {
+        ITF_SET(thp, RTMUX_ITF_MSG_DELIVERY);
+        held = 1;
+    }
+    kspinlock_unlock(&chp->lock);
+    if (held)
+        return;
+missed:
+    atomic_store(&exit_deferred_pid, -pid);
+    atomic_store(&exit_pid, 0);
+}
+
+void inject_exit_take(thread_t *thp, channel_t *chp)
+{
+    thread_t *held = thp;
+    unsigned flags = RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY;
+
+    if (!atomic_compare_exchange_strong(&exit_held, &held, NULL))
+        return;
+    kspinlock_lock(&chp->lock);
+    if (thp->state == STATE_REPLY && thp->prev.thread &&
+        (thp->internal_flags & flags) == flags)
+        atomic_store(&exit_deferred_pid, thp->process->pid);
+    kspinlock_unlock(&chp->lock);
+    msg_claim_release(chp, thp);
+    atomic_store(&exit_pid, 0);
+}
 
 /* How long an injected SchedSet failure holds the caller (us), other harts
  * kicked.
@@ -3985,6 +4056,63 @@ void kext_debug_inject(void *data)
         (void) atomic_exchange_explicit(&stall_site[STALL_IMTO_BOUNCE].pid, -1,
                                         memory_order_acq_rel);
         break;
+    case INJECT_OP_DEFER_EXIT: {
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+        bool creating = false;
+
+        if (atomic_load(&exit_pid) != 0) {
+            ret = -EBUSY;
+            break;
+        }
+
+        /* Retire libc's system thread so the exit request is the last thread.
+         * Use the normal self-reap path; its entry point must not return.
+         */
+        for (unsigned tid = 0; tid < act->process->threads.nentries; tid++) {
+            thread_t *thp;
+
+            kspinlock_lock(&act->process->vec_slock);
+            thp = vector_lookup2(&act->process->threads, tid);
+            if (thp && (thp->internal_flags & RTMUX_ITF_CREATING)) {
+                creating = true;
+                thp = NULL;
+            }
+            kspinlock_unlock(&act->process->vec_slock);
+
+            if (thp && thp != act)
+                thread_destroy(thp);
+        }
+        /* A creating thread may not count as active yet. */
+        if (creating)
+            break;
+        ret = (int) __atomic_load_n(&act->process->num_active_threads,
+                                    __ATOMIC_ACQUIRE);
+        if (ret == 1) {
+            int idle = 0;
+
+            if (!atomic_compare_exchange_strong(&exit_pid, &idle,
+                                                act->process->pid)) {
+                ret = -EBUSY;
+                break;
+            }
+            atomic_store(&exit_deferred_pid, 0);
+        }
+#else
+        ret = -ENOTSUP;
+#endif
+        break;
+    }
+    case INJECT_OP_EXIT_STATUS: {
+        int pid = atomic_load(&exit_deferred_pid);
+
+        if (arg0 && arg0 <= INT32_MAX) {
+            if (pid == (int) arg0)
+                ret = 1;
+            else if (pid == -(int) arg0)
+                ret = 2;
+        }
+        break;
+    }
     case INJECT_OP_ALLOC_STATUS:
         ret = atomic_load_explicit(&consumed, memory_order_acquire);
         break;
