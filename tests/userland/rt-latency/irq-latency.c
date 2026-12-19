@@ -76,7 +76,7 @@ struct drain {
     uint32_t seen_seq[NBUF];
     unsigned seen_events[NBUF];
     unsigned long total, dispatches, unexpected;
-    int no_raw;
+    int check_empty, no_raw;
 };
 
 /* Print one raw ring record. The "tracelogger:" prefix is the token both
@@ -95,7 +95,8 @@ static void print_raw_event(int buf,
 /* Scan the mapped ring for FLUSH'd buffers, print their records, and release
  * them.
  *
- * Count IST dispatches and any kcalls left enabled by a previous capture.
+ * An empty capture may contain only the sequence record at the start of each
+ * buffer. A normal capture must not contain kcalls.
  */
 static int drain_ring(volatile tracebuf_t *ring, struct drain *d)
 {
@@ -123,10 +124,13 @@ static int drain_ring(volatile tracebuf_t *ring, struct drain *d)
             uint32_t header = tb->data[e].header;
             unsigned class = RTMUX_TRACE_GETEVENT_C(header);
 
-            if (!d->no_raw)
+            if (!d->no_raw && !d->check_empty)
                 print_raw_event(b, e, &tb->data[e]);
             d->total++;
-            if (class == _TRACE_KER_CALL_C)
+            if (e == 0 && class == _TRACE_CONTROL_C &&
+                RTMUX_TRACE_GETEVENT(header) == _TRACE_CONTROL_BUFFER)
+                continue;
+            if (d->check_empty || class == _TRACE_KER_CALL_C)
                 d->unexpected++;
             if (class == _TRACE_INT_C &&
                 RTMUX_TRACE_GETEVENT(header) == _TRACE_IST_DISPATCH_EVENT)
@@ -159,10 +163,14 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "--seed=", 7)) {
             seed = strtoull(argv[i] + 7, NULL, 0);
+        } else if (!strcmp(argv[i], "--check-empty")) {
+            d.check_empty = 1;
         } else if (!strcmp(argv[i], "--no-raw")) {
             d.no_raw = 1;
         } else {
-            puts("irq-latency: usage: irq-latency [--seed=N] [--no-raw]");
+            puts(
+                "irq-latency: usage: irq-latency [--seed=N] [--check-empty] "
+                "[--no-raw]");
             return 1;
         }
     }
@@ -190,7 +198,10 @@ int main(int argc, char **argv)
         printf("irq-latency: FAIL mmap RTC: %s\n", strerror(errno));
         return 1;
     }
-    rtc_probe_init(&probe, rtc, seed, "irq-latency");
+    const char *tag = d.check_empty ? "irq-cleanup" : "irq-latency";
+    unsigned attempts = d.check_empty ? 1 : LAT_ITERS;
+
+    rtc_probe_init(&probe, rtc, seed, tag);
     rtc_reset(&probe);
 
     /* Allocate and map the kernel trace ring; the interrupt class is enabled
@@ -228,8 +239,10 @@ int main(int argc, char **argv)
     {
         unsigned addint[2] = {RTMUX_TRACE_ADDCLASS, RTMUX_TRACE_INT};
 
-        if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
-            trace_event(addint) == -1 || trace_cmd(RTMUX_TRACE_START) == -1) {
+        /* Leave the previous mask untouched for the cleanup check. */
+        if ((!d.check_empty && (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
+                                trace_event(addint) == -1)) ||
+            trace_cmd(RTMUX_TRACE_START) == -1) {
             printf("irq-latency: FAIL start tracing: %s\n", strerror(errno));
             goto out;
         }
@@ -250,11 +263,10 @@ int main(int argc, char **argv)
     /* Every attempt is one seeded alarm, one bounded wait, exactly one outcome
      * (rtc-probe.h); a bad attempt is counted, never retaken.
      */
-    for (int i = 0; i < LAT_ITERS; i++) {
+    for (unsigned i = 0; i < attempts; i++) {
         struct rtc_attempt a;
 
-        if (rtc_probe_attempt(&probe, &ist_ops, &ic, 0, "irq-latency", "ist",
-                              &a) != 0) {
+        if (rtc_probe_attempt(&probe, &ist_ops, &ic, 0, tag, "ist", &a) != 0) {
             printf("irq-latency: FAIL wait failed\n");
             goto out;
         }
@@ -311,19 +323,23 @@ out:
     if (ret != 0)
         return ret;
 
-    printf("irq-latency: outcomes ok=%u early=%u timeout=%u attempts=%u\n", nok,
+    printf("%s: outcomes ok=%u early=%u timeout=%u attempts=%u\n", tag, nok,
            probe.counts[RTC_OUTCOME_EARLY], probe.counts[RTC_OUTCOME_TIMEOUT],
            probe.attempts);
-    if (nok != LAT_ITERS) {
+    if (nok != attempts) {
         printf("irq-latency: FAIL early=%u timeout=%u (expected 0 and 0)\n",
                probe.counts[RTC_OUTCOME_EARLY],
                probe.counts[RTC_OUTCOME_TIMEOUT]);
         return 1;
     }
     if (d.unexpected) {
-        printf("irq-latency: FAIL captured %lu unexpected kcall records\n",
-               d.unexpected);
+        printf("irq-latency: FAIL captured %lu unexpected %s\n", d.unexpected,
+               d.check_empty ? "records" : "kcall records");
         return 1;
+    }
+    if (d.check_empty) {
+        puts("irq-latency: trace classes cleared");
+        return 0;
     }
     rtc_probe_stats(lat, nok, &ist_p50_ns, &ist_max_ns);
 

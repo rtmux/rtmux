@@ -201,9 +201,11 @@ and the buffer overwrite policy are unchanged.
 
 The regression helpers `tracelogger --leave-thread` and
 `tracelogger --leave-kcall` leave THREAD and KCALLEXIT enabled, respectively,
-for the next capture. Neither helper starts a capture. The second IRQ run
-uses `--no-raw` to repeat the checks without adding another set of samples
-to the latency report.
+for the next capture. Neither helper starts a capture. The regression
+probe `irq-latency --check-empty` leaves the class mask untouched at startup
+and waits for one RTC interrupt. It rejects any record other than a buffer
+sequence record. The second IRQ run uses `--no-raw` to repeat the checks
+without adding another set of samples to the latency report.
 
 Use a single trace controller in a disposable guest. The trace API has no
 controller ownership. If `SETLINEARMODE` fails, the capture retains the

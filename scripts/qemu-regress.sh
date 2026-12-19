@@ -5037,8 +5037,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         require_log_patterns_in_order "$log" "kcall then two IRQ captures" \
             '^tracelogger: left THREAD enabled[[:space:]]*$' \
             '^tracelogger: PASS[[:space:]]*$' \
+            '^irq-latency: trace classes cleared[[:space:]]*$' \
             '^tracelogger: left KCALLEXIT enabled[[:space:]]*$' \
-            "${irq_run[@]}" "${irq_run[@]}" || return 1
+            "${irq_run[@]}" \
+            '^irq-latency: trace classes cleared[[:space:]]*$' \
+            "${irq_run[@]}" \
+            '^irq-latency: trace classes cleared[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-hold" ]; then
