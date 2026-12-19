@@ -347,12 +347,19 @@ static struct {
     atomic_int pid;
     atomic_uint ms;
     atomic_bool taken, release;
-    atomic_bool released_seen; /* released by the end of the last hold */
-    atomic_bool done_seen;     /* its done() held by then */
-    atomic_bool finished;      /* the held caller has acted since the arm */
-    atomic_int holding;        /* pid + 1 of the process held now, or 0 */
-    atomic_bool arming;        /* an arm is writing the site's state */
-    atomic_uint tid;           /* pthread_t a tid-keyed site waits for */
+
+    /* A release seen by the end of the last hold, whatever ended it (the
+     * INJECT_SITE_*_RELEASED selectors), and whether the last hold ended on a
+     * release made in it (INJECT_STATUS_RELEASE_ENDED).
+     */
+    atomic_bool released_seen;
+    atomic_bool release_ended;
+    atomic_uint hold_order; /* HOLD_ENTERED, HOLD_RELEASED, set in order */
+    atomic_bool done_seen;  /* its done() held by then */
+    atomic_bool finished;   /* the held caller has acted since the arm */
+    atomic_int holding;     /* pid + 1 of the process held now, or 0 */
+    atomic_bool arming;     /* an arm is writing the site's state */
+    atomic_uint tid;        /* pthread_t a tid-keyed site waits for */
 } stall_site[STALL_SITES] = {
     [0 ... STALL_SITES - 1] = {.pid = -1},
 };
@@ -363,6 +370,13 @@ static bool inject_tid_is(enum inject_site site, const thread_t *thp)
     return thp->tid + 1 ==
            atomic_load_explicit(&stall_site[site].tid, memory_order_acquire);
 }
+
+/* hold_order bits, each set once per arm by a fetch-or, so the value one of
+ * them returns says whether the other came first: the hold entering
+ * (inject_stall_pred) and the release (INJECT_OP_SITE_RELEASE).
+ */
+#define HOLD_ENTERED 1U
+#define HOLD_RELEASED 2U
 
 static _Atomic(thread_t *) stalled_waiter;
 static atomic_int wake_claims;
@@ -809,6 +823,16 @@ bool inject_note_rcu_wait(unsigned cpu)
     return true;
 }
 
+/* The time, read after every memory read before it. The time CSR counts as
+ * device input, which an acquire load does not order, so a time read could
+ * otherwise come from before a load that precedes it in program order.
+ */
+static inline uint64_t inject_time_after_reads(void)
+{
+    __asm__ volatile("fence r, i" ::: "memory");
+    return r_time();
+}
+
 /* Hold as inject_stall_until does, and also end the hold once done(arg). */
 static bool inject_stall_pred(enum inject_site site,
                               int prp_pid,
@@ -818,7 +842,8 @@ static bool inject_stall_pred(enum inject_site site,
                               void *arg)
 {
     uint64_t end;
-    bool release_seen, done_seen = false;
+    bool release_seen, release_early, release_ended, expired = false;
+    bool done_seen = false;
 
     if (!inject_stall_claim_pid(site, prp_pid, &end))
         return false;
@@ -834,25 +859,45 @@ static bool inject_stall_pred(enum inject_site site,
                              memory_order_release);
     atomic_store_explicit(&stall_site[site].holding, prp_pid + 1,
                           memory_order_release);
+
+    /* A release that set its bit before this one came before the hold and did
+     * not end it; one after it came while it held. The two fetch-ors on one
+     * word leave no window between the look and the entry.
+     */
+    release_early =
+        atomic_fetch_or_explicit(&stall_site[site].hold_order, HOLD_ENTERED,
+                                 memory_order_acq_rel) &
+        HOLD_RELEASED;
     atomic_store_explicit(&stall_site[site].taken, true, memory_order_release);
     inject_spin_begin();
     for (;;) {
+        /* The clock after the release is read: a release counts only if a time
+         * read once it was seen is still before the deadline, so one read after
+         * the deadline passed, which had already ended the hold, does not.
+         */
         release_seen = atomic_load_explicit(&stall_site[site].release,
                                             memory_order_acquire);
+        expired = inject_time_after_reads() >= end;
 
         /* After the release is read: done() may have come true just before a
          * release this hart was late to see.
          */
         done_seen = done && done(arg);
-        if (release_seen || done_seen ||
-            (watch && !__atomic_load_n(watch, __ATOMIC_ACQUIRE)) ||
-            r_time() >= end)
+        if (expired || release_seen || done_seen ||
+            (watch && !__atomic_load_n(watch, __ATOMIC_ACQUIRE)))
             break;
     }
+
+    /* What ended the hold is what was read when it decided to end: a release
+     * read below came after that decision, and did not end it.
+     */
+    release_ended = release_seen && !release_early && !expired;
     if (!release_seen) /* by now: it may have come since the last look */
         release_seen = atomic_load_explicit(&stall_site[site].release,
                                             memory_order_acquire);
     atomic_store_explicit(&stall_site[site].released_seen, release_seen,
+                          memory_order_release);
+    atomic_store_explicit(&stall_site[site].release_ended, release_ended,
                           memory_order_release);
     atomic_store_explicit(&stall_site[site].done_seen, done_seen,
                           memory_order_release);
@@ -996,6 +1041,10 @@ static void inject_arm_commit(enum inject_site site,
     atomic_store_explicit(&stall_site[site].release, false,
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].released_seen, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&stall_site[site].release_ended, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&stall_site[site].hold_order, 0,
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].done_seen, false,
                           memory_order_relaxed);
@@ -1279,6 +1328,75 @@ void inject_sched_set_free_stall(thread_t *thp)
     (void) inject_stall_tid_pred(STALL_SCHED_SET_FREE, thp,
                                  sched_set_free_saw_yield,
                                  get_active_thread(get_cpunum()));
+}
+
+/* Settles of the STALL_PRIO_SETTLE thread now in inject_prio_settle_stall,
+ * counted before they read the arm and until the hold has published its end: an
+ * arm waits for none to be left (prio_settle_arm), so the arm a counted settle
+ * reads does not change under it but to a disarm, and a hold of an earlier arm
+ * cannot publish its end over the flags of a later one.
+ */
+static atomic_uint prio_settle_holds;
+
+/* Called by a deferred settle with thp popped from its list and pinned, before
+ * it recomputes thp's priority, with no lock held.
+ */
+void inject_prio_settle_stall(thread_t *thp)
+{
+    int pid;
+
+    if (thp->tid + 1 != atomic_load_explicit(&stall_site[STALL_PRIO_SETTLE].tid,
+                                             memory_order_relaxed))
+        return;
+    atomic_fetch_add_explicit(&prio_settle_holds, 1, memory_order_relaxed);
+
+    /* Counted before it reads the arm: pairs with prio_settle_arm. The pid
+     * first: its acquire makes the tid read below the one its arm committed, so
+     * the claim takes only an arm of this thread.
+     */
+    atomic_thread_fence(memory_order_seq_cst);
+    pid = atomic_load_explicit(&stall_site[STALL_PRIO_SETTLE].pid,
+                               memory_order_acquire);
+    if (pid >= 0 && thp->process && pid == thp->process->pid &&
+        thp->tid + 1 == atomic_load_explicit(&stall_site[STALL_PRIO_SETTLE].tid,
+                                             memory_order_relaxed))
+        (void) inject_stall_until(STALL_PRIO_SETTLE, thp->process, NULL, NULL);
+    atomic_fetch_sub_explicit(&prio_settle_holds, 1, memory_order_release);
+}
+
+/* Arm STALL_PRIO_SETTLE as inject_stall_arm_tid does, once no settle that could
+ * have claimed the previous arm is left in inject_prio_settle_stall; an errno,
+ * EBUSY if one is still there after the longest hold.
+ */
+static int prio_settle_arm(uint64_t pid, uint64_t ms, unsigned tid)
+{
+    uint64_t end;
+    int ret = inject_arm_prepare(STALL_PRIO_SETTLE, pid, ms);
+
+    if (ret != EOK)
+        return ret;
+
+    /* From the disarm, not before inject_arm_prepare, which can itself stall
+     * (STALL_ARM) for as long as a settle's hold.
+     */
+    end = r_time() +
+          (INJECT_SPIN_MAX_MS + 1000ULL) * (qtimeptr->cycles_per_sec / 1000);
+
+    /* After the disarm: a settle not counted below claims no arm of before. */
+    atomic_thread_fence(memory_order_seq_cst);
+    inject_spin_begin();
+    while (atomic_load_explicit(&prio_settle_holds, memory_order_acquire)) {
+        if (r_time() >= end) {
+            ret = EBUSY;
+            break;
+        }
+    }
+    inject_spin_end();
+    if (ret != EOK)
+        inject_arm_abort(STALL_PRIO_SETTLE);
+    else
+        inject_arm_commit(STALL_PRIO_SETTLE, pid, ms, tid);
+    return ret;
 }
 
 INJECT_TID_HOOK(inject_block_stall, STALL_BLOCK, thread_t)
@@ -3068,18 +3186,18 @@ static int inject_pte(unsigned op, uint64_t pid, uint64_t va, int *probedp)
 static atomic_uint *inject_arm_tid(unsigned site)
 {
     static const bool keyed[STALL_SITES] = {
-        [STALL_READY] = true,          [STALL_SWITCH] = true,
-        [STALL_TIMER_FIRE] = true,     [STALL_STEAL] = true,
-        [STALL_REPRIO] = true,         [STALL_REPRIO_LOCK] = true,
-        [STALL_READY_LINK] = true,     [STALL_SCHED_SET] = true,
-        [STALL_BLOCK] = true,          [STALL_CAP_PEEK] = true,
-        [STALL_CAP_SWEEP] = true,      [STALL_SEND_PICK] = true,
-        [STALL_IMTO_BOUNCE] = true,    [STALL_DEFERRED_FIRE] = true,
-        [STALL_IMTO_PENDING] = true,   [STALL_STOP_PARK] = true,
-        [STALL_STOP_PARKED] = true,    [STALL_THREAD_CONT] = true,
-        [STALL_BLOCK_RECHECK] = true,  [STALL_INJECT_SNAPSHOT] = true,
-        [STALL_TIMEOUT_START] = true,  [STALL_BLOCK_RELEASE] = true,
-        [STALL_SCHED_SET_FREE] = true,
+        [STALL_READY] = true,           [STALL_SWITCH] = true,
+        [STALL_TIMER_FIRE] = true,      [STALL_STEAL] = true,
+        [STALL_REPRIO] = true,          [STALL_REPRIO_LOCK] = true,
+        [STALL_READY_LINK] = true,      [STALL_SCHED_SET] = true,
+        [STALL_PRIO_SETTLE] = true,     [STALL_BLOCK] = true,
+        [STALL_CAP_PEEK] = true,        [STALL_CAP_SWEEP] = true,
+        [STALL_SEND_PICK] = true,       [STALL_IMTO_BOUNCE] = true,
+        [STALL_DEFERRED_FIRE] = true,   [STALL_IMTO_PENDING] = true,
+        [STALL_STOP_PARK] = true,       [STALL_STOP_PARKED] = true,
+        [STALL_THREAD_CONT] = true,     [STALL_BLOCK_RECHECK] = true,
+        [STALL_INJECT_SNAPSHOT] = true, [STALL_TIMEOUT_START] = true,
+        [STALL_BLOCK_RELEASE] = true,   [STALL_SCHED_SET_FREE] = true,
     };
 
     return site < STALL_SITES && keyed[site] ? &stall_site[site].tid : NULL;
@@ -3548,6 +3666,9 @@ void kext_debug_inject(void *data)
         else
             ret = -EINVAL;
         break;
+    case INJECT_OP_STALL_PRIO_SETTLE:
+        ret = prio_settle_arm(arg0, (uint32_t) arg1, (unsigned) (arg1 >> 32));
+        break;
     case INJECT_OP_DEBUG_PINS:
         ret = inject_debug_pins(arg0, arg1);
         break;
@@ -3675,7 +3796,12 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_REPLY_UNBLOCK, arg0, 1);
         break;
     case INJECT_OP_SITE_STATUS:
-        if (arg0 == INJECT_SITE_NOTIFY_CLAIM_WOKEN)
+        if (arg1 == INJECT_STATUS_RELEASE_ENDED)
+            ret = arg0 < STALL_SITES
+                      ? atomic_load_explicit(&stall_site[arg0].release_ended,
+                                             memory_order_acquire)
+                      : -EINVAL;
+        else if (arg0 == INJECT_SITE_NOTIFY_CLAIM_WOKEN)
             ret =
                 atomic_load_explicit(&stall_site[STALL_NOTIFY_CLAIM].done_seen,
                                      memory_order_acquire);
@@ -3799,9 +3925,15 @@ void kext_debug_inject(void *data)
             ret = EINVAL;
         else if (arg0 == STALL_COPIER)
             inject_copier_release();
-        else
+        else {
+            /* Its order against the hold's entry first (hold_order), then the
+             * flag a hold polls: a hold that sees the flag finds the bit too.
+             */
+            atomic_fetch_or_explicit(&stall_site[arg0].hold_order,
+                                     HOLD_RELEASED, memory_order_acq_rel);
             atomic_store_explicit(&stall_site[arg0].release, true,
                                   memory_order_release);
+        }
         break;
     case INJECT_OP_DISARM_IMTO:
         if (arg0 != 0 || arg1 != 0) {

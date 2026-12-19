@@ -603,6 +603,7 @@ void inject_sched_set_stall(thread_t *thp);
 void inject_sched_set_free_stall(thread_t *thp);
 void inject_note_spent_wake(const thread_t *act);
 void inject_note_handed_pin_wait(void);
+void inject_prio_settle_stall(thread_t *thp);
 void inject_switch_unblock(unsigned cpu);
 extern atomic_uint inject_empty_steal_locks;
 extern atomic_uint inject_as_slock_takes;
@@ -734,6 +735,10 @@ static inline void inject_note_spent_wake(const thread_t *act)
     (void) act;
 }
 static inline void inject_note_handed_pin_wait(void) {}
+static inline void inject_prio_settle_stall(thread_t *thp)
+{
+    (void) thp;
+}
 static inline void inject_switch_unblock(unsigned cpu)
 {
     (void) cpu;

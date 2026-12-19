@@ -5850,7 +5850,6 @@ void test_cancel_before_block(void)
  */
 #define CVR_DEADLINE_MS 1500L
 #define CVR_HOLD_MS 150L /* how long past the deadline the helper keeps the mutex */
-#define CVR_PID_NONE "2147483647"
 
 static pthread_mutex_t cvr_mutex;
 static pthread_cond_t cvr_cond;
@@ -5926,7 +5925,7 @@ int condvar_reacquire_alloc_failure(void)
         (void) pthread_mutex_unlock(&cvr_mutex);
 
     /* 2. The reacquire queues behind a holder while allocation fails. */
-    (void) inject_run("fail-turnstile", CVR_PID_NONE, NULL);
+    (void) inject_run("fail-turnstile", INJECT_PID_NONE, NULL);
     atomic_store(&cvr_armed, 0);
     atomic_store(&cvr_released, 0);
     pthread_mutex_lock(&cvr_mutex);
@@ -5948,7 +5947,7 @@ int condvar_reacquire_alloc_failure(void)
           "cond_timedwait reacquire under ENOMEM holds the mutex",
           "unlock failed: mutex not held");
     (void) pthread_join(th, NULL);
-    (void) inject_run("fail-turnstile", CVR_PID_NONE, NULL);
+    (void) inject_run("fail-turnstile", INJECT_PID_NONE, NULL);
     pthread_cond_destroy(&cvr_cond);
     pthread_mutex_destroy(&cvr_mutex);
     return 0;
@@ -8752,6 +8751,26 @@ static bool kw_site_poll(struct inject_serve *k, const char *site)
     return false;
 }
 
+/* The end of a try on t, whose thread has been let go: join it once it has run,
+ * else leave it detached, lost, and fail the try (rc -1, why says so unless it
+ * failed already).
+ *
+ * Returns rc.
+ */
+static int kw_rr_reap(struct kw_rr *t, int rc, char *why, size_t n)
+{
+    if (test_wait_flag(&t->ran, 1, 2000)) {
+        (void) pthread_join(t->tid, NULL);
+        (void) sem_destroy(&t->sem);
+    } else {
+        (void) pthread_detach(t->tid); /* lost: it may still use t->sem */
+        if (rc != -1)
+            snprintf(why, n, "the thread never ran");
+        rc = -1; /* and no other try reuses t */
+    }
+    return rc;
+}
+
 /* One try: 1 when the stop was held over the wakeup and the thread stayed
  * stopped, 0 when the wakeup began too late to be sure of that, -1 on a
  * failure, described in why.
@@ -8837,16 +8856,7 @@ out:
     (void) sem_post(&t.sem);
     if (stopped && !ran)
         (void) inject_serve_cmd(k, "poke %d %d ready", pid, (int) t.tid);
-    if (test_wait_flag(&t.ran, 1, 2000)) {
-        (void) pthread_join(t.tid, NULL);
-        (void) sem_destroy(&t.sem);
-    } else {
-        (void) pthread_detach(t.tid); /* lost: it may still use t.sem */
-        if (rc != -1)
-            snprintf(why, n, "the thread never ran");
-        rc = -1; /* and no other try reuses t */
-    }
-    return rc;
+    return kw_rr_reap(&t, rc, why, n);
 }
 
 /* Up to three tries of once, which returns 1 for a try that counted and passed,
@@ -8880,32 +8890,45 @@ static void kw_unready_requeue(struct inject_serve *k, struct inject_serve *k2)
  * above the thread its hart runs: the thread must be queued at the new priority
  * and preempt that one. Queued at the priority read before READY, it waited
  * behind the spinner on the list of its old one. The waker of T is held by
- * STALL_READY and the change is made meanwhile.
+ * STALL_READY and the change is made meanwhile. A try counts only if the
+ * release made after the change ended the hold (site-ended ready): one that had
+ * ended on its time let the wakeup finish first, and the change then found the
+ * thread queued, which proves nothing.
+ *
+ * Returns 1 if a counted try passed, 0 if the hold ended first, or -1 on a
+ * failure, which why describes.
  */
-static void kw_ready_raise(struct inject_serve *k)
+static int kw_ready_raise_once(struct inject_serve *k,
+                               struct inject_serve *k2,
+                               char *why,
+                               size_t n)
 {
     static struct kw w;
     static struct kw_rr t;
-    const char *what = "priority raise while the thread is being readied";
     pthread_t s1, waker;
     bool spun = false, held = false, waked = false, changed = false;
+    bool ended = false;
     struct sched_param sp = {.sched_priority = KW_HIGH + 1};
+    int rc = 0;
 
+    (void) k2; /* one helper is enough */
     w = (struct kw) {0};
     t = (struct kw_rr) {0};
     if (sem_init(&t.sem, 0, 0)) {
-        test_fail(what, "sem_init");
-        return;
+        snprintf(why, n, "fixture: sem_init");
+        return -1;
     }
     (void) kw_pin(1U, 1U << 1);
     if (test_start_thread(&t.tid, SCHED_FIFO, KW_LOW, kw_rr_target, &t) != EOK) {
         (void) kw_pin(1U, ~0U);
-        test_fail(what, "fixture: thread");
-        return;
+        (void) sem_destroy(&t.sem);
+        snprintf(why, n, "fixture: thread");
+        return -1;
     }
     (void) kw_pin(1U, ~0U);
     if (!wait_thread_state(t.tid, STATE_SEM) || !(spun = kw_rr_spin(&w, &s1))) {
-        test_fail(what, "fixture: thread did not block, or no spinner");
+        snprintf(why, n, "fixture: thread did not block, or no spinner");
+        rc = -1;
         goto out;
     }
     waked = inject_serve_cmd(k, "stall-ready %d %d %d", (int) getpid(),
@@ -8914,25 +8937,34 @@ static void kw_ready_raise(struct inject_serve *k)
     held = waked && inject_serve_cmd(k, "site-wait ready") == 0;
     if (held) {
         changed = pthread_setschedparam(t.tid, SCHED_FIFO, &sp) == 0;
-        (void) inject_serve_cmd(k, "site-release ready");
+        ended = inject_serve_release_ended(k, "ready", KW_HOLD_MS);
     }
+
+    /* The waker returns once the hold has ended and published what ended it. */
     if (waked)
         (void) pthread_join(waker, NULL);
-    check(held && changed, what,
-          "fixture: the wakeup was not held, or the change refused");
-    if (held)
-        check(test_wait_flag(&t.ran, 1, 500), what,
-              "the raised thread waited behind a lower one");
+    if (!held || !changed) {
+        snprintf(why, n, "fixture: the wakeup was not held, or the change refused");
+        rc = -1;
+    } else if (ended) {
+        rc = 1;
+        if (!test_wait_flag(&t.ran, 1, 500)) {
+            snprintf(why, n, "the raised thread waited behind a lower one");
+            rc = -1;
+        }
+    }
 out:
     if (spun)
         kw_rr_free(&w, s1);
     (void) sem_post(&t.sem);
-    if (test_wait_flag(&t.ran, 1, 2000)) {
-        (void) pthread_join(t.tid, NULL);
-        (void) sem_destroy(&t.sem);
-    } else {
-        (void) pthread_detach(t.tid); /* lost: it may still use t.sem */
-    }
+    return kw_rr_reap(&t, rc, why, n);
+}
+
+static void kw_ready_raise(struct inject_serve *k)
+{
+    kw_retry("priority raise while the thread is being readied",
+             kw_ready_raise_once, k, NULL,
+             "fixture: the hold ended before the release every time");
 }
 
 /* SCHED_STATS 0 through the helper, or -1. */
@@ -9399,7 +9431,7 @@ static int kw_sched_set_free_once(struct inject_serve *k,
     static struct kw_ss s;
     pthread_t in, out, witness;
     bool armed = false, held = false, outing = false, freed = false;
-    bool witnessed = false, acked = false, last;
+    bool witnessed = false, acked = false, ended = false, last;
     struct sched_param sp;
     int policy = -1, waits = -1, seen = -1, rc = 0;
 
@@ -9453,8 +9485,13 @@ static int kw_sched_set_free_once(struct inject_serve *k,
             acked = acked && hart == 3 && waiter == (int) out &&
                     wait_thread_state(witness, STATE_READY);
         }
+
+        /* The hold ended on the release, not its time: the wake was seen with
+         * the change still held.
+         */
         (void) inject_serve_cmd(k, "site-release sched-set");
-        (void) inject_serve_cmd(k, "site-release sched-set-free");
+        ended = inject_serve_release_ended(k, "sched-set-free", KW_HOLD_MS) &&
+                acked;
         if (outing)
             (void) pthread_join(out, NULL);
         (void) pthread_join(in, NULL);
@@ -9467,6 +9504,8 @@ static int kw_sched_set_free_once(struct inject_serve *k,
                  "setter not pinned");
     else if (!acked)
         snprintf(why, n, "fixture: the held change never saw the reschedule");
+    else if (!ended)
+        snprintf(why, n, "fixture: the hold ended before the release");
     else {
         if (test_wait_flag(&s.witness_ran, 1, 2000))
             seen = atomic_load(&s.witness_policy);
@@ -9479,7 +9518,7 @@ static int kw_sched_set_free_once(struct inject_serve *k,
                  ? 1
                  : -1;
     }
-    (void) inject_serve_cmd(k, "stall-sched-set-free 2147483647 1 1");
+    (void) inject_serve_cmd(k, "stall-sched-set-free " INJECT_PID_NONE " 1 1");
     atomic_store(&s.stop, 1);
     (void) pthread_join(s.t, NULL);
     if (witnessed) {

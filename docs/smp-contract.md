@@ -444,18 +444,26 @@ fence added 1.93 to 2.07 ns per iteration in the instruction-clock model (shift
 host scheduling noise, including a negative paired delta. Hardware latency
 requires a board measurement.
 
-The priority settle and the chain walk do not run here. When the departure
+The priority settle and the chain walk do not run here.  When the departure
 ended a loan, `force_ready` only queues the server on its hart's list, unless a
 hart's list already holds it (`thread_prio_defer_settle`, under the leaf lock
-`LOCK_CLASS_PRIO_DEFER`); `kernel_exit` on the hart holding it settles that
-list before the hart resumes or idles, in thread context, and follows the chain a blocked server
-waits in. An interrupt taken in the idle loop's wake window returns to the idle
-loop without passing `kernel_exit`, so on SMP the idle loop settles the list
-too, with interrupts off, before its final re-pick and `wfi`
-(`idle_settle_deferred`). The loan-end store precedes the list lock's release
+`LOCK_CLASS_PRIO_DEFER`); `kernel_exit` on the hart holding it settles that list
+before the hart resumes or idles, in thread context, and follows the chain a
+blocked server waits in.  A server woken while its settle is still queued, or
+popped and not yet made (`prio_defer_owed` counts both until the settle ends),
+is marked by the wake (`thread_note_wakeup` sets `RTMUX_ATF_PRIO_SETTLE`), and
+its own `kernel_exit` takes it off the list, in constant time through the link
+that points at it (`prio_defer_pprev`), and recomputes its priority
+(`thread_prio_settle_own`), so it does not return to user mode at the priority
+of the departed loan while the hart holding the list is still busy.  A departure
+not ordered before the wake is settled by the hart that queued it, as before.
+An interrupt taken in the idle loop's wake window returns to the idle loop
+without passing `kernel_exit`, so on SMP the idle loop settles the list too,
+with interrupts off, before its final re-pick and `wfi`
+(`idle_settle_deferred`).  The loan-end store precedes the list lock's release
 and the settle pops under the same lock, so it reads the store; a departure that
 finds the server already queued adds nothing because the settle has not popped
-it. `thread_destroy` takes a queued server off the list after the RCU drain and
+it.  `thread_destroy` takes a queued server off the list after the RCU drain and
 before the pin wait, so no entry outlives its thread and a settle in progress
 holds a pin the destroy waits out.
 

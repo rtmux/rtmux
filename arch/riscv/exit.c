@@ -374,21 +374,26 @@ void __attribute__((noreturn)) kernel_exit(void)
                                           memory_order_acquire);
         if (aflags) {
             interrupt_enable();
-            if (aflags & RTMUX_ATF_CANCEL) {
-                /* A cross-hart cancel becomes CANCELSELF unless the thread has
-                 * disabled cancellation since (it stays pending in TLS). The
-                 * as is the thread's by now unless bound elsewhere: deliver.
-                 */
-                if ((thp->as_prp && thp->as_prp != thp->process) ||
-                    !(tls_flags_load(thp) & PTHREAD_CANCEL_DISABLE))
-                    atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
-                /* Re-post the other bits we consumed (TIMESLICE/SMP_RESCHED
-                 * ride the same IPI) so the next pass still reschedules. */
-                aflags &= ~(unsigned) RTMUX_ATF_CANCEL;
-                if (aflags)
-                    atomic_fetch_or_explicit(&thp->async_flags, aflags,
-                                             memory_order_release);
-                continue;
+            /* One test for both rare bits: the common exit keeps its count. */
+            if (aflags & (RTMUX_ATF_CANCEL | RTMUX_ATF_PRIO_SETTLE)) {
+                if (aflags & RTMUX_ATF_CANCEL) {
+                    /* A cross-hart cancel becomes CANCELSELF unless the thread
+                     * has disabled cancellation since (it stays pending in
+                     * TLS). The as is the thread's by now unless bound
+                     * elsewhere: deliver.
+                     */
+                    if ((thp->as_prp && thp->as_prp != thp->process) ||
+                        !(tls_flags_load(thp) & PTHREAD_CANCEL_DISABLE))
+                        atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
+                    /* Re-post the other bits we consumed (TIMESLICE/SMP_RESCHED
+                     * ride the same IPI) so the next pass still reschedules. */
+                    aflags &= ~(unsigned) RTMUX_ATF_CANCEL;
+                    if (aflags)
+                        atomic_fetch_or_explicit(&thp->async_flags, aflags,
+                                                 memory_order_release);
+                    continue;
+                }
+                thread_prio_settle_own(thp); /* loops below */
             }
             if (aflags & (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)) {
                 thread_t *old_act = thp;

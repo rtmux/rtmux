@@ -733,6 +733,7 @@ static inline void send_timeout_completed(thread_t *thp)
  * so only the owner rewrites the registers.
  */
 #define RTMUX_ATF_CANCEL 0x00000040
+/* RTMUX_ATF_PRIO_SETTLE 0x00000080 is defined in objects.h, by its setter. */
 
 #ifdef CONFIG_DEBUG_INJECT
 /* Name who last armed a handler left armed at kcall return. */

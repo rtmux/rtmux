@@ -57,7 +57,8 @@ static void thread_recycle_reset(thread_t *thp)
      * free: a stale link would misqueue a later departure or cancel.
      */
     thp->prio_defer_next = NULL;
-    thp->prio_defer_cpu = 0;
+    thp->prio_defer_pprev = NULL;
+    thp->prio_defer_owed = 0;
     thp->blocked_on = NULL;
     atomic_store_explicit(&thp->sync_owner_flags, 0, memory_order_relaxed);
     atomic_store_explicit(&thp->sync_wait_key, 0, memory_order_relaxed);

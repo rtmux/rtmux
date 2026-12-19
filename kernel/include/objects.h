@@ -856,11 +856,17 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     uint64_t pend_loan;
     uint8_t pi_loan;
 
-    /* A hart's deferred-settle list (thread_prio_defer_settle) and that hart
-     * plus one, or 0; under prio_defer_slock.
+    /* A hart's deferred-settle list (thread_prio_defer_settle): the link, the
+     * link that points at this one (list head or previous next, NULL when on no
+     * list) so a thread can unlink itself in constant time, and how many
+     * settles of it are queued or being made and not finished. All under
+     * prio_defer_slock but the count, which changes by atomic adds: a wake
+     * reads it without the lock (thread_note_wakeup), and a settle drops it
+     * once finished without taking the lock again. A word, for the adds.
      */
     thread_t *prio_defer_next;
-    uint8_t prio_defer_cpu;
+    thread_t **prio_defer_pprev;
+    unsigned prio_defer_owed;
 
     /* A reap queued for thread_reap_poll and its grace period. Written by the
      * reaper before the push and by the poll after the take.
@@ -963,6 +969,13 @@ static inline uint64_t thread_wake_token(uint32_t seq,
     return (uint64_t) seq << 32 | (uint32_t) kind;
 }
 
+/* An async flag (RTMUX_ATF_*, core/macros.h): a settle of the thread's priority
+ * is still queued on some hart's list (thread_prio_defer_settle), or being
+ * made, as it is woken; kernel_exit makes it before the thread resumes
+ * (thread_prio_settle_own).
+ */
+#define RTMUX_ATF_PRIO_SETTLE 0x00000080U
+
 static inline void thread_note_wakeup(thread_t *thp)
 {
     /* Close the wait before the count moves, and move the count before the
@@ -972,6 +985,14 @@ static inline void thread_note_wakeup(thread_t *thp)
      */
     __atomic_store_n(&thp->wake_token, 0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&thp->wake_seq, 1, __ATOMIC_ACQ_REL);
+
+    /* A departed loan's settle still queued, or being made on another hart: the
+     * thread makes it itself before it returns to user mode, rather than run at
+     * the lent priority until that hart gets to it.
+     */
+    if (__atomic_load_n(&thp->prio_defer_owed, __ATOMIC_ACQUIRE))
+        atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_PRIO_SETTLE,
+                                 memory_order_release);
 }
 
 /* The thread enters a lockless wait of kind: let one waker claim it. Called by

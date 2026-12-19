@@ -3510,6 +3510,7 @@ static void rejected_stall_arms(void)
         "sched-set-free",
         "deferred-fire", "imto-pending",  "stop-park",     "stop-parked",
         "thread-cont",   "reprio-lock",   "ready-link",    "sched-set",
+        "prio-settle",
     };
     char name[80];
 

@@ -153,7 +153,7 @@ static const struct toolbox_applet applets[] = {
     {"inject", applet_inject,
      "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "
      "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status "
-     "SITE | site-release "
+     "SITE | site-ended SITE | site-release "
      "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
      "imto-arm-is PID | "
      "imto-disarmed | check-stall-arm SITE | check-snapshot | "
@@ -170,6 +170,7 @@ static const struct toolbox_applet applets[] = {
      "stall-reprio PID TID MS | stall-reprio-lock PID TID MS | "
      "stall-ready-link PID TID MS | stall-sched-set PID TID MS | "
      "stall-sched-set-free PID TID MS | "
+     "stall-prio-settle PID TID MS | "
      "stall-timer-fire PID TID MS | "
      "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "
      "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "
@@ -3517,6 +3518,7 @@ static int inject_check_stall_arm(const char *name)
         {"reprio-lock", INJECT_OP_STALL_REPRIO_LOCK, STALL_REPRIO_LOCK},
         {"ready-link", INJECT_OP_STALL_READY_LINK, STALL_READY_LINK},
         {"sched-set", INJECT_OP_STALL_SCHED_SET, STALL_SCHED_SET},
+        {"prio-settle", INJECT_OP_STALL_PRIO_SETTLE, STALL_PRIO_SETTLE},
         {"block", INJECT_OP_STALL_BLOCK, STALL_BLOCK},
         {"cap-peek", INJECT_OP_STALL_CAP_PEEK, STALL_CAP_PEEK},
         {"send-pick", INJECT_OP_STALL_SEND_PICK, STALL_SEND_PICK},
@@ -4250,6 +4252,7 @@ static int applet_inject(int argc, char **argv)
                              !strcmp(argv[1], "site-watch") ||
                              !strcmp(argv[1], "site-watch-spin") ||
                              !strcmp(argv[1], "site-status") ||
+                             !strcmp(argv[1], "site-ended") ||
                              !strcmp(argv[1], "site-release"))) {
         static const char *const names[] = {
             [STALL_LOCK] = "lock",
@@ -4275,6 +4278,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_REPRIO_LOCK] = "reprio-lock",
             [STALL_READY_LINK] = "ready-link",
             [STALL_SCHED_SET] = "sched-set",
+            [STALL_PRIO_SETTLE] = "prio-settle",
             [STALL_UNBLOCK_FORCE] = "unblock-force",
             [STALL_UNBLOCK_REPLY] = "unblock-reply",
             [STALL_KPAGE_ZERO] = "kpage-zero",
@@ -4361,8 +4365,16 @@ static int applet_inject(int argc, char **argv)
             return 2;
         if (!strcmp(argv[1], "site-release"))
             return inject_call(INJECT_OP_SITE_RELEASE, site, 0) != 0;
-        if (!strcmp(argv[1], "site-status")) {
-            rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
+        if (!strcmp(argv[1], "site-status") || !strcmp(argv[1], "site-ended")) {
+            /* site-ended: whether the site's last hold ended on a release made
+             * while it held, for a stall site only.
+             */
+            bool ended = !strcmp(argv[1], "site-ended");
+
+            if (ended && site >= STALL_SITES)
+                return 2;
+            rc = inject_call(INJECT_OP_SITE_STATUS, site,
+                             ended ? INJECT_STATUS_RELEASE_ENDED : 0);
             return rc < 0 ? 4 : rc == 1 ? 0 : rc == 0 ? 3 : 4;
         }
         bool spin = !strcmp(argv[1], "site-watch-spin");
@@ -4487,6 +4499,9 @@ static int applet_inject(int argc, char **argv)
                               argv[4]);
     } else if (argc == 5 && !strcmp(argv[1], "stall-sched-set")) {
         return inject_tid_arm(INJECT_OP_STALL_SCHED_SET, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-prio-settle")) {
+        return inject_tid_arm(INJECT_OP_STALL_PRIO_SETTLE, argv[2], argv[3],
                               argv[4]);
     } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "stall-block")) {
         return inject_tid_arm(INJECT_OP_STALL_BLOCK, argv[2], argv[3],

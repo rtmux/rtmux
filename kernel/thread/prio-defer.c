@@ -18,6 +18,11 @@
  * dispatch lock (ss_drop_locked) queues its own thread the same way. On SMP the
  * idle loop also settles it before it sleeps (idle_settle_deferred), which
  * handles departures queued by interrupts taken in the idle loop's wake window.
+ * A server woken while its settle is still queued, or being made on another
+ * hart, is marked by the wake (thread_note_wakeup, RTMUX_ATF_PRIO_SETTLE) and
+ * settles itself at its own kernel exit (thread_prio_settle_own), so it does
+ * not return to user mode above the priority the departure left it. A departure
+ * not ordered before the wake is settled by the hart that queued it, as before.
  *
  * Memory ordering: the loan-end store precedes the list lock's release, and the
  * settle pops the server under the same lock, so its recomputation reads that
@@ -42,6 +47,19 @@ static kspinlock_t prio_defer_slock;
 static thread_t *prio_defer_head[CONFIG_PROCESSORS_MAX];
 _Atomic unsigned prio_defer_pending[CONFIG_PROCESSORS_MAX];
 
+/* prio_defer_owed counts the settles of a server queued or being made, and a
+ * wake reads it without the lock (thread_note_wakeup): changed by atomic adds,
+ * so a settle that has finished drops it without the lock. It drops only once a
+ * settle has finished or been taken off its list, so a wake that comes before
+ * then has the thread settle itself. The drop is a release and each read an
+ * acquire: one that reads the lower count also sees the priority the finished
+ * settle stored.
+ */
+static inline void prio_defer_owe(thread_t *thp, int d)
+{
+    __atomic_fetch_add(&thp->prio_defer_owed, (unsigned) d, __ATOMIC_RELEASE);
+}
+
 void prio_defer_init(void)
 {
     kspinlock_init(&prio_defer_slock, LOCK_CLASS_PRIO_DEFER,
@@ -56,9 +74,12 @@ void rdecl thread_prio_defer_settle(thread_t *srv)
     if (TYPE_MASK(srv->type) != TYPE_THREAD)
         return;
     flags = kspinlock_lock_irqsave(&prio_defer_slock);
-    if (!srv->prio_defer_cpu) {
-        srv->prio_defer_cpu = (uint8_t) (cpu + 1);
+    if (!srv->prio_defer_pprev) {
+        prio_defer_owe(srv, 1);
         srv->prio_defer_next = prio_defer_head[cpu];
+        srv->prio_defer_pprev = &prio_defer_head[cpu];
+        if (srv->prio_defer_next)
+            srv->prio_defer_next->prio_defer_pprev = &srv->prio_defer_next;
         prio_defer_head[cpu] = srv;
         inject_busy_queued(srv);
         __atomic_store_n(&prio_defer_pending[cpu], 1, __ATOMIC_RELAXED);
@@ -78,9 +99,13 @@ void rdecl thread_prio_run_deferred(void)
         srv = prio_defer_head[cpu];
         if (srv) {
             prio_defer_head[cpu] = srv->prio_defer_next;
+            if (srv->prio_defer_next)
+                srv->prio_defer_next->prio_defer_pprev = &prio_defer_head[cpu];
             srv->prio_defer_next = NULL;
-            srv->prio_defer_cpu = 0;
+            srv->prio_defer_pprev = NULL;
             pinned = tthread_pin(srv) == EOK;
+            if (!pinned)
+                prio_defer_owe(srv, -1);
         }
         if (!prio_defer_head[cpu])
             __atomic_store_n(&prio_defer_pending[cpu], 0, __ATOMIC_RELAXED);
@@ -88,34 +113,61 @@ void rdecl thread_prio_run_deferred(void)
         if (!srv)
             return;
         if (pinned) {
+            inject_prio_settle_stall(srv);
             inject_note_prio_deferred_run();
             thread_prio_update(srv);
             inject_busy_settled(srv);
+            prio_defer_owe(srv, -1);
             tthread_unpin(srv);
         }
     }
 }
 
+/* Take thp off the hart list it is queued on, if any; with prio_defer_slock
+ * held. Through its back link, in constant time: a thread's own kernel exit
+ * comes here with interrupts off, and another hart's list grows with the
+ * servers queued on it.
+ *
+ * Returns whether it was queued or being settled. One being settled keeps its
+ * count, which the settle drops once it has finished; thread_prio_settle_own
+ * still runs thread_prio_update for it itself, and sync_pi_slock serializes the
+ * two recomputations.
+ */
+static bool prio_defer_unlink(thread_t *thp)
+{
+    if (!thp->prio_defer_pprev)
+        return __atomic_load_n(&thp->prio_defer_owed, __ATOMIC_ACQUIRE) != 0;
+    *thp->prio_defer_pprev = thp->prio_defer_next;
+    if (thp->prio_defer_next)
+        thp->prio_defer_next->prio_defer_pprev = thp->prio_defer_pprev;
+    thp->prio_defer_next = NULL;
+    thp->prio_defer_pprev = NULL;
+    prio_defer_owe(thp, -1);
+    return true;
+}
+
 void rdecl thread_prio_defer_cancel(thread_t *thp)
 {
     unsigned long flags = kspinlock_lock_irqsave(&prio_defer_slock);
-    unsigned cpu = thp->prio_defer_cpu;
-    thread_t **pp;
 
     /* No unlocked early return: a settle pops the server (clearing the link)
      * and pins it inside this lock, and a cancel that read the cleared link
      * without the lock could reach the pin wait before the pin was taken.
      */
-    if (cpu) {
-        for (pp = &prio_defer_head[cpu - 1]; *pp;
-             pp = &(*pp)->prio_defer_next) {
-            if (*pp == thp) {
-                *pp = thp->prio_defer_next;
-                break;
-            }
-        }
-        thp->prio_defer_next = NULL;
-        thp->prio_defer_cpu = 0;
-    }
+    (void) prio_defer_unlink(thp);
     kspinlock_unlock_irqrestore(&prio_defer_slock, flags);
+}
+
+void rdecl thread_prio_settle_own(thread_t *thp)
+{
+    unsigned long flags;
+    bool queued;
+
+    flags = kspinlock_lock_irqsave(&prio_defer_slock);
+    queued = prio_defer_unlink(thp);
+    kspinlock_unlock_irqrestore(&prio_defer_slock, flags);
+    if (queued) {
+        thread_prio_update(thp);
+        inject_busy_settled(thp);
+    }
 }

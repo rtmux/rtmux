@@ -425,6 +425,12 @@ void rdecl thread_prio_run_deferred(void);
 /* Dequeue thp before it is freed: after the RCU drain, before the pin wait. */
 void rdecl thread_prio_defer_cancel(thread_t *thp);
 
+/* Settle thp, the thread about to resume on this hart, if a settle of it is
+ * still queued on any hart, taking it off that list first; in thread context
+ * with no spinlock held.
+ */
+void rdecl thread_prio_settle_own(thread_t *thp);
+
 /* Servers queued on each hart, for the kernel exit's cheap test. */
 extern _Atomic unsigned prio_defer_pending[CONFIG_PROCESSORS_MAX];
 

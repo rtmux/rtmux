@@ -422,7 +422,6 @@ static void test_connection_send_revoke(void)
  */
 #define DISC_CONNS 16
 #define DISC_ROUNDS 100
-#define DISC_PID_NONE "2147483647"
 
 static int disc_fd = -1;
 
@@ -1147,7 +1146,7 @@ int disconnect_under_alloc_failure(void)
     }
 
     /* Leave no failure armed against this process. */
-    (void) inject_run("fail-alloc", "notification", DISC_PID_NONE);
+    (void) inject_run("fail-alloc", "notification", INJECT_PID_NONE);
     (void) channel_destroy(chid);
     (void) close(disc_fd);
     return 0;
@@ -2623,7 +2622,7 @@ out:
     if (have_client)
         (void) pthread_join(client, NULL);
     (void) inject_run("site-release", "send-handoff", NULL);
-    (void) inject_run("stall-send-handoff", DISC_PID_NONE, "1"); /* disarm */
+    (void) inject_run("stall-send-handoff", INJECT_PID_NONE, "1"); /* disarm */
     if (have_server)
         (void) pthread_join(server, NULL);
     if (w.coid != -1)
@@ -2822,7 +2821,7 @@ out:
     if (have_client)
         (void) pthread_join(client, NULL);
     (void) inject_run("site-release", "send-lend", NULL);
-    (void) inject_run("stall-send-lend", DISC_PID_NONE, "1"); /* disarm */
+    (void) inject_run("stall-send-lend", INJECT_PID_NONE, "1"); /* disarm */
     if (have_server)
         (void) pthread_join(w.server, NULL);
     if (have_bystander)
@@ -2980,7 +2979,7 @@ void held_loan_move(void)
           "a held raise for A preserves C's pending priority", why);
 out:
     stall_watch_finish(&watch);
-    (void) inject_run("stall-loan-match", DISC_PID_NONE, "1");
+    (void) inject_run("stall-loan-match", INJECT_PID_NONE, "1");
     move_send_end(&high);
     if (w.coid != -1)
         (void) __connect_detach((uint64_t) w.coid);
@@ -3048,6 +3047,192 @@ out:
     if (chid_b != -1)
         (void) channel_destroy(chid_b);
     (void) __sched_set(0, 0, policy, &before);
+}
+
+/* --pending-loan-held: the receive on another channel of
+ * test_pending_loan_moves_with_channel ends the pending loan as the thread
+ * blocks, and the settle of its priority is left to the hart it blocked on.
+ * That settle is held here (STALL_PRIO_SETTLE) once it has taken the thread off
+ * the list, until this thread has looked at its priority and released it. The
+ * thread blocks on hart 2, which goes on to a spinner and so holds with
+ * interrupts on; the receive times out meanwhile and the thread, which may also
+ * run on hart 1, is woken there, where a lower spinner runs: a wake from a hart
+ * it may not run on goes to the lowest one it may, and one from a hart it may
+ * run on to the one running the lowest priority. It must not come back from the
+ * receive at the lent priority: it settles itself before it returns. A try
+ * counts only if the release ended a hold already in progress, so the priority
+ * was read before the held settle could set it; up to PL_TRIES. Nothing is
+ * spawned between the arm and the release: the hold keeps a grace period
+ * waiting, and a release that waited on a process start could come only after
+ * the hold had ended on its time. An inject helper started before the tries,
+ * off the two harts, arms, releases and reports instead.
+ */
+enum {
+    PL_HOLD_MS = 1000, /* the bound of a hold the release does not end */
+    PL_TRIES = 5,
+    PL_HOLD_HART = 2,  /* the thread blocks here */
+    PL_WAKE_HART = 1,  /* and is woken here */
+    PL_HOLD_SPIN = 3,  /* what PL_HOLD_HART runs meanwhile */
+    PL_WAKE_SPIN = 2,  /* and PL_WAKE_HART, below it */
+    PL_OTHER_MASK = ~((1U << PL_HOLD_HART) | (1U << PL_WAKE_HART)),
+};
+
+struct pl_spin {
+    atomic_int *stop;
+    pthread_t thread;
+    bool started;
+};
+
+static void *pl_spin_main(void *arg)
+{
+    atomic_int *stop = arg;
+
+    while (!atomic_load_explicit(stop, memory_order_relaxed))
+        ;
+    return NULL;
+}
+
+/* A FIFO spinner of priority prio on hart cpu, until *stop. */
+static bool pl_spin_start(struct pl_spin *sp, atomic_int *stop, unsigned cpu, int prio)
+{
+    sp->stop = stop;
+    sp->started = test_pin_mask(1U << cpu) == 0 &&
+                  test_start_thread(&sp->thread, SCHED_FIFO, prio, pl_spin_main,
+                                    stop) == EOK;
+    return sp->started;
+}
+
+static void pl_spin_end(struct pl_spin *sp)
+{
+    if (!sp->started)
+        return;
+    atomic_store(sp->stop, 1);
+    (void) pthread_join(sp->thread, NULL);
+}
+
+int pending_loan_held(void)
+{
+    struct sched_param before, base = {.sched_priority = MOVE_BASE};
+    struct _notification n;
+    struct pl_spin hold_spin = {0}, wake_spin = {0};
+    struct inject_serve serve = {.pid = -1, .to = -1, .from = -1};
+    atomic_int stop = 0;
+    char detail[160] = "";
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned serve_mask;
+    int policy, held = 0, bad = 0;
+
+    /* Checked before the shift: a failed sysconf reads -1. */
+    if (ncpu < 4 || inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    serve_mask = PL_OTHER_MASK & (ncpu < 32 ? (1U << ncpu) - 1 : ~0U);
+    policy = __sched_get(0, 0, &before);
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &base) != EOK ||
+        inject_serve_start_on(&serve, serve_mask) != 0 ||
+        !pl_spin_start(&hold_spin, &stop, PL_HOLD_HART, PL_HOLD_SPIN) ||
+        !pl_spin_start(&wake_spin, &stop, PL_WAKE_HART, PL_WAKE_SPIN)) {
+        test_fail("pending loan held fixture", strerror(errno));
+        bad = 1;
+        goto out;
+    }
+    for (int i = 0; i < PL_TRIES && !held; i++) {
+        struct move_send high = {.prio = MOVE_PRIO, .code = 11, .value = 1};
+        int chid_a = -1, coid_a = -1, chid_b = -1, lent, after, rc_b, err_b;
+        bool armed = false, released;
+        uint64_t t0, waited;
+
+        /* The sender runs off both harts; this thread on the holding one. */
+        if (test_pin_mask(PL_OTHER_MASK) != 0 ||
+            !test_chan_open(0, &chid_a, &coid_a) ||
+            (chid_b = channel_create(0)) == -1) {
+            test_fail("pending loan held fixture", strerror(errno));
+            bad = 1;
+            goto next;
+        }
+        high.coid = coid_a;
+        if (!move_send_start(&high) || test_pin_mask(1U << PL_HOLD_HART) != 0) {
+            test_fail("pending loan held fixture", "could not start the sender");
+            bad = 1;
+            goto next;
+        }
+        test_receive_within(1000000ULL);
+        if (msg_receive_notification(chid_a, &n, sizeof n, NULL) != -1 ||
+            !move_send_go(&high)) {
+            test_fail("pending loan held fixture", "could not serve A");
+            bad = 1;
+            goto next;
+        }
+        lent = move_curprio();
+        if (inject_serve_cmd(&serve, "stall-prio-settle %d %d %d",
+                             (int) getpid(), (int) pthread_self(),
+                             PL_HOLD_MS) != 0) {
+            test_fail("pending loan held fixture", "could not arm the hold");
+            bad = 1;
+            goto next;
+        }
+        armed =
+            test_pin_mask((1U << PL_HOLD_HART) | (1U << PL_WAKE_HART)) == 0;
+        test_receive_within(1000000ULL);
+        errno = 0;
+        t0 = mono_ns();
+        rc_b = msg_receive_notification(chid_b, &n, sizeof n, NULL);
+        err_b = errno;
+        after = move_curprio();
+        waited = mono_ns() - t0;
+
+        /* Counted: the settle was deferred and held, and the hold lasted until
+         * the release made after the look above. A settle that reached the hold
+         * only after the release is not counted (site-ended prio-settle).
+         */
+        released = armed && inject_serve_release_ended(&serve, "prio-settle",
+                                                       2 * PL_HOLD_MS);
+        held = released &&
+               inject_serve_cmd(&serve, "site-status prio-settle") == 0;
+        snprintf(detail, sizeof detail,
+                 "lent %d (want %d), receive on B rc %d errno %d, then at %d "
+                 "(want %d), try %d, %llu us",
+                 lent, MOVE_PRIO, rc_b, err_b, after, MOVE_BASE, i + 1,
+                 (unsigned long long) (waited / 1000));
+        printf("  INFO  pending loan held: armed %d released %d held %d: %s\n",
+               armed, released, held, detail);
+        if (held && !(lent == MOVE_PRIO && rc_b == -1 && err_b == ETIMEDOUT &&
+                      after == MOVE_BASE))
+            bad = 1;
+
+        /* A hold the release did not end came late, never came or ended on its
+         * time: a miss of the timing, and the next try goes on. The disarm
+         * below waits for such a hold to end, so it cannot spill into that try;
+         * only a failure of it, or of the helper, stops the tries.
+         */
+    next:
+        if (inject_serve_cmd(&serve,
+                             "stall-prio-settle " INJECT_PID_NONE " 1 1") != 0 &&
+            !bad) {
+            test_fail("pending loan held fixture", "could not disarm the hold");
+            bad = 1;
+        }
+        move_send_end(&high);
+        if (coid_a != -1)
+            (void) __connect_detach((uint64_t) coid_a);
+        if (chid_a != -1)
+            (void) channel_destroy(chid_a);
+        if (chid_b != -1)
+            (void) channel_destroy(chid_b);
+        if (bad)
+            break;
+    }
+    check(held && !bad, "a held settle of an ended loan does not outlast the wait",
+          held || bad ? detail
+                      : "fixture: no settle was held until the release");
+out:
+    pl_spin_end(&hold_spin);
+    pl_spin_end(&wake_spin);
+    if (serve.pid > 0)
+        inject_serve_stop(&serve);
+    (void) test_pin_mask(~0U);
+    if (policy != -1)
+        (void) __sched_set(0, 0, policy, &before);
+    return 0;
 }
 
 /* The priority clamp: the child runs at CLAMP_SENDER and the receiver below
@@ -3794,6 +3979,26 @@ int inject_serve_stat(struct inject_serve *k, const char *cmd, const char *key)
         (void) inject_serve_line(k, line, sizeof line); /* the status line */
     }
     return n;
+}
+
+/* Release site's hold in the helper, and wait up to ms for it to report that
+ * its last hold ended on that release (site-ended): whether it did.
+ */
+bool inject_serve_release_ended(struct inject_serve *k,
+                                const char *site,
+                                unsigned ms)
+{
+    uint64_t until;
+
+    if (inject_serve_cmd(k, "site-release %s", site) != 0)
+        return false;
+    until = test_mono_ns() + (uint64_t) ms * 1000000ULL;
+    while (inject_serve_cmd(k, "site-ended %s", site) != 0) {
+        if (test_mono_ns() >= until)
+            return false;
+        (void) sched_yield();
+    }
+    return true;
 }
 
 void inject_serve_stop(struct inject_serve *k)

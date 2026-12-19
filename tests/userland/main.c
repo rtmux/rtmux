@@ -1732,6 +1732,13 @@ int main(int argc, char *argv[])
                       "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--pending-loan-held")) {
+        printf("[pending_loan_held]\n");
+        if (pending_loan_held() == TC_EXIT_SKIP)
+            test_skip("pending_loan_held",
+                      "four harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--send-handoff-window")) {
         printf("[send_handoff_window]\n");
         if (send_handoff_window() == TC_EXIT_SKIP)

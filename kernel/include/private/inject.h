@@ -150,8 +150,15 @@
 
 /* SITE_STATUS(site): 1 once that injection was taken. SITE_RELEASE(site) ends
  * its stall early.
+ *
+ * Two kinds of release report: an INJECT_SITE_*_RELEASED selector of a site
+ * says a release was seen by the end of its last hold, whatever ended the hold;
+ * SITE_STATUS(site, INJECT_STATUS_RELEASE_ENDED) says the last hold since the
+ * arm ended on a release made while it held rather than on its time or
+ * otherwise (1 or 0), for any stall site.
  */
 #define INJECT_OP_SITE_STATUS 20
+#define INJECT_STATUS_RELEASE_ENDED 1
 #define INJECT_OP_SITE_RELEASE 21
 #define INJECT_OP_STALL_SYNC_WAKER 22
 #define INJECT_OP_SYNC_WAKE_CLAIMS 23
@@ -222,8 +229,9 @@ enum {
  */
 #define INJECT_OP_INTR_SELECT_SEEN 32
 
-/* STALL_READY(pid, tid << 32 | ms): thread tid's next wakeup stalls ms at the
- * start of ready(), after the wait is claimed.
+/* STALL_READY(pid, tid << 32 | ms): thread tid's next wakeup stalls at the
+ * start of ready(), after the wait is claimed, until the site is released or ms
+ * milliseconds pass. SITE_STATUS(STALL_READY, INJECT_STATUS_RELEASE_ENDED).
  */
 #define INJECT_OP_STALL_READY 36
 
@@ -779,6 +787,7 @@ enum {
  * that hart with a thread queued above the waiting thread and a reschedule
  * posted for it (a wake there, a reschedule or the end of a timeslice), then
  * the hart + 1 | the waiting thread's tid (as pthread_t) << 8.
+ * SITE_STATUS(STALL_SCHED_SET_FREE, INJECT_STATUS_RELEASE_ENDED).
  */
 #define INJECT_OP_STALL_SCHED_SET_FREE 261
 
@@ -788,6 +797,17 @@ enum {
  * parameters there, until the site is released or ms milliseconds pass.
  */
 #define INJECT_OP_STALL_SCHED_SET 259
+
+/* STALL_PRIO_SETTLE(pid, tid << 32 | ms): the next deferred priority settle of
+ * thread tid (as pthread_t) of pid, made by the hart it was queued on
+ * (thread_prio_run_deferred), holds that hart once it has taken the thread off
+ * its list and before it recomputes the thread's priority, until the site is
+ * released or ms milliseconds pass. An arm first waits for a hold of the
+ * previous arm to end, or fails with EBUSY, so a hold of an earlier arm reports
+ * nothing to a later one. SITE_STATUS(STALL_PRIO_SETTLE,
+ * INJECT_STATUS_RELEASE_ENDED).
+ */
+#define INJECT_OP_STALL_PRIO_SETTLE 260
 
 enum inject_site {
     STALL_LOCK,
@@ -860,6 +880,7 @@ enum inject_site {
     STALL_REPRIO_LOCK,
     STALL_READY_LINK,
     STALL_SCHED_SET,
+    STALL_PRIO_SETTLE,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
