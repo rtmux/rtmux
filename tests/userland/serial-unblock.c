@@ -150,6 +150,12 @@ static pid_t wait_for(pid_t pid, int *status, long ms)
     return r;
 }
 
+static int tty_reply(const procfs_status *st, int coid, const struct _server_info *si)
+{
+    return st->state == STATE_REPLY && st->blocked.connect.coid == coid &&
+           st->blocked.connect.pid == si->pid && st->blocked.connect.chid == si->chid;
+}
+
 /* Wait, for ms at most, until the first thread of pid is reply blocked on the
  * server behind tty through its descriptor coid: parked in a read of the line,
  * so bytes injected from now on reach a reader that already waits for them.
@@ -170,8 +176,19 @@ int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
 
         if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid != 1)
             break;
-        found = st.state == STATE_REPLY && st.blocked.connect.coid == coid &&
-                st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
+        found = tty_reply(&st, coid, &si);
+        if (found) {
+            /* getty also waits on this fd while setting up the line. Let
+             * the driver answer another request and check that the reader
+             * has not run in between.
+             */
+            struct termios t;
+            uint64_t runtime = st.sutime;
+
+            found = tcgetattr(tty, &t) == 0 &&
+                    devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) == EOK &&
+                    st.tid == 1 && tty_reply(&st, coid, &si) && st.sutime == runtime;
+        }
         if (!found)
             sleep_ms(10);
     }
@@ -745,4 +762,30 @@ void test_tty_discipline(int fd, void (*inject_byte)(int))
     } else
         test_fail("spawn terminal vi", strerror(errno));
     (void) tcsetattr(fd, TCSAFLUSH, &saved);
+}
+
+/* Own a foreground UART driver for an interactive coverage run. The parent
+ * shell can resume using its polling console after the driver is reaped. */
+void test_serial_unblock_driver(const char *driver)
+{
+    char *argv[] = {(char *) driver, NULL};
+    pid_t pid = -1;
+    int status = 0, ready = 0;
+    int rc = posix_spawn(&pid, driver, NULL, NULL, argv, NULL);
+    check(rc == 0 && pid > 0, "serial_unblock spawn driver", strerror(rc));
+    if (rc != 0 || pid <= 0)
+        return;
+    for (int i = 0; i < 500; i++) {
+        if (access(SERIAL_DEV, F_OK) == 0) {
+            ready = 1;
+            break;
+        }
+        sleep_ms(10);
+    }
+    check(ready, "serial_unblock driver published", "UART service missing");
+    if (ready)
+        test_serial_unblock();
+    rc = kill(pid, SIGKILL);
+    check(rc == 0 && waitpid(pid, &status, 0) == pid,
+          "serial_unblock driver reaped", "UART driver must release input ownership");
 }

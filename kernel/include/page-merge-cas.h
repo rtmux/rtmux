@@ -16,6 +16,7 @@
 #include <cpu-inline.h>
 #include <stdint.h>
 
+#ifdef __riscv
 /* page-merge.h's compare-and-swap: one LR/SC pair, never retried here (GCC's
  * weak __atomic_compare_exchange_n still loops on a failed SC). Interrupts are
  * off around the pair: neither a same-hart store nor an sret has to break an LR
@@ -41,6 +42,7 @@ static inline int page_merge_cas(uint64_t *word, uint64_t *cur, uint64_t want)
     return !failed;
 }
 #define PAGE_MERGE_CAS page_merge_cas
+#endif
 #include <page-merge.h>
 
 #endif /* _PAGE_MERGE_CAS_H */

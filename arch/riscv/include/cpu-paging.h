@@ -50,6 +50,7 @@
  * an entry changed meanwhile loses it, which the refresh sees.
  */
 #define PTE_SW_WP (1UL << 9)
+#define PTE_TRACK_WRITE PTE_W
 
 #define PA2PTE(pa) ((((uint64_t) pa) >> 12) << 10)
 
@@ -127,6 +128,23 @@ static inline int pte_refresh_marked(pte_t e)
 
     return (e & want) == want;
 }
-#endif
+
+static inline int cpu_pte_leaf(pte_t p, int level)
+{
+    (void) level;
+    return (p & (PTE_R | PTE_W | PTE_X)) != 0;
+}
+
+static inline unsigned cpu_pte_prot(pte_t p)
+{
+    return (unsigned) (p & (PTE_R | PTE_W | PTE_X | PTE_U));
+}
+
+static inline pte_t cpu_pte_test_block(void)
+{
+    return PA2PTE(0) | PTE_V | PTE_R | PTE_U | PTE_A;
+}
+
+#endif /* !__ASSEMBLY__ */
 
 #endif

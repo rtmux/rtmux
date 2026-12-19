@@ -781,11 +781,19 @@ static bool busy_wait(atomic_int *flag)
     uint64_t start, now;
     uint64_t limit = 5 * SYSPAGE_ENTRY(qtime)->cycles_per_sec;
 
+#ifdef __aarch64__
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+#else
     __asm__ volatile("rdtime %0" : "=r"(start));
+#endif
     do {
         if (atomic_load_explicit(flag, memory_order_acquire))
             return true;
+#ifdef __aarch64__
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+#else
         __asm__ volatile("rdtime %0" : "=r"(now));
+#endif
     } while (now - start < limit);
     return false;
 }
@@ -1068,7 +1076,11 @@ static uint64_t loan_fence_batch(bool fence)
     clock_gettime(CLOCK_MONOTONIC, &start);
     if (fence) {
         for (unsigned i = 0; i < 1000000; ++i)
+#ifdef __aarch64__
+            __asm__ volatile("dmb ish" ::: "memory");
+#else
             __asm__ volatile("fence rw, rw" ::: "memory");
+#endif
     } else {
         for (unsigned i = 0; i < 1000000; ++i)
             __asm__ volatile("" ::: "memory");

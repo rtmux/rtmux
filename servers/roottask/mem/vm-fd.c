@@ -76,9 +76,10 @@ static unsigned long fdmem_private_maps;
 static unsigned long fdmem_private_map_msgs;
 /* Stats of mapped files asked for so far (fdmem.stat_seq). */
 static uint64_t fdmem_stat_seq;
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && \
+    (defined(__riscv) || defined(__aarch64__))
 /* Writers hold fdmem_mutex. Readers attempt a bounded coherent snapshot; maxima
- * need not describe the same scan. Ticks are elapsed rdtime ticks, including
+ * need not describe the same scan. Ticks are elapsed counter ticks, including
  * preemption, not CPU time or a hardware worst-case bound.
  */
 static struct vm_fd_precheck_stats fdmem_precheck_stats;
@@ -104,7 +105,11 @@ static inline uint64_t fdmem_time_ticks(void)
 {
     uint64_t ticks;
 
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks)::"memory");
+#else
     __asm__ volatile("rdtime %0" : "=r"(ticks)::"memory");
+#endif
     return ticks;
 }
 
@@ -647,7 +652,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
      * on that server pays for the probe and then the binding request.
      */
     if (private) {
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && \
+    (defined(__riscv) || defined(__aarch64__))
         uint64_t start = fdmem_time_ticks();
         unsigned vector = vm_fd_vector.nentries;
 #endif
@@ -658,7 +664,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
         if (fdmem_index_has_key(fdmem_server_index, &server_key,
                                 fdmem_server_key_compare, &steps))
             request_flags = _IO_MMAP_IDENT_ONLY;
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && \
+    (defined(__riscv) || defined(__aarch64__))
         uint64_t end = fdmem_time_ticks();
 
         fdmem_precheck_record(steps, vector, fdmem_server_nodes,
@@ -1191,7 +1198,8 @@ unsigned long vm_fd_private_map_msg_count(void)
 void vm_fd_precheck_stats(struct vm_fd_precheck_stats *out)
 {
     memset(out, 0, sizeof *out);
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && \
+    (defined(__riscv) || defined(__aarch64__))
     for (unsigned attempt = 0; attempt < 4; attempt++) {
         unsigned seq = __atomic_load_n(&fdmem_precheck_seq, __ATOMIC_SEQ_CST);
 

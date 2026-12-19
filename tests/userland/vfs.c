@@ -950,9 +950,16 @@ static void test_statvfs_wrappers(void)
 /* Child half of nvme_raw_perm: drop to an unprivileged uid and require that
  * every raw NVMe node refuses both read and write opens with EACCES.
  */
+static const char *block_node(unsigned index)
+{
+    const char *path = getenv(index ? "RTMUX_TEST_BLOCK_PART" :
+                                    "RTMUX_TEST_BLOCK_WHOLE");
+    return path && *path ? path : (index ? "/dev/nvme0n1p8" : "/dev/nvme0n1");
+}
+
 int nvme_raw_child(void)
 {
-    static const char *const nodes[] = {"/dev/nvme0n1", "/dev/nvme0n1p8"};
+    const char *nodes[] = {block_node(0), block_node(1)};
 
     if (setgid(1000) != 0 || setuid(1000) != 0)
         return 2;
@@ -1205,7 +1212,7 @@ static void test_fdmem_private_map_msgs(void)
 /* The scan observations are enabled only in instrumented roottask builds.
  * Their maxima are independent boot-lifetime values, not one coherent sample.
  */
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
 enum {
     PC_SAMPLES, PC_STEPS, PC_MAX_STEPS, PC_MAX_VECTOR, PC_MAX_TICKS,
     PC_FREQUENCY, PC_TICKS, PC_MAX_NODES, PC_VALID, PC_HOLD_SEGMENTS,
@@ -1222,7 +1229,7 @@ static int precheck_stats_sample(int fd, const char *const *keys, long *out)
 
 static void test_fdmem_precheck_stats(void)
 {
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
     static const char *const keys[] = {"mmapfd.precheck_samples",
         "mmapfd.precheck_steps", "mmapfd.precheck_max_steps",
         "mmapfd.precheck_max_vector", "mmapfd.precheck_max_ticks",
@@ -1405,7 +1412,7 @@ static void test_sys_kstats(void)
      * profile; the boot itself allocates, so kheap.allocs is never 0.
      */
     rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
     precheck_fields = 16;
     if (kstats_get(snap, "mmapfd.object_peak") < 0 ||
         kstats_get(snap, "mmapfd.zombie_peak") < 0 ||
@@ -1655,33 +1662,37 @@ static void test_malloc_growth(void)
 
 static void test_nvme_raw_perm(void)
 {
-    static const char *const nodes[] = {"/dev/nvme0n1", "/dev/nvme0n1p8"};
+    const char *nodes[] = {block_node(0), block_node(1)};
     char *argv[] = {"syscall_testing", "--nvme-raw-child", NULL};
     struct stat st;
     pid_t pid;
     int status = -1;
 
-    if (geteuid() != 0 || stat(nodes[0], &st) != 0)
-        return; /* needs root, and NVMe present */
+    if (geteuid() != 0 || stat(nodes[0], &st) != 0) {
+        test_fail("block permission fixture", "needs root and configured block device");
+        return;
+    }
+    printf("  block fixture: whole=%s part=%s\n", nodes[0], nodes[1]);
 
     for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
         int fd = open(nodes[i], O_RDONLY);
 
-        check(fd >= 0, "nvme_raw_perm root open", nodes[i]);
+        check(fd >= 0, "block_raw_perm root open", nodes[i]);
         if (fd >= 0)
             (void) close(fd);
-        check(stat(nodes[i], &st) == 0 && (st.st_mode & 07777) == 0600,
-              "nvme_raw_perm mode 0600", nodes[i]);
+        check(stat(nodes[i], &st) == 0 && S_ISBLK(st.st_mode) &&
+                  (st.st_mode & 07777) == 0600,
+              "block_raw_perm mode 0600", nodes[i]);
     }
 
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0) {
-        test_fail("nvme_raw_perm spawn", strerror(errno));
+        test_fail("block_raw_perm spawn", strerror(errno));
         return;
     }
     check(wait_child_exit(pid, &status, 500) && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
-          "nvme_raw_perm unprivileged open is EACCES",
-          "uid 1000 must not open raw NVMe nodes for read or write");
+          "block_raw_perm unprivileged open is EACCES",
+          "uid 1000 must not open raw block nodes for read or write");
 }
 
 static void test_nvme_negative_lseek(void)
@@ -1690,30 +1701,30 @@ static void test_nvme_negative_lseek(void)
     off_t pos;
     int fd;
 
-    fd = open("/dev/nvme0n1p8", O_RDONLY);
+    fd = open(block_node(1), O_RDONLY);
     if (fd == -1) {
-        test_fail("nvme lseek setup", strerror(errno));
+        test_fail("block lseek setup", strerror(errno));
         return;
     }
     if (fstat(fd, &st) == -1) {
-        test_fail("nvme lseek stat", strerror(errno));
+        test_fail("block lseek stat", strerror(errno));
         (void) close(fd);
         return;
     }
     if (st.st_size < 1024) {
-        test_fail("nvme lseek stat", "device is shorter than test offset");
+        test_fail("block lseek stat", "device is shorter than test offset");
         (void) close(fd);
         return;
     }
 
     errno = 0;
     pos = lseek(fd, -512, SEEK_END);
-    check(pos == st.st_size - 512, "nvme negative SEEK_END",
+    check(pos == st.st_size - 512, "block negative SEEK_END",
           "block devices must accept signed end-relative seeks");
 
     errno = 0;
     pos = lseek(fd, -512, SEEK_CUR);
-    check(pos == st.st_size - 1024, "nvme negative SEEK_CUR",
+    check(pos == st.st_size - 1024, "block negative SEEK_CUR",
           "block devices must accept signed current-relative seeks");
 
     (void) close(fd);
@@ -1790,9 +1801,9 @@ static void test_posix_errno_corners(void)
     /* Seek validation on a real seekable object: a resulting negative offset
      * and an unknown whence are both EINVAL.
      */
-    fd = open("/dev/nvme0n1p8", O_RDONLY);
+    fd = open(block_node(1), O_RDONLY);
     if (fd == -1) {
-        test_fail("errno-corner nvme setup", strerror(errno));
+        test_fail("errno-corner block setup", strerror(errno));
         return;
     }
 
@@ -6491,8 +6502,13 @@ static void test_uname_matches_syspage(void)
           "every utsname field must be a terminated string");
     check(strcmp(u.sysname, "RTMux") == 0, "uname sysname",
           "sysname must be RTMux");
+#if defined(__aarch64__)
+    check(strcmp(u.machine, "aarch64") == 0, "uname machine",
+          "machine must be aarch64");
+#else
     check(strcmp(u.machine, "riscv64") == 0, "uname machine",
           "machine must be riscv64");
+#endif
     check(u.nodename[0] != '\0', "uname nodename",
           "nodename must be non-empty (/etc/hostname or rtmux)");
     check(strncmp(u.release, bi->release, sizeof bi->release) == 0,
@@ -9021,6 +9037,24 @@ static void test_spawn_fault_reports_sigsegv(void)
           "faulting child must report WIFSIGNALED/SIGSEGV to waitpid");
 }
 
+static void test_mprotect_none_restore(void)
+{
+    char *argv[] = {"syscall_testing", "--mprotect-none-restore", NULL};
+    pid_t pid;
+    int status = 0;
+    int rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+
+    if (rc != EOK) {
+        test_fail("mprotect PROT_NONE restore fixture", strerror(rc));
+        return;
+    }
+    bool exited = wait_child_exit(pid, &status, 500);
+
+    check(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "mprotect PROT_NONE restores access and contents",
+          "anonymous RW page must retain its value after NONE and back to RW");
+}
+
 static void test_mprotect_readonly_rejects_write(void)
 {
     char *pos_argv[] = {"syscall_testing", "--mprotect-ro-readable", NULL};
@@ -9887,57 +9921,56 @@ static unsigned log_mark_serial(void)
     return atomic_fetch_add(&serial, 1);
 }
 
-/* The ring overwrote the reader's window before the count finished. */
-#define SYS_LOG_WRAPPED (-2)
-
-/* Count the lines of /sys/log after the last line that holds `mark` that
- * hold `what`. Returns -1 if the log cannot be read or the mark is not in it.
- * A heavy test can fill the ring while this reads it: the read then fails with
- * EOVERFLOW, and the lines between the reader and what the ring holds now are
- * gone, so no exact count exists. That returns SYS_LOG_WRAPPED, with the
- * matching lines already seen after the mark in *seen: enough for a caller to
- * fail on lines it did see, never to pass on lines it could not.
+/* Count lines after this run's mark in the window fixed at open. Read back
+ * from the end so overwriting older, unrelated lines cannot spoil the count.
+ * A missing mark or an incomplete read fails the check.
  */
-static int sys_log_count_after(const char *mark, const char *what, int *seen)
+static int sys_log_count_after(const char *mark, const char *what)
 {
-    static char line[512], chunk[4096]; /* the most one /sys/log read gives */
-    size_t used = 0;
+    char *buf = NULL, *line = NULL, *next;
+    size_t chunk = 4096; /* the most one /sys/log read gives */
     int fd = open("/sys/log", O_RDONLY), count = -1;
-    ssize_t n;
+    off_t pos;
 
     if (fd < 0) {
         printf("sys_log_count_after: open: errno %d\n", errno);
         return -1;
     }
-    while ((n = read(fd, chunk, sizeof chunk)) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            if (chunk[i] != '\n') {
-                if (used < sizeof line - 1)
-                    line[used++] = chunk[i];
-                continue;
-            }
-            line[used] = '\0';
-            used = 0;
-            if (strstr(line, mark))
-                count = 0;
-            else if (count >= 0 && strstr(line, what))
-                count++;
+    pos = lseek(fd, 0, SEEK_END);
+    if (pos < 0 || !(buf = malloc((size_t) pos + 1)))
+        goto out;
+    buf[pos] = '\0';
+    while (pos > 0) {
+        size_t n = (size_t) pos < chunk ? (size_t) pos : chunk;
+        off_t start = pos - (off_t) n;
+        ssize_t got = pread(fd, buf + start, n, start);
+
+        /* The mark may still be in the surviving part of this chunk. */
+        if (got < 0 && errno == EOVERFLOW && n > 1) {
+            chunk = n / 2;
+            continue;
         }
+        if (got != (ssize_t) n || memchr(buf + start, 0, n))
+            goto out;
+        pos = start;
+        line = strstr(buf + pos, mark);
+        if (line)
+            break;
     }
-    if (n < 0 && errno == EOVERFLOW) {
-        printf("sys_log_count_after: the log ring wrapped (errno %d) after %d "
-               "lines\n",
-               errno, count < 0 ? 0 : count);
-        *seen = count < 0 ? 0 : count;
-        (void) close(fd);
-        return SYS_LOG_WRAPPED;
+    if (!line || !(line = strchr(line, '\n')))
+        goto out;
+    count = 0;
+    for (line++; (next = strchr(line, '\n')); line = next + 1) {
+        *next = '\0';
+        if (strstr(line, what))
+            count++;
     }
-    if (n < 0)
-        printf("sys_log_count_after: read: errno %d\n", errno);
-    else if (count < 0)
-        printf("sys_log_count_after: no line holds \"%s\"\n", mark);
+out:
+    if (count < 0)
+        printf("sys_log_count_after: cannot count lines after \"%s\"\n", mark);
+    free(buf);
     (void) close(fd);
-    return n < 0 ? -1 : count;
+    return count;
 }
 
 /* A raw spawn request with no arguments gets as far as the loader, which
@@ -9955,7 +9988,7 @@ void test_spawn_loader_einval_log(void)
         char data[16];
     } raw = {.i = {.type = _PROC_SPAWN, .subtype = _PROC_SPAWN_START}};
     char detail[64];
-    int bad = 0, lines, seen = 0;
+    int bad = 0, lines;
 
     raw.i.pathlen = sizeof path;
     memcpy(raw.data, path, sizeof path);
@@ -9975,14 +10008,7 @@ void test_spawn_loader_einval_log(void)
             bad++;
     snprintf(detail, sizeof detail, "%d of 64 were not EINVAL", bad);
     check(bad == 0, "a spawn with no arguments is EINVAL", detail);
-    lines = sys_log_count_after(mark, "proc-loader.c", &seen);
-    if (lines == SYS_LOG_WRAPPED && seen <= 9) {
-        test_skip("the loader's EINVAL log is rate limited",
-                  "the log ring wrapped before the count finished");
-        return;
-    }
-    if (lines == SYS_LOG_WRAPPED)
-        lines = seen; /* already over the limit */
+    lines = sys_log_count_after(mark, "proc-loader.c");
     /* The first one is logged: none at all would mean the count missed it. */
     snprintf(detail, sizeof detail, "%d log lines for 64 requests", lines);
     check(lines >= 1 && lines <= 9,
@@ -11194,7 +11220,7 @@ static void spawn_concurrent_arg_max(bool held)
     posix_spawn_file_actions_t fa;
     char *buf = malloc(len);
     long before, after;
-    int started = 0, failed = 0, first_rc = 0, nomem, seen = 0, rc;
+    int started = 0, failed = 0, first_rc = 0, nomem, rc;
 
     if (!buf || posix_spawn_file_actions_init(&fa)) {
         test_fail("spawn concurrent ARG_MAX fixture", "no memory");
@@ -11240,21 +11266,14 @@ static void spawn_concurrent_arg_max(bool held)
         failed += job[i].failed;
     }
     after = kstats_value("roottask.loader_context_bytes");
-    nomem = sys_log_count_after(mark, "nomem:", &seen);
+    nomem = sys_log_count_after(mark, "nomem:");
     snprintf(detail, sizeof detail, "%d of %d failed, first errno %d", failed,
              SPAWN_ARGMAX_THREADS * SPAWN_ARGMAX_ROUNDS, first_rc);
     check(failed == 0, "16 concurrent spawns with ARG_MAX arguments succeed",
           detail);
-    if (nomem == SYS_LOG_WRAPPED && seen == 0) {
-        test_skip("concurrent ARG_MAX spawns leave no nomem line",
-                  "the log ring wrapped before the count finished");
-    } else {
-        if (nomem == SYS_LOG_WRAPPED)
-            nomem = seen; /* a line seen before the wrap still counts */
-        snprintf(detail, sizeof detail, "%d nomem lines", nomem);
-        check(nomem == 0, "concurrent ARG_MAX spawns leave no nomem line",
-              detail);
-    }
+    snprintf(detail, sizeof detail, "%d nomem lines", nomem);
+    check(nomem == 0, "concurrent ARG_MAX spawns leave no nomem line",
+          detail);
     snprintf(detail, sizeof detail, "loader contexts grew %ld to %ld bytes",
              before, after);
     check(before >= 0 && after >= before &&
@@ -15554,6 +15573,7 @@ void test_vfs(void)
     test_spawn_returns_wait_handle();
     test_spawn_missing_binary_is_unobservable();
     test_spawn_fault_reports_sigsegv();
+    test_mprotect_none_restore();
     test_mprotect_readonly_rejects_write();
     test_mmap_rejects_nocache_in_flags();
     test_spawn_file_actions_addopen();

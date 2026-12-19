@@ -78,7 +78,8 @@ int hardware_init(int argc, char **argv, char **envv)
     }
 
     /* Claim the kernel image and the startup stack above _end. */
-    alloc_ram((paddr_t) _start, (paddr_t) (_end - _start) + BOOT_STACK_SIZE, 1);
+    alloc_ram(STARTUP_V2P(_start), (paddr_t) (_end - _start) + BOOT_STACK_SIZE,
+              1);
     if (initramfs_phys_start)
         alloc_ram(initramfs_phys_start,
                   initramfs_phys_end - initramfs_phys_start, 1);

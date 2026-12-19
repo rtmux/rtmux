@@ -134,6 +134,13 @@ static void smp_slot_open(unsigned cpu)
     __atomic_store_n(&smp_slot[cpu], SMP_SLOT_OPEN, __ATOMIC_RELEASE);
 }
 
+/* Start an already configured logical CPU at a physical entry address. */
+long cpu_start_hart(unsigned cpu, uintptr_t start)
+{
+    extern unsigned hart_ids[];
+    return sbi_hart_start(hart_ids[cpu], start, cpu);
+}
+
 /* Start cpu's hart at physical address start via SBI HSM, passing cpu as the
  * opaque word _smpstart reads in a1. A hart that fails to start has its slot
  * abandoned at once.
@@ -594,7 +601,7 @@ void cpu_idle(unsigned cpu)
              * kernel_exit settles before dispatching.
              */
 #if CONFIG_PROCESSORS_MAX > 1
-            if (__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED)) {
+            if (atomic_load_explicit(&prio_defer_pending[cpu], memory_order_relaxed)) {
                 (void) inject_idle_hold(cpu); /* may begin one now */
                 in_kcall_inc();
                 in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
@@ -825,7 +832,7 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
             delta_ns = next - now;
         if (next != ~(uint64_t) 0 && next <= now && in_kernel_context() &&
             qtp->timer_scale == -9)
-            __atomic_store_n(&clock_boot_missed, 1, __ATOMIC_RELEASE);
+            atomic_store_explicit(&clock_boot_missed, 1, memory_order_release);
         if (timer_backlog && delta_ns > TIMER_BACKLOG_DELTA_NS)
             delta_ns = TIMER_BACKLOG_DELTA_NS;
     }
@@ -907,4 +914,16 @@ int rdecl cpu_debug_get_perfregs(thread_t *thp, debug_perfreg_t *regs)
 unsigned cpu_perfreg_id(void)
 {
     return 0;
+}
+
+void cpu_console_write(const char *s, unsigned long n)
+{
+    sbi_dbcn_write(s, n);
+}
+
+void cpu_board_interrupt_init(void)
+{
+    extern void plic_init(void), plic_inithart(void);
+    plic_init();
+    plic_inithart();
 }

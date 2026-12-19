@@ -44,6 +44,11 @@ SRCS = latency.c timer-jitter.c pi-inversion-xfail.c lkl-gate.c lkl-measure.c \
        preempt-latency.c mutex-wake.c mutex-uncontended.c icount-gate.c ipc-contention.c \
        ist-drain-load.c teardown-span.c pte-span.c \
        irq-latency.c gpio-latency.c
+# This gate measures RISC-V instret under the virt machine's icount clock.
+ifeq ($(ARCH),aarch64)
+PROGS := $(filter-out $(BUILD_BASE)/icount-gate,$(PROGS))
+SRCS := $(filter-out icount-gate.c,$(SRCS))
+endif
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 
 all: $(PROGS)
@@ -159,7 +164,7 @@ $(BUILD_BASE)/mem-pressure: $(OBJDIR)/mem-pressure.o $(CRT0_O) $(LIBC_SO)
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
 
 $(OBJDIR)/irq-notify.o $(OBJDIR)/irq-latency.o $(OBJDIR)/preempt-latency.o: \
-    rtc-probe.h
+    rtc-probe.h alarm-device.h
 
 $(BUILD_BASE)/irq-notify: $(OBJDIR)/irq-notify.o $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)

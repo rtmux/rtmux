@@ -20,12 +20,21 @@
  * linker puts it. The static image starts with no dynamic linker, so its entry
  * point (-e in the Makefile) is this shim, which passes sp itself.
  */
+#ifdef __aarch64__
+__asm__(".section .text\n"
+        ".globl auxv_probe_static_start\n"
+        ".type auxv_probe_static_start, %function\n"
+        "auxv_probe_static_start:\n"
+        "    mov x0, sp\n"
+        "    b _start\n");
+#else
 __asm__(".section .text\n"
         ".globl auxv_probe_static_start\n"
         ".type auxv_probe_static_start, @function\n"
         "auxv_probe_static_start:\n"
         "    mv a0, sp\n"
         "    j _start\n");
+#endif
 
 int main(int argc, char *argv[])
 {

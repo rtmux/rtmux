@@ -13,7 +13,8 @@ CPPFLAGS += -DCONFIG_LKL_SERVERS=1
 endif
 
 CORE_DIRS = pipe waitfor
-DRIVER_DIRS = dev-serial-8250 dev-serial-sifive dev-nvme romfs
+DRIVER_DIRS = dev-serial-8250 dev-serial-sifive dev-nvme romfs \
+    $(if $(filter aarch64,$(ARCH)),dev-serial-pl011 ramblk)
 # The syscall-conformance suite lives in tests/userland (built and installed by
 # the top-level Makefile), not here.
 
@@ -46,7 +47,8 @@ INSTALL_BIN  = \
     dev-nvme/dev-nvme \
     romfs/romfs \
     pipe/pipe \
-    waitfor/waitfor
+    waitfor/waitfor \
+    $(if $(filter aarch64,$(ARCH)),dev-serial-pl011/dev-serial-pl011 ramblk/ramblk)
 TOOLBOX_BIN_APPLETS = \
     authtest \
     basename \
@@ -178,7 +180,7 @@ endif
 		cp $(USR_BUILD)/toolbox $(INITRAMFS_DIR)/sbin/$$applet || exit 1; \
 		$(STRIP) --strip-unneeded $(INITRAMFS_DIR)/sbin/$$applet || exit 1; \
 	done
-	$(Q)cp init $(INITRAMFS_DIR)/sbin/init
+	$(Q)cp $(if $(filter aarch64,$(ARCH)),init-pi3,init) $(INITRAMFS_DIR)/sbin/init
 	$(Q)chmod +x $(INITRAMFS_DIR)/sbin/init
 
 clean: $(addprefix clean-,$(SUBDIRS))

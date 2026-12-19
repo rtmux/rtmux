@@ -114,7 +114,7 @@ extern void __attribute__((noreturn)) __kernel_restore(CPU_REGISTERS *regs);
  */
 static inline bool kexit_settle_deferred(unsigned cpu)
 {
-    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+    if (!atomic_load_explicit(&prio_defer_pending[cpu], memory_order_relaxed))
         return false;
     interrupt_enable();
     thread_prio_run_deferred();
@@ -158,7 +158,7 @@ static bool __attribute__((noinline, cold)) kexit_specret_yield(thread_t *thp)
  */
 bool rdecl idle_settle_deferred(unsigned cpu)
 {
-    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+    if (!atomic_load_explicit(&prio_defer_pending[cpu], memory_order_relaxed))
         return false;
     pcpu_array[cpu].pc_kspin_depth++;
 #if defined(CONFIG_INSTRUMENTATION)

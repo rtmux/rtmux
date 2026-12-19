@@ -16,7 +16,7 @@
 #include <cpu-inline.h>
 #include <page-merge-cas.h>
 #include <page-refresh.h>
-#include <sv39-lookup.h>
+#include <pte-walk.h>
 
 extern bool cpu_tlb_flush_adp_by(const void *adp, uint64_t deadline);
 extern int pa_sysram_contains(paddr_t start, paddr_t len);
@@ -51,12 +51,14 @@ uint64_t page_refresh_break(uint64_t *pte, uint64_t bits)
 {
     pte_t e = __atomic_load_n(pte, __ATOMIC_RELAXED);
 
-    bits &= PTE_W | PTE_D;
-    bits |= PTE_W;
+    /* A clean tracked Arm64 page traps its first store. Its write permission
+     * lives in the software bit until the store sets PTE_D.
+     */
+    bits = PTE_TRACK_WRITE | (bits & PTE_D);
     while (pte_refresh_marked(e) && (e & bits) != bits) {
         if (__atomic_compare_exchange_n(pte, &e, e | bits, 0, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
-            if (!(e & PTE_W))
+            if (!(e & PTE_TRACK_WRITE))
                 atomic_fetch_add_explicit(&page_refresh_breaks, 1,
                                           memory_order_relaxed);
             e |= bits;
@@ -76,7 +78,7 @@ static pte_t *refresh_user_leaf(process_t *prp, uintptr_t va, pte_t *ep)
 
     if (!prp || !(adp = prp->memory) || va >= KERNEL_VIRT_BASE)
         return NULL;
-    pte = sv39_lookup_leaf(
+    pte = pte_walk_lookup_leaf(
         (pagetable_t) ((uintptr_t) adp->cpu.ptroot_paddr + KERNEL_VIRT_BASE),
         va, &level, ep);
     return pte && level == 0 ? pte : NULL;
@@ -87,7 +89,7 @@ bool mm_refresh_holds(process_t *prp, uintptr_t va)
     pte_t e;
 
     return refresh_user_leaf(prp, va, &e) && pte_refresh_marked(e) &&
-           !(e & PTE_W);
+           !(e & PTE_TRACK_WRITE);
 }
 
 void mm_refresh_break(process_t *prp, uintptr_t va, uint64_t bits)
@@ -150,10 +152,11 @@ static pte_t *refresh_leaf(process_t *prp,
                            paddr_t paddr,
                            pte_t *ep)
 {
-    const pte_t want = PTE_V | PTE_U | PTE_SW_TRK;
+    const pte_t want = PTE_V | PTE_SW_TRK;
     pte_t *pte = refresh_user_leaf(prp, va, ep); /* NULL once torn down */
 
-    if (!pte || (*ep & want) != want || PTE2PA(*ep) != paddr)
+    if (!pte || (*ep & want) != want || !(cpu_pte_prot(*ep) & PTE_U) ||
+        PTE2PA(*ep) != paddr)
         return NULL;
     return pte;
 }
@@ -175,9 +178,9 @@ static void refresh_restore(struct refresh_entry *ent,
         ent[i].marked = false;
         pte = refresh_leaf(ent[i].prp, ent[i].va, paddr, &e);
         while (pte && (e & PTE_SW_WP) &&
-               !__atomic_compare_exchange_n(pte, &e, (e & ~PTE_SW_WP) | PTE_W,
-                                            0, __ATOMIC_ACQ_REL,
-                                            __ATOMIC_RELAXED))
+               !__atomic_compare_exchange_n(
+                   pte, &e, (e & ~PTE_SW_WP) | PTE_TRACK_WRITE, 0,
+                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             ;
     }
 }
@@ -194,12 +197,12 @@ static int refresh_protect(struct refresh_entry *ent, unsigned n, paddr_t paddr)
         while (pte) {
             if (e & (PTE_D | PTE_SW_WP))
                 return EBUSY;
-            if (!(e & PTE_W))
+            if (!(e & PTE_TRACK_WRITE))
                 break; /* nothing stores through it; refresh_check looks again
                         */
-            if (__atomic_compare_exchange_n(pte, &e, (e & ~PTE_W) | PTE_SW_WP,
-                                            0, __ATOMIC_ACQ_REL,
-                                            __ATOMIC_RELAXED)) {
+            if (__atomic_compare_exchange_n(
+                    pte, &e, (e & ~PTE_TRACK_WRITE) | PTE_SW_WP, 0,
+                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 ent[i].marked = true;
                 ent[i].adp = ent[i].prp->memory;
                 break;
@@ -269,9 +272,9 @@ static bool refresh_check(struct refresh_entry *ent, unsigned n, paddr_t paddr)
         pte_t *pte = refresh_leaf(ent[i].prp, ent[i].va, paddr, &e);
 
         if (ent[i].marked) {
-            if (!pte || !(e & PTE_SW_WP) || (e & (PTE_W | PTE_D)))
+            if (!pte || !(e & PTE_SW_WP) || (e & (PTE_TRACK_WRITE | PTE_D)))
                 return false;
-        } else if (pte && (e & (PTE_W | PTE_D | PTE_SW_WP))) {
+        } else if (pte && (e & (PTE_TRACK_WRITE | PTE_D | PTE_SW_WP))) {
             return false;
         }
     }

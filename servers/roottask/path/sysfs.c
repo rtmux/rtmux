@@ -79,7 +79,8 @@
     +3 * (sizeof("soul." #name ".reserved=\n") - 1 + 10)
 #define SYSFS_KSTATS_POOLS (0 KSTAT_SOUL_LIST(SYSFS_KSTATS_POOL))
 #define SYSFS_KSTATS_GAUGES 2048
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && \
+    (defined(__riscv) || defined(__aarch64__))
 #define SYSFS_KSTATS_PRECHECK                                                  \
     (sizeof("mmapfd.precheck_samples=\n") + 20 +                               \
      sizeof("mmapfd.precheck_steps=\n") + 20 +                                 \
@@ -308,7 +309,8 @@ static size_t synth_kstats(char *buf, size_t cap)
                    vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U,
                    vm_fd_private_map_count(), vm_fd_private_map_msg_count());
     }
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && \
+    (defined(__riscv) || defined(__aarch64__))
     {
         struct vm_fd_precheck_stats scan;
 
