@@ -175,6 +175,55 @@ scale is not 1. `scripts/vi-test.py` scales its waits for output the same way.
 Measured latencies, such as the 100 ms Ctrl-C bound in
 `make check-serial-priority`, are not scaled. A malformed value fails the run.
 
+### Board test list
+
+`scripts/board-check.sh duo|k3 <tty>` judges a `syscall-testing` run on a board
+against the cases that pass in QEMU with the board's config. In
+`build/board/<b>/`, with `<b>` for the board, it reads `qemu-tests.txt`: one
+`#` header line, then one case per line. `make clean` removes that directory.
+
+To make the list, build the board's config, run the suite in QEMU with the
+board's RAM limit and `/usr` from the romfs in the initramfs, as on the board,
+and keep the log. QEMU cannot boot `CONFIG_THEAD_MAE=y` (see
+[Milk-V Duo](milkv-duo.md)), so the Duo's list comes from
+`configs/milkv-duo.config` without it. The suite takes longer than the default
+timeout. Then write the header, naming the build and the command, and every
+`PASS` name in the log, repeats included. Remove control characters first: the
+`tcflow` case sends `^S^Q` in front of its `PASS` line.
+
+```bash
+mkdir -p build/board/duo
+grep -v '^CONFIG_THEAD_MAE=' configs/milkv-duo.config > build/board/duo/qemu.config
+DEFCONFIG=build/board/duo/qemu.config make defconfig && make
+scripts/qemu-regress.sh --mode syscall-testing --keep-logs --timeout 900 \
+    -mainfs=/usr.romfs --limit-ram=160M
+{
+    echo "# build/board/duo/qemu.config, rtmux $(git rev-parse --short HEAD);" \
+        "scripts/qemu-regress.sh --mode syscall-testing --keep-logs --timeout 900" \
+        "-mainfs=/usr.romfs --limit-ram=160M"
+    tr -d '\000-\011\013-\037\177' < build/lkl-logs/syscall-testing-1.log |
+        sed -n 's/^  PASS  //p'
+} > build/board/duo/qemu-tests.txt
+```
+
+Boot the board with `rtmux.run=syscall-testing` on the kernel command line, and
+start the script before the power cycle, with no other program on the port. The
+script only reads, so the adapter's TX can stay unconnected:
+
+```bash
+scripts/board-check.sh duo /dev/ttyUSB0
+```
+
+It writes the console to `check.log` and one `PASS`, `FAIL` or `EXCLUDED` per
+case to `summary.txt`, and exits 0 only if no case is `FAIL`. Names repeat, so
+they are matched by count: a name listed twice needs two `PASS` lines. A `FAIL`
+line counts against its case even if enough `PASS` lines are there too. Each row
+of `docs/board-<b>-exclusions.md` turns one `FAIL` of its case into `EXCLUDED`.
+The suite's own verdict also covers cases that are not in the list, so it can
+differ. Without a verdict (no end of the suite in time, a suite that started
+twice because the board rebooted, a serial error, no list) the script exits 2
+and leaves no `summary.txt`.
+
 ### Freed-memory poisoning
 
 `CONFIG_DEBUG_POISON_FREE=y` (development builds) fills each page-table page

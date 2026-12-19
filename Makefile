@@ -48,7 +48,7 @@ GUEST_DEPS = check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 .PHONY: check-memory-safety-inventory check-assumptions
 .PHONY: check-boot-manifest check-loader-negative verify
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
-.PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
+.PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-board-verdicts check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-timer-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline
 .PHONY: check-rt-abuse check-soak check-soak-checker
@@ -348,7 +348,7 @@ check: check-posix-profile-config check-posix-profile-surface check-lkl-profile
 check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-event-contract check-rt-budgets check-irq-contract
 check: check-fdmem-bound
 check: check-platform-boundary-contracts
-check: check-serial-priority check-lock-rank check-driver-priorities check-prio-writes check-proc-flags check-preempt-inventory check-loader-negative check-fu740-smoke-scripts check-mkusr check-crash-signatures
+check: check-serial-priority check-lock-rank check-driver-priorities check-prio-writes check-proc-flags check-preempt-inventory check-loader-negative check-fu740-smoke-scripts check-mkusr check-board-verdicts check-crash-signatures
 check: driver-gate $(LKL_CHECK_DEP) check-emu-headless check-rt check-qemu-deps
 check: $(AUTOCONF_H) $(VER_FILE) startup initramfs
 ifeq ($(CONFIG_LKL_SERVERS),y)
@@ -487,6 +487,10 @@ check-fu740-smoke-scripts:
 check-mkusr: $(KCONFIG_DIR)/menuconfig.py
 	$(msg) CHECK "mkusr.sh argument and failure handling"
 	$(Q)scripts/mkusr-test.sh
+
+check-board-verdicts:
+	$(msg) CHECK "board-check.sh verdicts on a pty"
+	$(Q)$(PYTHON) scripts/board-check-test.py
 
 check-crash-signatures:
 	$(msg) CHECK "run-ending log signatures"
@@ -1298,4 +1302,4 @@ check-quick: check-formal-claims check-gate-cert check-assumptions check-evidenc
 check-quick: check-memory-safety-inventory check-map-phys-inventory check-crash-signatures
 check-quick: check-lock-rank check-driver-priorities check-prio-writes check-proc-flags
 check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
-check-quick: check-soak-checker check-sh-test-ops check-client-info
+check-quick: check-soak-checker check-sh-test-ops check-client-info check-board-verdicts
