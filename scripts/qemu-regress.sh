@@ -3195,10 +3195,9 @@ postprocess_trace_log()
         :
     else
 
-        # tracelogger-irq and the plain CTF-exporter self-test legitimately have
-        # nothing for the budget step to measure. tracelogger-pi lands here too
-        # and does produce pi_boost rows, so it is allowed rather than required
-        # to: its own gate is the boost-span block in docs/rt-budgets.md.
+        # The plain CTF-exporter self-test can have no budget rows.
+        # tracelogger-irq also logs its initial kcall capture, but its
+        # gate measures IRQ dispatch. tracelogger-pi gates on boost spans.
         budget_args+=(--allow-empty)
     fi
 
@@ -5030,9 +5029,20 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     if [ "$MODE" = "tracelogger-irq" ]; then
-        require_log_patterns "$log" "IRQ attempt outcomes" \
-            '^irq-latency: seed=[0-9]+ ' \
-            '^irq-latency: outcomes ok=50 early=0 timeout=0 attempts=50[[:space:]]*$' || return 1
+        local irq_run=(
+            '^irq-latency: seed=[0-9]+ '
+            '^irq-latency: outcomes ok=50 early=0 timeout=0 attempts=50[[:space:]]*$'
+            '^irq-latency: rtc .* dispatches=(49|[5-9][0-9]|[1-9][0-9][0-9]+) '
+        )
+        require_log_patterns_in_order "$log" "kcall then two IRQ captures" \
+            '^tracelogger: left THREAD enabled[[:space:]]*$' \
+            '^tracelogger: PASS[[:space:]]*$' \
+            '^irq-latency: trace classes cleared[[:space:]]*$' \
+            '^tracelogger: left KCALLEXIT enabled[[:space:]]*$' \
+            "${irq_run[@]}" \
+            '^irq-latency: trace classes cleared[[:space:]]*$' \
+            "${irq_run[@]}" \
+            '^irq-latency: trace classes cleared[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-hold" ]; then

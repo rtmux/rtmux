@@ -194,23 +194,32 @@ change or go with its code.
 | `lap` | diagnostic | userland | lap, suite, phase, mono_ns | `tests/userland/main.c`, the start and end timestamps of each suite in an all-suite lap; `leak-after-<suite>` brackets the subsequent observer's leak-settle sampling |
 | `tracelogger` | diagnostic | userland | mono_ns, rdtime_before, rdtime_after, slow_ticks | `tests/userland/rt-latency/tracelogger.c`, the manual soak trace clock anchor and stop marker |
 
+The `tracelogger` capture modes select linear buffer mode and clear the
+global trace classes and kcall PID/TID filter before enabling the requested
+classes. They cannot restore the previous settings. Registered event handlers
+and the buffer overwrite policy are unchanged.
+
+The regression helpers `tracelogger --leave-thread` and
+`tracelogger --leave-kcall` leave THREAD and KCALLEXIT enabled, respectively,
+for the next capture. Neither helper starts a capture. The regression
+probe `irq-latency --check-empty` leaves the class mask untouched at startup
+and waits for one RTC interrupt. It rejects any record other than a buffer
+sequence record. The second IRQ run uses `--no-raw` to repeat the checks
+without adding another set of samples to the latency report.
+
+Use a single trace controller in a disposable guest. The trace API has no
+controller ownership. If `SETLINEARMODE` fails, the capture retains the
+buffer. On a later setup failure before tracing starts, the normal modes
+attempt cleanup, while `soak-kcall` retains the buffer. If STOP or `munmap`
+fails, cleanup skips `DEALLOCBUFFER`. The drain watchdog can also exit
+before cleanup, so reboot the guest after a failed capture.
+
 The optional `tracelogger 0 0 soak-kcall POLL_NS TICKS` mode is a manual
-diagnostic for an instrumented one-hart guest; `TICKS` is the minimum kernel
+diagnostic for an instrumented one-hart guest. `TICKS` is the minimum kernel
 call duration in decimal timebase ticks and `POLL_NS` is a decimal interval.
-Use it as the sole trace controller: the trace
-API does not assign controller ownership. Start it before the soak, and send SIGTERM
-only after the critical task exits. A 20 ms `POLL_NS` was used in the diagnostic;
-it is not a guarantee against loss at another event rate. It selects linear
-buffer mode and clears
-the previous global class selection and kcall PID/TID filter; it does not clear
-registered event handlers or reset the buffer overwrite policy, and cannot
-restore the prior mode or filters. The drain watchdog can exit before trace
-cleanup on a timeout, so use a disposable guest. A setup failure after the
-buffer is allocated and before tracing starts, or a failed STOP, leaves the
-buffer allocated because a controller may still be using it; a clock-anchor
-failure after START attempts cleanup. The
-trace API has no ownership-safe recovery operation; reboot the disposable guest
-after a failed capture.
+Start it before the soak and send SIGTERM only after the critical task exits.
+A 20 ms `POLL_NS` was used in the diagnostic. It does not guarantee against
+loss at another event rate. A clock-anchor failure after START attempts cleanup.
 Its clock anchor and control-time records
 can be read with
 `scripts/soak-trace-correlate.py` alongside the soak's suite and episode lines.

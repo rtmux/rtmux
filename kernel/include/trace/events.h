@@ -204,10 +204,10 @@ int em_event(tracebuf_t *);
  * exit event, keeping the ring's lock outside the window. The span is in
  * cpu_clock_ticks() (time CSR), which qtimeptr->cycles_per_sec converts.
  *
- * _TRACE_KCALL_ARMED is the one mask load (num < __KSYS_BAD is already checked,
- * so it is in range). pid and tid are taken before the clock starts, because a
- * self-reap kcall frees the thread_t and still returns. _TRACE_KCALL_TICKS
- * comes last, so the span is the handler alone.
+ * num < __KSYS_BAD was checked before dispatch, so the mask index is in range.
+ * pid and tid are taken before the clock starts, because a self-reap kcall
+ * frees the thread_t and still returns. _TRACE_KCALL_TICKS comes last, so the
+ * span is the handler alone.
  */
 #define _TRACE_KCALL_ARMED(num) \
     (trace_masks.ksys_call_masks[num] & _TRACE_EXIT_CALL)
@@ -221,13 +221,18 @@ int em_event(tracebuf_t *);
 #define _TRACE_KCALL_TID(thp) (((thp)) ? (uint32_t) (thp)->tid + 1U : 0U)
 #define _TRACE_KCALL_TICKS(armed) ((armed) ? cpu_clock_ticks() : 0ULL)
 
-/* A nonzero t0 means the mask was set at entry, so a call running when tracing
- * was turned on is skipped; add_trace_event() handles tracing turned off.
+/* End the span before rechecking the mask. The check narrows the window for a
+ * class change, but cannot distinguish two captures that both enable the same
+ * call.
  */
-#define _TRACE_KCALL_EMIT(pid, tid, num, t0)                                 \
-    do {                                                                     \
-        if (t0)                                                              \
-            trace_emit_kcall((pid), (tid), (num), cpu_clock_ticks() - (t0)); \
+#define _TRACE_KCALL_EMIT(pid, tid, num, t0)                       \
+    do {                                                           \
+        if (t0) {                                                  \
+            uint64_t t1_ = cpu_clock_ticks();                      \
+                                                                   \
+            if (_TRACE_KCALL_ARMED(num))                           \
+                trace_emit_kcall((pid), (tid), (num), t1_ - (t0)); \
+        }                                                          \
     } while (0)
 
 #else
