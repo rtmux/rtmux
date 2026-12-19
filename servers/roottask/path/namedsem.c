@@ -278,12 +278,12 @@ static blocked_t *enqueue_client(semaphore_t *sem, ioserv_context_t *ctp)
 }
 
 /* Dequeue a blocked sem_wait() client (the head of the queue). */
-static blocked_t *dequeue_client(semaphore_t *sem, int *rcvid, unsigned *pri)
+static blocked_t *dequeue_client(semaphore_t *sem, int *rcvid)
 {
     blocked_t *blk;
 
     if ((blk = sem->blocked)) {
-        *rcvid = blk->rcvid, *pri = blk->priority;
+        *rcvid = blk->rcvid;
         ++sem->attr.nbytes;
         sem->blocked = blk->link;
         (void) blocked_item(blk);
@@ -589,7 +589,6 @@ static int sem_service_write(ioserv_context_t *ctp,
                              IOSERV_OCB_T *ocb)
 {
     semaphore_t *sem;
-    unsigned pri;
     int error, rcvid;
 
     sem = OCB2SEM(ocb);
@@ -602,19 +601,22 @@ static int sem_service_write(ioserv_context_t *ctp,
     pthread_mutex_lock(&SemaphoreMutex);
     if (sem->attr.nbytes >= SEM_VALUE_MAX) {
         error = EAGAIN;
-    } else if (sem->attr.nbytes >= 0 || !dequeue_client(sem, &rcvid, &pri)) {
+    } else if (sem->attr.nbytes >= 0 || !dequeue_client(sem, &rcvid)) {
         ++sem->attr.nbytes;
         _IO_SET_WRITE_NBYTES(ctp, 0);
         error = EOK;
     } else {
         pthread_mutex_unlock(&SemaphoreMutex);
-        if (pri > ctp->info.priority) {
-            msg_reply(rcvid, 0, NULL, 0);
-            msg_reply(ctp->rcvid, 0, NULL, 0);
-        } else {
-            msg_reply(ctp->rcvid, 0, NULL, 0);
-            msg_reply(rcvid, 0, NULL, 0);
-        }
+
+        /* Wake the waiter first while we still hold the poster's loan. After we
+         * reply to the poster, we drop to our base and a poster at the waiter's
+         * priority can keep us from waking it. A higher-priority waiter can
+         * still preempt us between replies. If our RR quantum expires there, a
+         * FIFO waiter at the same priority can also hold up the poster until it
+         * blocks.
+         */
+        msg_reply(rcvid, 0, NULL, 0);
+        msg_reply(ctp->rcvid, 0, NULL, 0);
         return (IOSERV_NOREPLY);
     }
     pthread_mutex_unlock(&SemaphoreMutex);
