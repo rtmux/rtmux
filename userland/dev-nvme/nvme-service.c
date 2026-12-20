@@ -587,7 +587,8 @@ static void guid_to_str(const uint8_t *g, char *out)
  * blocks servicing client requests forever. Parameters:
  *   c   : controller instance
  *   dpp : dispatch handle
- * Return value: -1 on setup failure; does not return on success.
+ * Return value: -1 on setup failure, or once a receive fails for good (errno
+ * set, see dispatch_serve); does not return otherwise.
  */
 int nvme_ioserv_run(nvme_ctrl_t *c, dispatch_t *dpp)
 {
@@ -681,10 +682,7 @@ int nvme_ioserv_run(nvme_ctrl_t *c, dispatch_t *dpp)
         fprintf(stderr, "dev-nvme: rtmux_detach failed: %s\n", strerror(errno));
         return -1;
     }
-    for (;;) {
-        dctp = dispatch_block(dctp);
-        if (dctp)
-            dispatch_handler(dctp);
-    }
-    /* NOTREACHED */
+    (void) dispatch_serve(dctp);
+    fprintf(stderr, "dev-nvme: receive failed: %s\n", strerror(errno));
+    return -1;
 }

@@ -903,3 +903,59 @@ void test_tty_discipline(int fd, void (*inject_byte)(int))
         test_fail("spawn terminal vi", strerror(errno));
     (void) tcsetattr(fd, TCSAFLUSH, &saved);
 }
+
+/* serial_receive_intr: a receive that fails must not end dev-serial-8250. Its
+ * dispatch loop once kept the NULL context dispatch_block returns on a failed
+ * receive and passed it back on the next pass, which faulted on ctp->dpp, so
+ * the first EINTR took the driver down; dispatch_serve blocks again with the
+ * same context. The fixture ends the driver's receive with EINTR
+ * (/bin/inject poke PID 1 intr: tid 1 is the thread that runs its dispatch
+ * loop) a few times and checks that the same driver is back in its receive and
+ * still answers on its line. Returns TC_EXIT_SKIP without fault injection or
+ * without /dev/ser1.
+ */
+#define SRI_ROUNDS 3
+#define SRI_TRIES 50
+
+int serial_receive_intr(void)
+{
+    struct _server_info si = {0};
+    struct termios t;
+    char pid[16], why[96];
+    int fd, pfd, done = 0;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if ((fd = open(SERIAL_DEV, O_RDWR)) < 0)
+        return TC_EXIT_SKIP;
+    if (connect_server_info(0, (uint64_t) fd, &si) != fd || si.pid <= 0 ||
+        (pfd = test_proc_open(si.pid)) < 0) {
+        test_fail("serial_receive_intr driver", strerror(errno));
+        close(fd);
+        return 0;
+    }
+    snprintf(pid, sizeof pid, "%d", (int) si.pid);
+    /* A poke that finds the thread awake (a notice woke it) is refused with
+     * EAGAIN: wait for its receive again and retry.
+     */
+    for (int i = 0; i < SRI_TRIES && done < SRI_ROUNDS; i++) {
+        if (!test_tid_wait_state(pfd, 1, STATE_RECEIVE, 2000))
+            break;
+        if (inject_run4("poke", pid, "1", "intr") == 0)
+            done++;
+    }
+    snprintf(why, sizeof why, "%d of %d receives interrupted", done,
+             SRI_ROUNDS);
+    check(done == SRI_ROUNDS, "serial_receive_intr receives interrupted", why);
+    /* The state query names the same process by its /proc entry, so it also
+     * shows the driver is alive: a kill(pid, 0) on a system process is refused.
+     */
+    check(test_tid_wait_state(pfd, 1, STATE_RECEIVE, 2000),
+          "serial_receive_intr driver back in its receive",
+          "driver gone, or its dispatch thread not receiving");
+    check(tcgetattr(fd, &t) == 0, "serial_receive_intr driver still answers",
+          strerror(errno));
+    close(pfd);
+    close(fd);
+    return 0;
+}

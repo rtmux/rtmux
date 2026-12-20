@@ -416,6 +416,9 @@ if test "$rtmux_run" = "debug-inject"; then
     stage waitfor /dev/pipe 10
     stage waitfor /dev/ser1 5
     stage suite --pgrp-races
+    # A receive of dev-serial-8250 that fails with EINTR must leave the driver
+    # serving: its loop blocks again with the same context.
+    stage suite --serial-receive-intr
     # A client that leaves REPLY by timeout while its server is blocked on a
     # second server must have the server settled in thread context, along the
     # chain, and no priority work run in the departure itself.
