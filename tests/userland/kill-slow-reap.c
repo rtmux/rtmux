@@ -52,7 +52,7 @@
 #include <sys/states.h>
 #include <sys/wait.h>
 
-#include "test.h"
+#include "test-util.h"
 
 #define SLOW_REAP_HOLD_MS 500
 #define SLOW_REAP_HOLD_ARG "500"
@@ -61,25 +61,17 @@
 
 static uint64_t sr_now_ms(void)
 {
-    struct timespec ts;
-
-    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000ULL + (uint64_t) ts.tv_nsec / 1000000ULL;
+    return test_mono_ns() / 1000000ULL;
 }
 
 /* The state of thread tid of process pid, or -1. */
 static int sr_thread_state(pid_t pid, int tid)
 {
-    char path[32];
-    procfs_status st = {.tid = tid};
-    int fd, state = -1;
+    int fd = test_proc_open(pid), state;
 
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
+    if (fd < 0)
         return -1;
-    if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) == EOK &&
-        st.tid == tid)
-        state = st.state;
+    state = test_tid_state(fd, tid);
     (void) close(fd);
     return state;
 }

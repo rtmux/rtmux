@@ -3349,6 +3349,57 @@ static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
     return args.ret;
 }
 
+/* The RCU-sched waits, summed over the online harts, that found a hart held in
+ * a stall; with reset, cleared after the read.
+ */
+static int rcu_stall_waits_sum(bool reset)
+{
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    int sum = 0;
+
+    for (long h = 0; h < harts; h++) {
+        int n = inject_call(INJECT_OP_RCU_STALL_WAITS, (uint64_t) h, reset);
+
+        sum += n > 0 ? n : 0;
+    }
+    return sum;
+}
+
+/* One command to a site watcher whose site is held, from its stdin: 'z' clears
+ * the grace-period wait counts and answers 'Z'; 'w' polls, without sleeping,
+ * until a grace-period wait has found a held hart and answers 'W', or 'N' after
+ * INJECT_SPIN_MAX_MS. The watcher is asked because it already runs: a process
+ * spawned while a hart is held may itself wait for that hart.
+ *
+ * Returns false on the end of stdin or any other byte, which release the site.
+ */
+static bool watch_command(void)
+{
+    struct timespec t0, now;
+    int waits;
+    char cmd;
+    ssize_t n;
+
+    while ((n = read(STDIN_FILENO, &cmd, 1)) < 0 && errno == EINTR)
+        ;
+    if (n != 1 || (cmd != 'z' && cmd != 'w'))
+        return false;
+    if (cmd == 'z') {
+        (void) rcu_stall_waits_sum(true);
+        return watch_put('Z');
+    }
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (!(waits = rcu_stall_waits_sum(false))) {
+        (void) sched_yield();
+        (void) clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - t0.tv_sec) * 1000 +
+                (now.tv_nsec - t0.tv_nsec) / 1000000 >=
+            INJECT_SPIN_MAX_MS)
+            break;
+    }
+    return watch_put(waits ? 'W' : 'N');
+}
+
 struct inject_arm_case {
     const char *name;
     unsigned op, site;
@@ -4321,9 +4372,8 @@ static int applet_inject(int argc, char **argv)
                 rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
         }
         if (watch) {
-            char done;
             if (watch_put(rc == 1 ? 'Y' : 'N'))
-                while (read(STDIN_FILENO, &done, 1) < 0 && errno == EINTR)
+                while (watch_command())
                     ;
             if (disarm_watch)
                 (void) inject_call(INJECT_OP_DISARM_IMTO, 0, 0);

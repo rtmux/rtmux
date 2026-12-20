@@ -1992,15 +1992,6 @@ out:
     (void) test_pin_mask(~0U);
 }
 
-long ms_since(const struct timespec *start)
-{
-    struct timespec now;
-
-    (void) clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec - start->tv_sec) * 1000L +
-           (now.tv_nsec - start->tv_nsec) / 1000000L;
-}
-
 /* Thread souls that no process's thread vector holds, from one /sys/kstats
  * snapshot: a reap in flight, or a thread kept by a pin that was never given
  * back. LONG_MIN if the snapshot cannot be read. The cases that use it start

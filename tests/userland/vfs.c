@@ -52,7 +52,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 
-#include "test.h"
+#include "test-util.h"
 
 static bool wait_child_exit(pid_t pid, int *status, int loops)
 {
@@ -837,7 +837,7 @@ static void *poll_write_when_blocked(void *arg)
 {
     struct poll_late_write *w = arg;
 
-    w->blocked = wait_thread_state(w->poller, STATE_RECEIVE);
+    w->blocked = test_thread_blocked(w->poller, STATE_RECEIVE);
     (void) write(w->fd, "b", 1);
     return NULL;
 }
@@ -2162,7 +2162,6 @@ static int absent(const char *path)
 
 /* Needs lkl-fsd on /fs/root, over an image that holds a directory "dir". */
 /* Shared memory objects are the one thing the namespace itself renames. */
-static long nsd_ms_since(const struct timespec *t0);
 
 struct shm_creator {
     const char *path;
@@ -2180,7 +2179,7 @@ static void *shm_create(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     c->fd = open(c->path, c->oflag, 0600);
     c->err = c->fd < 0 ? errno : 0;
-    c->ms = nsd_ms_since(&t0);
+    c->ms = ms_since(&t0);
     atomic_store(&c->done, 1);
     return NULL;
 }
@@ -2194,30 +2193,23 @@ static void *shm_create(void *arg)
  * pthread_create error, or ETIMEDOUT, the creator joined and its descriptor
  * closed, when it was not seen to get that far.
  */
+static int shm_creator_match(const procfs_status *st, const void *arg)
+{
+    const struct shm_creator *c = arg;
+
+    return atomic_load(&c->done) || st->state == STATE_REPLY;
+}
+
 static int shm_creator_start(pthread_t *t, struct shm_creator *c)
 {
-    char proc[32];
     bool seen = false;
     int fd, rc;
 
     atomic_store(&c->done, 0);
-    snprintf(proc, sizeof proc, "/proc/%d", (int) getpid());
-    fd = open(proc, O_RDONLY);
+    fd = test_proc_open(getpid());
     rc = pthread_create(t, NULL, shm_create, c);
-    for (int i = 0; rc == 0 && fd >= 0 && i < 300 && !seen; i++) {
-        procfs_status st = {.tid = *t};
-
-        if (atomic_load(&c->done)) {
-            seen = true;
-            break;
-        }
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-            st.tid != *t)
-            break;
-        seen = st.state == STATE_REPLY;
-        if (!seen)
-            sleep_ms(10);
-    }
+    if (rc == 0 && fd >= 0)
+        seen = test_tid_wait(fd, (int) *t, 3000, shm_creator_match, c) || atomic_load(&c->done);
     if (fd >= 0)
         (void) close(fd);
     if (rc != 0)
@@ -2256,7 +2248,7 @@ static void shm_create_race(int excl)
     }
     while (i > 0)
         (void) pthread_join(t[--i], NULL);
-    if (nsd_ms_since(&t0) < 400) {
+    if (ms_since(&t0) < 400) {
         test_skip("shm create race", "no create stall in this image");
     } else if (c[0].ms < 400 || c[1].ms < 400) {
         /* One that came after the other was done never raced it. */
@@ -2313,7 +2305,7 @@ static void shm_open_creating(void)
     err = errno;
     check(seteuid(0) == 0, "return to root", strerror(errno));
     (void) pthread_join(t, NULL);
-    if (nsd_ms_since(&t0) < 400) {
+    if (ms_since(&t0) < 400) {
         test_skip("open of a shm object being created",
                   "no create hold in this image");
     } else {
@@ -2351,7 +2343,7 @@ static void shm_trunc_creating(void)
     fd = open(path, O_RDWR);
     wrote = fd >= 0 && write(fd, "kept", 4) == 4;
     (void) pthread_join(t, NULL);
-    if (nsd_ms_since(&t0) < 500)
+    if (ms_since(&t0) < 500)
         test_skip("write to a shm object being created",
                   "no create hold in this image");
     else
@@ -2473,7 +2465,7 @@ static void shm_join_creating(void)
         err = errno;
         check(seteuid(0) == 0, "return to root", strerror(errno));
         (void) pthread_join(t, NULL);
-        if (nsd_ms_since(&t0) < 500) {
+        if (ms_since(&t0) < 500) {
             test_skip("open of a failing shm creation",
                       "no create failure in this image");
             who = EXCL;
@@ -2541,7 +2533,7 @@ static void shm_rename_creating(void)
     over = rename(other, path);
     over_err = errno;
     (void) pthread_join(t, NULL);
-    if (nsd_ms_since(&t0) < 600) {
+    if (ms_since(&t0) < 600) {
         test_skip("rename of a shm object being created",
                   "no create failure in this image");
         if (c.fd >= 0)
@@ -5809,13 +5801,6 @@ static void test_posix_sync(void)
 #define SYNC_CAP_THREADS 8
 static long sync_cap_ms[SYNC_CAP_THREADS];
 
-static void sync_cap_sleep_ms(long ms)
-{
-    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-
-    (void) nanosleep(&ts, NULL);
-}
-
 static void *sync_cap_caller(void *arg)
 {
     long *out = arg;
@@ -5847,7 +5832,7 @@ static void test_sync_waiter_cap(void)
             (void) close(fd);
             break;
         }
-        sync_cap_sleep_ms(50);
+        sleep_ms(50);
     }
     if (fd == -1) {
         test_fail("sync waiter cap fixture", "/sync-ignore never attached");
@@ -5860,7 +5845,7 @@ static void test_sync_waiter_cap(void)
         started++;
     }
     /* Roottask must keep answering while the sweep is stuck on the mount. */
-    sync_cap_sleep_ms(300);
+    sleep_ms(300);
     fd = open("/usr/conf/passwd", O_RDONLY);
     check(fd != -1, "roottask answers while sync callers are blocked",
           "an open during concurrent wedged sync() calls must succeed");
@@ -7573,14 +7558,6 @@ static long nsd_ms_between(const struct timespec *a, const struct timespec *b)
     return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
 }
 
-static long nsd_ms_since(const struct timespec *t0)
-{
-    struct timespec t1;
-
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    return nsd_ms_between(t0, &t1);
-}
-
 static void *nsd_thread(void *arg)
 {
     (void) arg;
@@ -7654,7 +7631,7 @@ static int nsd_run(const char *tag, const char *name, const char *path, long sta
     }
     clock_gettime(CLOCK_MONOTONIC, &t0);
     rc = stat(path, &st);
-    ms = nsd_ms_since(&t0);
+    ms = ms_since(&t0);
     (void) name_detach(attach, 0);
     if (rc != 0) {
         test_fail(what, strerror(errno));
@@ -7700,7 +7677,7 @@ static int nsd_round(bool use_access)
     errno = 0;
     unlink_rc = unlink(NSD_PATH);
     unlink_err = errno;
-    unlink_ms = nsd_ms_since(&t0);
+    unlink_ms = ms_since(&t0);
     (void) pthread_join(th, NULL);
     (void) name_detach(attach, 0);
 
@@ -7867,7 +7844,7 @@ int ns_open_detach(void)
     }
     clock_gettime(CLOCK_MONOTONIC, &t0);
     rc = stat(NSO_PATH, &st);
-    ms = nsd_ms_since(&t0);
+    ms = ms_since(&t0);
     (void) close(fd);
     if (rc != 0) {
         test_fail("ns_open_detach fixture", strerror(errno));
@@ -11809,7 +11786,7 @@ static int loader_probe(pid_t probe, int go, int ms, long *elapsed)
             if (!done)
                 sleep_ms(20);
         }
-    *elapsed = nsd_ms_since(&t0);
+    *elapsed = ms_since(&t0);
     return done && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -12048,7 +12025,7 @@ static void spawn_heap_gate_order(void)
         during = atomic_load(&g.done);
         clock_gettime(CLOCK_MONOTONIC, &t0);
         rc = spawn_wait_code("/./bin/true", &fa, NULL, argv, envp, NULL, &code);
-        ms = nsd_ms_since(&t0);
+        ms = ms_since(&t0);
         during = atomic_load(&g.done) - during;
         snprintf(detail, sizeof detail,
                  "round %d: errno %d, exit %d after %ld ms, %d medium spawns meanwhile", round,

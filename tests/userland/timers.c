@@ -1554,7 +1554,7 @@ static bool yield_stress_parked_sum(const pthread_t *tid, int n, uint64_t *sum)
         clockid_t cid;
         struct timespec ts;
 
-        if (!wait_thread_state(tid[i], STATE_SEM) ||
+        if (!test_thread_blocked(tid[i], STATE_SEM) ||
             pthread_getcpuclockid(tid[i], &cid) != 0 ||
             clock_gettime(cid, &ts) != 0)
             return false;
@@ -2725,7 +2725,7 @@ static int fire_stale_try(void)
         test_fail("timer fire stale fixture", "pthread_create");
         goto out;
     }
-    if (!wait_thread_state(sleeper, STATE_SEM) ||
+    if (!test_thread_blocked(sleeper, STATE_SEM) ||
         fire_stale_arm((int) getpid(), sleeper, 3000) != 0) {
         test_fail("timer fire stale fixture", "cannot arm the hold");
         (void) sem_post(&f.go);

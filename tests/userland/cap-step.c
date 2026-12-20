@@ -211,7 +211,7 @@ static void cap_header_snapshot(int chid, int coid, const char *pid)
      * than a fixed pause: a receiver that a loaded host started late let the
      * send queue, and the receive did the copy instead.
      */
-    if (!wait_thread_state(tr, STATE_RECEIVE)) {
+    if (!test_thread_blocked(tr, STATE_RECEIVE)) {
         test_fail(name, "fixture: the receiver never waited");
         cs_snapshot_abort(&snd, &rcv, ts, tr);
         return;
