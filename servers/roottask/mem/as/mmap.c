@@ -245,8 +245,8 @@ static int tymem_pmem_alloc(process_t *prp,
              * That way, if we're going to run out of memory, we'll run out here
              * where it's easier to undo things.
              */
-            r = memobj_pmem_walk(MPW_PHYS, obp, mm->offset,
-                                 mm->offset + (off64_t) run_len - 1,
+            r = memobj_pmem_walk(MPW_PHYS, obp, mm_add->offset,
+                                 mm_add->offset + (off64_t) run_len - 1,
                                  tymem_split, &data);
             if (r != EOK)
                 goto fail1;
@@ -950,6 +950,8 @@ int as_mmap(pid_t pid,
         r = ms_unmap(pid, adp, &ms_repl, 0);
         if (r != EOK)
             goto fail2;
+        /* ms_unmap freed or coalesced the set: fail2 must not touch it. */
+        ms_repl.first = NULL;
     }
 
     if (obp->hdr.type == OBJECT_MEM_TYPED) {
@@ -977,8 +979,10 @@ int as_mmap(pid_t pid,
 
         noff = anmem_offset(obp, mm->start, size);
         pq = pa_alloc_fake((paddr_t) ADDR_PAGE(boff), (paddr_t) size);
-        if (!pq)
+        if (!pq) {
+            r = ENOMEM;
             goto fail3;
+        }
         r = memobj_pmem_add_pq(obp, noff, pq);
         if (r != EOK)
             goto fail4;
@@ -1058,10 +1062,13 @@ int as_mmap(pid_t pid,
     if (r != EOK)
         goto fail7;
 
-    size += guardsize;
+    /* The guard entry is not RLIMIT_DATA memory: munmap takes back only the
+     * stack part from the data count.
+     */
     if (extra_flags & EXTRA_FLAG_RLIMIT_DATA) {
         tmp->rlimit.data += size;
     }
+    size += guardsize;
     tmp->rlimit.vmem += size;
 
     /* Make sure we tell the root_vm_ops we're done with the mm. This will also

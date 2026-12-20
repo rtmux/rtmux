@@ -2374,6 +2374,35 @@ static void test_rlimit_as_concurrent(void)
     rlm_unmap(r[1].v, r[1].n);
 }
 
+/* A MAP_STACK mapping with a guard is charged as data for its stack part
+ * only, which is what its munmap takes back: charging the guard as well left
+ * the guard's size counted for good after each such mapping went away.
+ */
+static void test_rlimit_data_stack_guard(void)
+{
+    const size_t guard = RLM_MALLOC, len = guard + RLM_PAGE;
+    size_t use0, use1;
+    char detail[96];
+    int failed = 0;
+
+    use0 = rlm_usage(RLIMIT_DATA);
+    for (int i = 0; i < RLM_N; i++) {
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON | MAP_STACK, -1, (off_t) guard);
+
+        if (p == MAP_FAILED) {
+            failed = errno ? errno : -1;
+            break;
+        }
+        (void) munmap(p, len);
+    }
+    use1 = rlm_usage(RLIMIT_DATA);
+    snprintf(detail, sizeof detail, "map errno %d, usage %zu before, %zu after",
+             failed, use0, use1);
+    check(!failed && use0 != RLM_FAILED && use1 == use0,
+          "rlimit_data: a stack's guard is not left charged", detail);
+}
+
 /* RLIMIT_DATA caps private anonymous memory, which is what malloc grows
  * through: a growing malloc fails ENOMEM at the limit and succeeds once the
  * limit is raised. A shared mapping is not data and still fits.
@@ -2810,6 +2839,7 @@ void test_timers(void)
     test_rlimit_as();
     test_rlimit_as_concurrent();
     test_rlimit_data();
+    test_rlimit_data_stack_guard();
     test_nanosleep_1ns_storm();
 }
 

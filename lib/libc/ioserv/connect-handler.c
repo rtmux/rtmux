@@ -83,7 +83,7 @@ int _ioserv_connect_handler(ioserv_context_t *ctp, ioserv_msg_t *msg)
      * so its failed reply has not closed it yet. Refuse it before this open
      * runs, so it does nothing, with EADDRINUSE, which an open does not fail
      * with: libc sends the connect again on another id for that answer alone.
-     * If the earlier open binds after the check, this one's bind fails EINVAL
+     * If the earlier open binds after the check, this one's bind fails EBUSY
      * with its open done, and that is not sent again (an O_EXCL or O_TRUNC open
      * must not run twice).
      */

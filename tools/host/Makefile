@@ -183,6 +183,12 @@ vm-fd-cleaner-test_SRCS = ../../servers/roottask/mem/vm-fd-cleaner.c
 vm-fd-cleaner-test_DEPS = ../../servers/roottask/mem/vm-fd-cleaner.h
 vm-fd-cleaner-test_FLAGS = -I../../servers/roottask/mem $(HOST_CFLAGS)
 
+# roottask's mapped-file open holds, including failing openers, on threads.
+HOST_TESTS += vm-fd-hold-test
+vm-fd-hold-test_SRCS = ../../servers/roottask/mem/vm-fd-hold.c
+vm-fd-hold-test_DEPS = ../../servers/roottask/mem/vm-fd-hold.h
+vm-fd-hold-test_FLAGS = -I../../servers/roottask/mem $(HOST_CFLAGS) -pthread
+
 HOST_TESTS += fdmem-index-test
 fdmem-index-test_DEPS = ../../servers/roottask/include/fdmem-index.h \
                         ../../servers/roottask/include/fdmem-key.h \

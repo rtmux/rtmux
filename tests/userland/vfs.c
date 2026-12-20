@@ -35,6 +35,7 @@
 #include <sys/ioctl.h>
 #include <sys/ioserv.h>
 #include <sys/iomsg.h>
+#include <sys/memmsg.h>
 #include <sys/mman.h>
 #include <sys/path-registry.h>
 #include <sys/poll.h>
@@ -8024,6 +8025,47 @@ static void test_memobj_metadata_typed(void)
     (void) close(fd);
 }
 
+/* A MAP_FIXED typed-memory mapping that fails after it has unmapped what it
+ * replaces (an allocating map at an offset other than 0 is refused then) must
+ * leave the replaced entries alone: they were freed or merged by the unmap,
+ * and the failure path merged them again. Repeated so that freed entries are
+ * reused meanwhile; the address range must stay usable throughout.
+ */
+static void test_typed_fixed_replace_fails(void)
+{
+    const char *name = "typed MAP_FIXED replace that fails keeps the map list";
+    char detail[96] = "";
+    int fd = open_typed_mem_sysram(POSIX_TYPED_MEM_ALLOCATE);
+    int i;
+
+    if (fd == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    for (i = 0; i < 64 && !detail[0]; i++) {
+        char *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+        char *b;
+
+        if (a == MAP_FAILED) {
+            snprintf(detail, sizeof detail, "pass %d: anon mmap errno %d", i, errno);
+            break;
+        }
+        a[0] = 1;
+        b = mmap(a, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                 fd, 4096);
+        if (b != MAP_FAILED) {
+            snprintf(detail, sizeof detail, "pass %d: offset 4096 mapped", i);
+            (void) munmap(b, 2 * 4096);
+            break;
+        }
+        if (munmap(a, 2 * 4096) != 0)
+            snprintf(detail, sizeof detail, "pass %d: munmap errno %d", i, errno);
+    }
+    (void) close(fd);
+    check(!detail[0], name, detail);
+}
+
 /* The errno of mapping a page of fd shared with prot, EOK when it mapped. A
  * writable mapping is written.
  */
@@ -10326,6 +10368,68 @@ void test_spawn_loader_einval_log(void)
     snprintf(detail, sizeof detail, "%d log lines for 64 requests", lines);
     check(lines >= 1 && lines <= 9,
           "the loader's EINVAL log is rate limited", detail);
+}
+
+/* A roottask request shorter than the fixed part of its type is EBADMSG before
+ * its handler reads a field past the bytes sent (proc/dispatch.c PROC_REQUESTS,
+ * mem/vm-init.c vm_msg_min). Each request here only reads or names the sender,
+ * so a missing check reads stale bytes without changing anything.
+ */
+static void test_roottask_short_requests_rejected(void)
+{
+    static const struct {
+        uint16_t type, subtype;
+        size_t len;
+        const char *what;
+    } cases[] = {
+        {_PROC_GETSETID, _PROC_ID_GETID, 4, "_PROC_GETSETID header only"},
+        {_PROC_UMASK, _PROC_UMASK_GET, 4, "_PROC_UMASK header only"},
+        {_PROC_SESSION, _PROC_SESSION_VALIDATE_PGRP, 4,
+         "_PROC_SESSION header only"},
+        {_PROC_EVENT, _PROC_EVENT_NOTIFY_DEL, 4, "_PROC_EVENT header only"},
+        {_PROC_EVENT, _PROC_EVENT_NOTIFY_ADD, 8,
+         "_PROC_EVENT add without event"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_USAGE, 4, "_PROC_RESOURCE header cut"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_USAGE, 8, "_PROC_RESOURCE usage cut"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_GETLIMIT, 8,
+         "_PROC_RESOURCE getlimit cut"},
+        {_PROC_JOBCTL, _PROC_JOBCTL_QUERY, 4, "_PROC_JOBCTL header only"},
+        {_SYS_CONF, _SYS_SUB_GET, 4, "_SYS_CONF header only"},
+        {_MEM_INFO, 0, 4, "_MEM_INFO header only"},
+        {_MEM_OFFSET, _MEM_OFFSET_PHYS, 4, "_MEM_OFFSET header only"},
+        {_MEM_PEER, 0, 4, "_MEM_PEER header only"},
+    };
+    union {
+        uint16_t hdr[2];
+        uint64_t align[8];
+    } msg;
+    struct {
+        struct _mem_peer peer;
+        uint16_t inner[2];
+    } peer;
+    char detail[64];
+    int rc;
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        memset(&msg, 0, sizeof msg);
+        msg.hdr[0] = cases[i].type;
+        msg.hdr[1] = cases[i].subtype;
+        rc = roottask_errno_status(
+            msg_sendnc_r(ROOTTASK_COID, &msg, cases[i].len, NULL, 0));
+        snprintf(detail, sizeof detail, "errno %d, want EBADMSG", rc);
+        check(rc == EBADMSG, cases[i].what, detail);
+    }
+
+    /* The request a _MEM_PEER wraps is checked as well, after the unwrap. */
+    memset(&peer, 0, sizeof peer);
+    peer.peer.type = _MEM_PEER;
+    peer.peer.peer_msg_len = sizeof peer.peer;
+    peer.peer.pid = (uint32_t) getpid();
+    peer.inner[0] = _MEM_INFO;
+    rc = roottask_errno_status(
+        msg_sendnc_r(ROOTTASK_COID, &peer, sizeof peer, NULL, 0));
+    snprintf(detail, sizeof detail, "errno %d, want EBADMSG", rc);
+    check(rc == EBADMSG, "_MEM_PEER around a cut _MEM_INFO", detail);
 }
 
 static void test_spawn_malformed_messages_fail_closed(void)
@@ -13099,6 +13203,58 @@ static void test_endpoint_single_consumer(void)
     check(atomic_load_explicit(&args.done, memory_order_acquire) == NRECEIVERS,
           "endpoint receiver teardown",
           "channel destroy must unblock every detached receiver");
+}
+
+struct wnowait_arg {
+    pid_t pid;
+    int rc;
+    siginfo_t si;
+};
+
+static void *wnowait_thread(void *p)
+{
+    struct wnowait_arg *a = p;
+
+    a->rc = waitid(P_PID, (id_t) a->pid, &a->si, WEXITED | WNOWAIT);
+    return NULL;
+}
+
+/* A WNOWAIT waiter blocked when the child exits only looks at the status: the
+ * child stays a zombie that a later waitpid collects. The exit's cleanup took
+ * any answered waiter for one that consumed the status and reaped the child,
+ * so the waitpid found no child.
+ */
+static void test_proc_wnowait_blocked(void)
+{
+    int hold, fd, status = 0;
+    pid_t pid = test_hold_spawn("--getsid-hold", &hold), got;
+    struct wnowait_arg a = {.pid = pid, .rc = -1};
+    bool blocked = false;
+    char detail[96];
+    pthread_t t;
+
+    if (pid == (pid_t) -1) {
+        test_fail("wait WNOWAIT waiter keeps the child", "spawn failed");
+        return;
+    }
+    if (pthread_create(&t, NULL, wnowait_thread, &a) != 0) {
+        test_hold_release(pid, hold);
+        test_fail("wait WNOWAIT waiter keeps the child", "pthread_create failed");
+        return;
+    }
+    if ((fd = test_proc_open(getpid())) >= 0) {
+        blocked = test_tid_wait_state(fd, (int) t, STATE_REPLY, 3000);
+        (void) close(fd);
+    }
+    (void) close(hold);
+    (void) pthread_join(t, NULL);
+    do {
+        got = waitpid(pid, &status, 0);
+    } while (got == -1 && errno == EINTR);
+    snprintf(detail, sizeof detail, "blocked %d waitid %d si_pid %d waitpid %d errno %d",
+             blocked, a.rc, (int) a.si.si_pid, (int) got, got == -1 ? errno : 0);
+    check(blocked && a.rc == 0 && a.si.si_pid == pid && got == pid && WIFEXITED(status),
+          "wait WNOWAIT waiter keeps the child", detail);
 }
 
 static void test_proc_lifecycle_burst_wait(void)
@@ -15978,6 +16134,7 @@ void test_vfs(void)
     test_namespace_uncacheable_bypass();
     test_memobj_metadata_devmem();
     test_memobj_metadata_typed();
+    test_typed_fixed_replace_fails();
     test_typed_mem_descriptor_access();
     test_memobj_handle_backed_shared_mapping();
     test_memobj_handle_backed_typed_lifecycle();
@@ -16012,6 +16169,7 @@ void test_vfs(void)
     test_spawn_file_actions_addopen();
     test_spawn_file_actions_close_dup2();
     test_spawn_malformed_messages_fail_closed();
+    test_roottask_short_requests_rejected();
     test_spawn_file_actions_close_dup2_spawn();
     test_spawnp_absolute_path();
     test_spawn_search_contract();
@@ -16032,6 +16190,7 @@ void test_vfs(void)
     test_getsid_cases();
     test_pgrp_model();
     test_proc_lifecycle_burst_wait();
+    test_proc_wnowait_blocked();
     test_proc_wait_handle_stale_after_reap();
     test_kill_zero_after_reap();
     test_named_channel_registry();

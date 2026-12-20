@@ -255,6 +255,41 @@ static int action_sources(const unsigned char *actions,
     return EOK;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* The pid whose next spawn gets no loader thread and posts no cleanup notice,
+ * or 0 (_PROC_JOBCTL_DEBUG, PGRP_DEBUG_SPAWN_NO_LOADER).
+ */
+static _Atomic pid_t spawn_no_loader_pid;
+/* The last spawner that took it. */
+static _Atomic pid_t spawn_no_loader_taken_pid;
+
+/* Arm pid (0 disarms), or with -pid ask whether a spawn by pid took the arm:
+ * EOK if one did, EBUSY if not.
+ */
+int proc_spawn_no_loader_arm(pid_t pid)
+{
+    if (pid == INT32_MIN)
+        return EINVAL;
+    if (pid < 0)
+        return atomic_load(&spawn_no_loader_taken_pid) == -pid ? EOK : EBUSY;
+    atomic_store(&spawn_no_loader_pid, pid);
+    return EOK;
+}
+
+static bool spawn_no_loader(pid_t pid)
+{
+    pid_t armed = pid;
+
+    if (pid <= 0 ||
+        !atomic_compare_exchange_strong(&spawn_no_loader_pid, &armed, 0))
+        return false;
+    atomic_store(&spawn_no_loader_taken_pid, pid);
+    return true;
+}
+#else
+#define spawn_no_loader(pid) false
+#endif
+
 /* share_class: NULL, or where loader_context_alloc says which class the spawner
  * is over its share of, instead of waiting (see proc_pspawn).
  */
@@ -267,6 +302,7 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
     struct loader_context *lcp;
     struct _thread_attr attr;
     int status;
+    bool injected;
     process_t *prp;
     unsigned msgsize;
     pid_t ppid = ctp->info.pid;
@@ -440,15 +476,20 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
         prp = lcp->ctx.process;
         root_trace("proc_spawn: SPAWN_START pid=%d loader=%p lcp=%p\n",
                    lcp->ctx.pid, loader_load, lcp);
-        if ((status = thread_create_r(lcp->ctx.pid, loader_load, lcp, &attr)) <
-            0) {
-            /* RTMUX_FLG_PROC_TERMING set via msg_send_notification_r below;
-             * writing prp->flags directly deref'd the kernel-VA process_t,
-             * which faults from U-mode roottask. TODO: kext to set flag by pid;
-             * for now rely on the destroy path.
+        injected = spawn_no_loader(ppid);
+        if ((status = injected ? -EAGAIN
+                               : thread_create_r(lcp->ctx.pid, loader_load, lcp,
+                                                 &attr)) < 0) {
+            /* The child has no thread to end it. proc_terminate passes over a
+             * process that is LOADING but not ending, so start its exit with
+             * the errno as its status: the cleanup the notice below runs then
+             * answers the spawn with that errno (loader_exit) and reaps the
+             * child, whose pid the parent never learns.
              */
+            pid_t child = lcp->ctx.pid;
             static atomic_uint nfail;
             unsigned n = root_warn_due(&nfail);
+            int ending = 0;
 
             if (n)
                 root_warn(
@@ -456,10 +497,23 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
                     "parent %d tid %d rcvid %#x errno %d\n",
                     (int) lcp->ctx.pid, n, ppid, ctp->info.tid,
                     (unsigned) ctp->rcvid, -status);
-            (void) msg_send_notification_r(ROOTTASK_COID,
-                                           attr.sched_param.sched_priority,
-                                           PROC_CODE_TERM, lcp->ctx.pid);
-            return -status;
+            if (root_proc_lock(child)) {
+                (void) proc_exit_begin_locked(child, -status, 0);
+                ending = 1;
+                root_proc_unlock(child);
+            }
+
+            /* Without the notice nothing else ever runs the cleanup (the child
+             * has no thread whose end would post one): run it here. It answers
+             * the spawn and reaps the child, or finds a run already under way
+             * that does.
+             */
+            if ((injected || msg_send_notification_r(
+                                 ROOTTASK_COID, attr.sched_param.sched_priority,
+                                 PROC_CODE_TERM, child) < 0) &&
+                ending)
+                proc_terminate_pid(child);
+            return ending ? IOSERV_NOREPLY : -status;
         }
         return IOSERV_NOREPLY;
     }

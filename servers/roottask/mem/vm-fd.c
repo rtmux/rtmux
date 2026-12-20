@@ -17,6 +17,7 @@
 #include "as.h"
 #include "mm-internal.h"
 #include "vm-fd-cleaner.h"
+#include "vm-fd-hold.h"
 #include "process.h"
 #include "root-process.h"
 
@@ -34,9 +35,7 @@ static int timerid = -1;
  */
 #define ZOMBIE_END ((path_object_t *) 1)
 
-/* the mutex is used to protect condvar, fd_vector, fdmem_open_lock and
- * fdmem_close_lock
- */
+/* the mutex is used to protect condvar, fd_vector and fdmem_holds */
 static pthread_mutex_t fdmem_mutex = PTHREAD_MUTEX_INITIALIZER;
 #ifdef CONFIG_DEBUG_INJECT
 /* One observed setname at a time. Contending calls simply skip observation. */
@@ -51,8 +50,7 @@ unsigned vm_fd_debug_setname_done(void)
 #endif
 
 static pthread_cond_t fdmem_condvar = PTHREAD_COND_INITIALIZER;
-static unsigned fdmem_open_lock;
-static unsigned fdmem_close_lock;
+static struct vm_fd_holds fdmem_holds;
 static path_object_t *fdmem_zombies = ZOMBIE_END;
 static unsigned fdmem_zombie_gen;
 
@@ -294,15 +292,59 @@ uint64_t vm_fd_stat_ticket(void)
 
 #define MMAPFD_STALES_HIGHWATER 50
 
-#define MMAPFD_WAKEUP_CLOSER                    \
-    if (fdmem_open_lock == 0) {                 \
+#define MMAPFD_WAKEUP_OPENER                    \
+    if (fdmem_holds.close == 0) {               \
         pthread_cond_broadcast(&fdmem_condvar); \
     }
 
-#define MMAPFD_WAKEUP_OPENER                    \
-    if (fdmem_close_lock == 0) {                \
-        pthread_cond_broadcast(&fdmem_condvar); \
-    }
+static void fdmem_hold_lock(void)
+{
+    fdmem_lock();
+}
+
+static void fdmem_hold_unlock(void)
+{
+    fdmem_unlock();
+}
+
+static void fdmem_hold_wait(void)
+{
+    fdmem_wait();
+}
+
+static void fdmem_hold_wake(void)
+{
+    pthread_cond_broadcast(&fdmem_condvar);
+}
+
+static void *fdmem_hold_lookup(int fd)
+{
+    return vector_lookup(&vm_fd_vector, (unsigned) fd);
+}
+
+static void fdmem_hold_close(int fd)
+{
+    (void) close(fd);
+}
+
+static const struct vm_fd_hold_ops fdmem_hold_ops = {
+    .lock = fdmem_hold_lock,
+    .unlock = fdmem_hold_unlock,
+    .wait = fdmem_hold_wait,
+    .wake = fdmem_hold_wake,
+    .lookup = fdmem_hold_lookup,
+    .close = fdmem_hold_close,
+};
+
+/* Drop an opener's hold. The cleaner tests the count and waits under
+ * fdmem_mutex, so the count drops and the waiters are woken under it too: a
+ * wakeup between its test and its wait would be lost, and with the cleaner
+ * forced, every new open would wait behind it.
+ */
+static void fdmem_open_release(void)
+{
+    vm_fd_hold_release(&fdmem_holds, &fdmem_hold_ops);
+}
 
 /* Timeout in seconds after which mappings get dumped */
 #define STICKY_TIMEOUT 300
@@ -635,11 +677,11 @@ static int mem_map_fd(ioserv_context_t *ctp,
         info.coid);
 
     fdmem_lock();
-    while (fdmem_close_lock) {
+    while (fdmem_holds.close) {
         fdmem_wait();
     }
 
-    atomic_add(&fdmem_open_lock, 1);
+    atomic_add(&fdmem_holds.open, 1);
 
     /* Only the server is known before the request. A different, uncached file
      * on that server pays for the probe and then the binding request.
@@ -671,8 +713,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
                info.chid, fd);
     if (fd == -1) {
         error = errno;
-        atomic_sub(&fdmem_open_lock, 1);
-        MMAPFD_WAKEUP_CLOSER return error;
+        fdmem_open_release();
+        return error;
     }
 
     /* @@@ what we need is a lock per scoid to serialize lookups and closes send
@@ -722,8 +764,8 @@ retry_mmap:
         }
         error = errno;
         __connect_detach((uint64_t) fd);
-        atomic_sub(&fdmem_open_lock, 1);
-        MMAPFD_WAKEUP_CLOSER return error;
+        fdmem_open_release();
+        return error;
     }
 
     if (_io_mmap_is_ident_only(request_flags, &reply)) {
@@ -767,8 +809,8 @@ retry_mmap:
             fdmem_unlock();
         }
         if (!ok) {
-            atomic_sub(&fdmem_open_lock, 1);
-            MMAPFD_WAKEUP_CLOSER return EBADF;
+            fdmem_open_release();
+            return EBADF;
         }
     }
 
@@ -826,22 +868,16 @@ retry_mmap:
             /* not enough memory */
             if (fd != mmap_fd) {
                 fdmem_unlock();
-                atomic_sub(&fdmem_open_lock, 1);
-                MMAPFD_WAKEUP_CLOSER return ENOMEM;
+                fdmem_open_release();
+                return ENOMEM;
             }
 
-            while (fdmem_open_lock != 1) {
-                fdmem_wait();
-            }
-            if ((obp = vector_lookup(&vm_fd_vector, (unsigned) mmap_fd)) ==
-                NULL) {
-                atomic_sub(&fdmem_open_lock, 1);
-                atomic_add(&fdmem_close_lock, 1);
-                fdmem_unlock();
-                MMAPFD_WAKEUP_CLOSER close(mmap_fd);
-                atomic_sub(&fdmem_close_lock, 1);
-                MMAPFD_WAKEUP_OPENER return ENOMEM;
-            }
+            /* Close the connection once no other opener can be using it, unless
+             * one made an object of it meanwhile.
+             */
+            obp = vm_fd_hold_fail(&fdmem_holds, &fdmem_hold_ops, mmap_fd);
+            if (!obp)
+                return ENOMEM;
         }
     }
 
@@ -894,8 +930,7 @@ object_found:
      * open hold before anything else can wait: the cleaner waits for it, and
      * once forced keeps every new open back meanwhile.
      */
-    atomic_sub(&fdmem_open_lock, 1);
-    MMAPFD_WAKEUP_CLOSER
+    fdmem_open_release();
 
     /* A stat the exchange did not give is asked for here, while the caller
      * still holds no lock.
@@ -1279,7 +1314,7 @@ void vm_fd_describe(char *buf, size_t len)
              "calls %u busy %u passes %u handoffs %u retries %u stranded %u "
              "freed %u",
              VM_FD_READ(c->state), VM_FD_READ(vm_fd_stage),
-             VM_FD_READ(fdmem_open_lock), VM_FD_READ(fdmem_close_lock),
+             VM_FD_READ(fdmem_holds.open), VM_FD_READ(fdmem_holds.close),
              VM_FD_READ(c->sent), VM_FD_READ(c->resent), VM_FD_READ(c->folded),
              VM_FD_READ(c->calls), VM_FD_READ(c->busy), VM_FD_READ(c->passes),
              VM_FD_READ(c->handoffs), VM_FD_READ(c->retries),
@@ -1403,8 +1438,8 @@ static unsigned vm_fd_scan(time_t *due)
              */
             force |= fdmem_zombie_count > MMAPFD_STALES_HIGHWATER;
             if (force)
-                atomic_or(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
-            if (!fdmem_open_lock)
+                atomic_or(&fdmem_holds.close, MMAPFD_CLOSE_WAIT);
+            if (!fdmem_holds.open)
                 break;
 
             /* opening operation is still on, need to wait; fdmem_done wakes us
@@ -1414,7 +1449,7 @@ static unsigned vm_fd_scan(time_t *due)
             fdmem_wait();
             VM_FD_STAGE(VM_FD_WALKING);
         }
-        atomic_clr(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
+        atomic_clr(&fdmem_holds.close, MMAPFD_CLOSE_WAIT);
         if (gen != fdmem_zombie_gen)
             continue; /* changed during the wait */
         mtime = obp->mem.pm.mtime;
@@ -1436,11 +1471,11 @@ static unsigned vm_fd_scan(time_t *due)
                  * handlers enqueue their objects and get back to receive. Keep
                  * opens out until the old fd is gone.
                  */
-                atomic_add(&fdmem_close_lock, 1);
+                atomic_add(&fdmem_holds.close, 1);
                 fdmem_unlock();
                 close(fd);
                 fdmem_lock();
-                atomic_sub(&fdmem_close_lock, 1);
+                atomic_sub(&fdmem_holds.close, 1);
                 pthread_cond_broadcast(&fdmem_condvar);
                 continue;
             }

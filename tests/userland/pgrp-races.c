@@ -216,9 +216,7 @@ static void pgrp_zombie_member(void)
         goto out;
     check(setpgid(x, x) == 0, "pgrp zombie: the leader leads a group",
           "setpgid of a spawned child into its own group");
-    /* Let it exit, and look for that without collecting it. A waiter queued
-     * before the exit is answered by it and the child reaped, so wait first.
-     */
+    /* Let it exit, and look for that without collecting it. */
     (void) close(hx);
     hx = -1;
     for (int i = 0; i < 100; i++) {

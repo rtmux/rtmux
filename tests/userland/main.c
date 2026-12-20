@@ -1622,6 +1622,8 @@ static int run_mode_laps(const char *prog, int laps, int argc, char *argv[])
  * seconds above 0 (the soak, soak.c) no lap starts once that many seconds have
  * passed, and laps may then be INT_MAX.
  */
+bool test_in_laps;
+
 int run_laps(int laps, long seconds)
 {
     struct sched_param start;
@@ -1645,6 +1647,7 @@ int run_laps(int laps, long seconds)
         printf("laps: could not read the starting scheduling: %s\n",
                strerror(errno));
     (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    test_in_laps = true;
     for (lap = 1; lap <= laps; lap++) {
         struct sched_param now;
         int policy;
@@ -2780,6 +2783,8 @@ static const struct mode modes[] = {
     WINDOW_QUIET("--dup-reopen", "dup reopen", dup_reopen,
                  "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
     WINDOW_QUIET("--loader-exit-twice", "loader exit twice", loader_exit_twice,
+                 "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
+    WINDOW_QUIET("--loader-no-thread", "loader no thread", loader_no_thread,
                  "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
     WINDOW_QUIET("--block-request-race", "block request race", block_request_race, FI_THREE),
     WINDOW("--mutex-handoff-loan", "mutex_handoff_loan", mutex_handoff_loan, FI_NONE),

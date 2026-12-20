@@ -277,6 +277,7 @@ int dup_reopen_child(const char *fdarg);
 int dup_reopen_interferer(void);
 int loader_exit_twice(void);
 int loader_exit_child(void);
+int loader_no_thread(void);
 int remote_ipc_child(const char *pidarg, const char *chidarg);
 int remote_ipc_server_child(const char *pidarg, const char *chidarg);
 int k65_windows(void);
@@ -440,6 +441,10 @@ int leak_census(int fd, char *out, size_t cap);
 int soak(long seconds, int laps, int interval_s);
 int soak_critical(void);
 int run_laps(int laps, long seconds);
+/* Set while run_laps runs the suite again and again (laps and soak): a case
+ * whose own load would read as a leak in a lap's census may skip then.
+ */
+extern bool test_in_laps;
 /* rt-abuse.c's critical task, which the soak reuses: its priority and period,
  * and one period (sleep until *deadline advanced by a period; returns how late
  * the wake was, in ns).
