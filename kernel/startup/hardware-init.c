@@ -11,8 +11,6 @@
 #include <startup-api.h>
 #include <rtmux-version.h>
 
-#define STARTUP_DEBUG_LEVEL 4
-
 /* The kernel object heap and the VM physical allocator own separate RAM. */
 #define BOOT_HEAP_MIN MEG(8)
 paddr_t boot_heap_paddr;

@@ -21,8 +21,7 @@
  *   the exact key, so wakers skip unrelated keys colliding in one chain.
  * - PRIO_INHERIT contention creates a per-key turnstile and applies bounded
  *   PI; PRIO_PROTECT and robust mutexes also take the kernel path (ceiling
- *   checks; holder records for EOWNERDEAD). sync_ctl and sync_mutex_revive
- *   are stubs.
+ *   checks; holder records for EOWNERDEAD). sync_ctl is a stub (ENOSYS).
  *
  * Locking: the chain lock is LOCK_CLASS_TURNSTILE, below SCHED, so
  * unready_release/block_release take SCHED while the chain lock is held and
@@ -55,6 +54,12 @@ struct sync_chain {
 };
 
 static struct sync_chain sync_chains[SYNC_NCHAINS];
+
+/* Per chain: a deferred unref may have left an idle turnstile on it. Apart from
+ * struct sync_chain so that the chain's layout, and the sync paths that index
+ * it, do not change.
+ */
+static bool sync_chain_ts_idle[SYNC_NCHAINS];
 static kspinlock_t sync_pi_slock;
 
 static void sync_chain_requeue_waiter_locked(thread_t *thp,
@@ -877,6 +882,50 @@ static void sync_turnstile_free_idle_locked(struct sync_chain *c,
     _sfree(ts, sizeof(*ts));
 }
 
+/* Free every idle turnstile on chain c, which the caller holds locked. A PI
+ * walk drops its references with no chain lock held (it may run under any
+ * lock), so when the walk's is the last one, nothing frees the turnstile then:
+ * it stays on its chain, idle, until its mutex is destroyed or locked again.
+ * That unref marks the chain (sync_chain_ts_idle), and the next turnstile
+ * inserted on a marked chain reclaims such leftovers first, so they last only
+ * until the chain's next contended PI lock. One pass, unlinking in place; the
+ * chain's turnstile list is what a lookup already walks.
+ *
+ * The mark is cleared before the walk. An unref the walk misses takes
+ * sync_pi_slock after the walk's check of that turnstile, or after the
+ * chain-locked check that drops its last contender, so its mark lands after the
+ * clear and stays.
+ */
+static void sync_turnstile_reap_idle_locked(struct sync_chain *c)
+{
+    turnstile_t **pp = &c->turnstiles;
+    turnstile_t *ts;
+
+    __atomic_store_n(&sync_chain_ts_idle[c - sync_chains], false,
+                     __ATOMIC_RELAXED);
+    while ((ts = *pp)) {
+        bool idle = false;
+
+        if (ts->contenders == 0) {
+            kspinlock_lock(&sync_pi_slock);
+            idle = !ts->owner && ts->refs == 0;
+            kspinlock_unlock(&sync_pi_slock);
+        }
+        if (!idle) {
+            pp = &ts->next;
+            continue;
+        }
+        *pp = ts->next;
+        ts->next = NULL;
+        _sfree(ts, sizeof(*ts));
+    }
+}
+
+/* Drop a PI walk's reference. Reclaim of a turnstile left idle by it needs the
+ * chain lock, which this may not take: the last reference marks the chain for
+ * sync_turnstile_reap_idle_locked to do it later. The reference keeps ts, and
+ * so its key, on that chain.
+ */
 static void sync_turnstile_unref_deferred(turnstile_t *ts)
 {
     if (!ts)
@@ -885,7 +934,9 @@ static void sync_turnstile_unref_deferred(turnstile_t *ts)
     kspinlock_lock(&sync_pi_slock);
     if (ts->refs == 0)
         crash();
-    ts->refs--;
+    if (--ts->refs == 0)
+        __atomic_store_n(&sync_chain_ts_idle[sync_chain_idx(ts->key)], true,
+                         __ATOMIC_RELAXED);
     kspinlock_unlock(&sync_pi_slock);
 }
 
@@ -1181,6 +1232,28 @@ static int mutex_robust(const sync_t *sync)
     return (sync->count & RTMUX_SYNC_ROBUST) != 0;
 }
 
+/* A relock: owner is the caller's id read from the word. Only the holder, here
+ * inside this call, moves the id bits; another thread's store is a program bug
+ * whose effect stays in its own word, since a relock files no robust record.
+ * The depth is one compare-and-swap from a single read of count, so the checks
+ * and the increment see the same value; a count changed in between is EAGAIN
+ * and left as it is, never a lost update.
+ */
+static inline int mutex_try_relock(sync_t *sync)
+{
+    unsigned long count = *(volatile unsigned long *) &sync->count;
+
+    if ((count & RTMUX_SYNC_NONRECURSIVE) != 0)
+        return MUTEX_RELOCK;
+    unsigned long depth_mask = rtmux_sync_depth_mask((long) count);
+    if ((count & depth_mask) == depth_mask)
+        return MUTEX_SATURATED;
+    if (_mux_smp_cmpxchg_ul((volatile unsigned long *) &sync->count, count,
+                            count + 1) != count)
+        return MUTEX_SATURATED; /* EAGAIN, as for a full depth */
+    return MUTEX_RECURSED;
+}
+
 static int mutex_try_acquire(thread_t *act, sync_t *sync)
 {
     unsigned long want = SYNC_OWNER(act);
@@ -1205,15 +1278,8 @@ static int mutex_try_acquire(thread_t *act, sync_t *sync)
     /* Owner non-zero: check for non-mutex types */
     if (owner == RTMUX_SYNC_DESTROYED)
         return MUTEX_DESTROYED;
-    if ((owner & ~RTMUX_SYNC_WAITING) == want) {
-        if ((sync->count & RTMUX_SYNC_NONRECURSIVE) != 0)
-            return MUTEX_RELOCK;
-        unsigned long depth_mask = rtmux_sync_depth_mask(sync->count);
-        if (((unsigned long) sync->count & depth_mask) == depth_mask)
-            return MUTEX_SATURATED;
-        sync->count++;
-        return MUTEX_RECURSED;
-    }
+    if ((owner & ~RTMUX_SYNC_WAITING) == want)
+        return mutex_try_relock(sync);
     return MUTEX_BUSY;
 }
 
@@ -1414,6 +1480,7 @@ static void sync_ts_put(thread_t *act, turnstile_t *ts)
         _sfree(ts, sizeof(*ts));
 }
 
+/* The caller has checked act is below ROBUST_HELD_MAX. */
 static int robust_rec_get(thread_t *act,
                           sync_t *sync,
                           struct robust_hold **recp)
@@ -1421,9 +1488,6 @@ static int robust_rec_get(thread_t *act,
     struct robust_hold *rec = act->robust_spare;
     sync_key_t key;
 
-    /* Bounds the list robust_detach walks under sync_pi_slock. */
-    if (act->robust_nheld >= ROBUST_HELD_MAX)
-        return EAGAIN;
     if (sync_resolve_key(sync, &key) != 0)
         return EFAULT;
     if (rec)
@@ -1898,13 +1962,19 @@ void rdecl sync_thread_cleanup(thread_t *thp)
 
         kspinlock_lock(&c->lock);
         mutex_owner_died_waiters(thp, c);
-        for (turnstile_t *ts = c->turnstiles; ts; ts = ts->next) {
+        for (turnstile_t *ts = c->turnstiles, *next; ts; ts = next) {
+            next = ts->next;
             kspinlock_lock(&sync_pi_slock);
             int owned = ts->owner == thp;
             kspinlock_unlock(&sync_pi_slock);
             if (!owned)
                 continue;
+
+            /* Its contenders may all have left already (timed out): then thp
+             * was what kept it, and no unlock will come to free it.
+             */
             sync_turnstile_set_owner_thread_locked(ts, NULL, 0, 0);
+            sync_turnstile_free_idle_locked(c, ts);
         }
         kspinlock_unlock(&c->lock);
     }
@@ -2006,6 +2076,9 @@ retry_contended:
             }
             ts = allocated_ts;
             allocated_ts = NULL;
+            if (__atomic_load_n(&sync_chain_ts_idle[c - sync_chains],
+                                __ATOMIC_RELAXED))
+                sync_turnstile_reap_idle_locked(c);
             sync_turnstile_insert_locked(c, ts, key);
         } else if (allocated_ts) {
             free_ts = allocated_ts;
@@ -2137,7 +2210,6 @@ retry_contended:
      * then drops c->lock, so a waker never sees act queued while it is still
      * pc_curthread (ready_default's dispatch-double-entry tripwire).
      */
-    extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_MUTEX, &c->lock);
 
     /* changed_owner may be bound on another chain: refresh it unlocked. */
@@ -2154,6 +2226,33 @@ retry_contended:
     /* On wake the unlocker has already made act the owner and dequeued it. */
 }
 
+/* A robust lock at ROBUST_HELD_MAX (the bound on the list robust_detach walks
+ * under sync_pi_slock) may only relock a mutex act holds, which files no record
+ * (MUTEX_RECURSED or EDEADLK). It never takes the mutex, so a word changed
+ * under it cannot turn into a hold without a record: anything else is EAGAIN.
+ */
+static __attribute__((noinline, cold)) void robust_relock_at_bound(
+    thread_t *act,
+    sync_t *sync)
+{
+    unsigned long owner = *(volatile unsigned long *) &sync->owner;
+    struct robust_hold *rec = NULL;
+    int rc;
+
+    if ((owner & ~RTMUX_SYNC_WAITING) != SYNC_OWNER(act)) {
+        kcall_err(act, EAGAIN);
+        return;
+    }
+    rc = (act->flags & RTMUX_FLG_THR_ACQUIRE_MUTEX)
+             ? EOK
+             : mutex_prio_ceiling_check(act, sync);
+    if (rc) {
+        kcall_err(act, rc);
+        return;
+    }
+    mutex_lock_done(act, sync, &rec, mutex_try_relock(sync));
+}
+
 /* SYNC_MUTEX_LOCK. A robust mutex gets its holder record first, so taking the
  * mutex never fails on an allocation. Errors go through kcall_err.
  */
@@ -2165,8 +2264,13 @@ int kdecl ksys_sync_mutex_lock(thread_t *act,
     int rc;
 
     rc = sync_probe(act, sync);
-    if (rc == EOK && mutex_robust(sync))
+    if (rc == EOK && mutex_robust(sync)) {
+        if (act->robust_nheld >= ROBUST_HELD_MAX) {
+            robust_relock_at_bound(act, sync);
+            return ENOERROR;
+        }
         rc = robust_rec_get(act, sync, &rec);
+    }
     if (rc != EOK) {
         kcall_err(act, rc);
         return ENOERROR;
@@ -2469,7 +2573,6 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         ready(mutex_next);
 
     /* Drops cv_c->lock once pc_curthread is updated (block_release()). */
-    extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_CONDVAR, &cv_c->lock);
     return ENOERROR;
 }
@@ -2576,7 +2679,6 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
 
     sync_enqueue(ch, key, act);
 
-    extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_SEM, &ch->lock);
     return ENOERROR;
 }

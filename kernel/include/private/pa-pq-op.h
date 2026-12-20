@@ -13,9 +13,24 @@
 #ifndef _SYS_PA_PQ_OP_H
 #define _SYS_PA_PQ_OP_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct pa_quantum; /* opaque on the roottask side */
+
+/* Whether p is one of the n elements of size sz that start at base: inside the
+ * array and on an element boundary. The kernel takes a quantum pointer from
+ * roottask only when this holds for its quanta array.
+ */
+static inline int pa_pq_in_array(uintptr_t base,
+                                 size_t n,
+                                 size_t sz,
+                                 uintptr_t p)
+{
+    uintptr_t off = p - base;
+
+    return off < n * sz && off % sz == 0;
+}
 
 enum pa_pq_op_code {
     PA_PQ_GET_FLAGS,    /* result = pq->flags */

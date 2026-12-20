@@ -13,7 +13,6 @@
 #include "pthread-key.h"
 #include "cpucfg.h"
 #include "signal-state.h"
-/* xmtx.h removed — Dinkumware, not needed */
 
 void pthread_exit(void *value_ptr)
 {

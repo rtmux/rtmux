@@ -125,16 +125,16 @@ jobs:
               echo "date=$date"
               echo "upstream=https://github.com/lkl/linux/commit/$COMMIT"
           } > notes.md
-          files="dist/liblkl-rv64-fsd.tar.gz dist/liblkl-rv64-netd.tar.gz dist/sha256sums.txt"
+          files=(dist/liblkl-rv64-fsd.tar.gz dist/liblkl-rv64-netd.tar.gz dist/sha256sums.txt)
           title="LKL rv64 nightly ($date)"
           # Update the release in place.  --clobber deletes each old asset before
           # uploading its replacement, so a failed or cancelled run can leave one
           # missing; the check job then publishes again.  The notes (which the
           # next run compares against) change last.
           if gh release view "$NIGHTLY_TAG" >/dev/null 2>&1; then
-              gh release upload "$NIGHTLY_TAG" $files --clobber
+              gh release upload "$NIGHTLY_TAG" "${files[@]}" --clobber
               gh release edit "$NIGHTLY_TAG" --title "$title" --notes-file notes.md --prerelease
           else
               gh release create "$NIGHTLY_TAG" --title "$title" \
-                  --notes-file notes.md --prerelease $files
+                  --notes-file notes.md --prerelease "${files[@]}"
           fi

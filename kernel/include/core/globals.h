@@ -62,7 +62,7 @@
 
 /* Kernel-call dispatch function signature. The second argument is a pointer to
  * a per-call kcall_args_* struct; each entry casts it to its own struct type
- * internally. MK_KSYSTABLE casts each handler back to this type so
+ * internally. kernel/core/sys.c casts each handler back to this type so
  * ksys_call_table[] is well-typed under C23 strict prototypes.
  */
 typedef int kdecl ksys_call_t(thread_t *act, void *kap);
@@ -98,11 +98,6 @@ typedef int kdecl ksys_call_t(thread_t *act, void *kap);
 #define INITSOUL(a, b, c, d, e)
 #endif
 
-EXT int proc_service_scoid;
-
-/* Additional variables used for debug etc. */
-EXT struct cpu_extra_state *kdextra; /* for debugging */
-
 /* Low bandwidth globals */
 EXT int pid_unique;
 #ifdef CONFIG_MONITORING_KTHREAD
@@ -114,7 +109,6 @@ EXT int pid_unique;
 EXT unsigned monitor_hart_id INIT1(~0U);
 #endif
 EXT unsigned long user_boundary_addr INIT1(VM_USER_SPACE_BOUNDARY);
-EXT unsigned clk_tck INIT1(100);
 EXT unsigned long tick_minimum INIT1(RTMUX_TICKSIZE_MIN);
 EXT int _argc;
 EXT char **_argv;
@@ -344,8 +338,6 @@ extern paddr_t clint_base;
 EXT uint64_t legal_cpu_bitmask;
 EXT uint64_t online_cpu_mask;
 EXT uintptr_t run_ker_stack_bot;
-EXT uintptr_t run_ker_stack_top;
-EXT struct cpupage_entry *_cpupage_ptr;
 EXT struct system_private_entry *privateptr;
 EXT unsigned intrinfo_num;
 EXT unsigned __cpu_flags;
@@ -572,28 +564,10 @@ EXT struct _thread_local_storage intr_tls INIT3(0, 0, &intr_tls.__errval);
 
 
 /* Clock timer */
-EXT interrupt_t *clock_isr;
-#if defined(CONFIG_COUNT_CYCLES)
-EXT uint64_t cycles;
-#endif
 EXT struct qtime_entry *qtimeptr;
 
 EXT struct syspage_entry *_syspage_ptr;
 EXT sched_replenish_t *ss_replenish_list;
-EXT int(rdecl *scheduler_tick_hook)(); /* return true if the current thread's
-                                          timeslice should be ended
-                                          */
-EXT int(rdecl *kcall_op_thread_create_hook)(thread_t *act,
-                                            process_t *prp,
-                                            const struct sigevent *evp,
-                                            unsigned thread_create_flags,
-                                            thread_t *thp);
-EXT void(rdecl *kcall_op_thread_destroy_hook)(thread_t *thp);
-EXT void(rdecl *kcall_op_clock_handler_hook)(thread_t *act);
-
-EXT int(rdecl *kcall_op_thread_ctl_hook)(thread_t *act,
-                                         thread_t *op,
-                                         struct kcall_args_thread_ctl *kap);
 
 /* Object allocator - put most-used object pools at beginning. */
 EXT int alloc_critical;
@@ -654,7 +628,6 @@ EXT soul_t threadname_souls INITSOUL(0, THREAD_NAME_FIXED_SIZE, 1, 0, 0);
 EXT volatile uint64_t ss_replenish_time;
 
 /* High-bandwidth scheduler variables/func pointers */
-EXT int(rdecl *may_thread_run)(thread_t *thp);
 EXT void(rdecl *block_and_ready)(thread_t *thp);
 EXT void(rdecl *ready)(thread_t *thp);
 EXT thread_t *(rdecl *select_thread)(int cpu, int prio);
@@ -674,7 +647,6 @@ EXT int smp_dispatch_enabled
     INIT1(0); /* gate: APs don't pick threads until init is ready */
 EXT thread_t *need_to_run INIT1(NULL);
 EXT int need_to_run_cpu INIT1(-1);
-EXT void *kcallptr;
 /* alives[] now lives at pcpu_array[hart].pc_alive */
 
 /* clockcycles_offset[] and ipicmds[] live in the per-hart pcpu. */

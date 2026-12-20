@@ -19,6 +19,7 @@
 #include <sys/trace.h>
 
 #include "chrome-trace.h"
+#include "probe-util.h"
 
 #define DEFAULT_SAMPLES 25
 #define MAX_SAMPLES 10000000
@@ -94,14 +95,6 @@ static int monotonic_ns(uint64_t *out)
     return 0;
 }
 
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a;
-    uint64_t bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
-}
-
 static void ns_to_ts(uint64_t ns, struct timespec *ts)
 {
     ts->tv_sec = (time_t) (ns / 1000000000ULL);
@@ -115,20 +108,6 @@ static int raise_to_rt(void)
     };
 
     return __sched_set(0, 0, SCHED_FIFO, &sp);
-}
-
-static int pin_to_cpu(unsigned cpu)
-{
-    struct {
-        struct _thread_runmask hdr;
-        unsigned mask[2];
-    } runmask = {
-        .hdr = {.size = 1U},
-    };
-
-    RMSK_SET(cpu, runmask.mask);
-    RMSK_SET(cpu, runmask.mask + 1);
-    return thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, &runmask);
 }
 
 static int read_file(const char *path)

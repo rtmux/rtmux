@@ -33,7 +33,7 @@
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 
-#include "test.h"
+#include "test-util.h"
 
 _Static_assert(sizeof(struct _notification) == 24,
                "struct _notification ABI size changed");
@@ -213,11 +213,11 @@ static void test_notification_if_unique(void)
         if (create_error != 0) {
             test_fail("if_unique receiver thread", strerror(create_error));
         } else {
-            bool waited = wait_thread_state(thread, STATE_RECEIVE);
+            bool waited = test_thread_blocked(thread, STATE_RECEIVE);
 
             ok = msg_send_notification(coid, 5 | u, 61, 610) == EOK;
             waited &= test_wait_flag(&rcv.received, 1, 2000) &&
-                      wait_thread_state(thread, STATE_RECEIVE);
+                      test_thread_blocked(thread, STATE_RECEIVE);
             ok &= msg_send_notification(coid, 5 | u, 61, 610) == EOK;
             (void) pthread_join(thread, NULL);
             snprintf(detail, sizeof detail,
@@ -494,59 +494,6 @@ int inject_rcu_stall_waits_all(bool reset)
     return sum;
 }
 
-/* Wait, for three seconds at most, until thread tid of this process is blocked
- * in state: the way to know which side of an exchange is already waiting.
- */
-int test_thread_blocked(pthread_t tid, int state)
-{
-    char path[32];
-    int found = 0, fd;
-
-    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
-    fd = open(path, O_RDONLY);
-    if (fd < 0)
-        return 0;
-    for (int i = 0; i < 300 && !found; i++) {
-        procfs_status st = {.tid = tid};
-
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-            st.tid != tid)
-            break;
-        found = st.state == state;
-        if (!found)
-            sleep_ms(10);
-    }
-    close(fd);
-    return found;
-}
-
-/* Wait, for ms milliseconds at most, until the main thread of process pid is
- * blocked in state.
- */
-bool test_child_blocked(pid_t pid, int state, int ms)
-{
-    char path[32];
-    bool found = false;
-    int fd;
-
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    fd = open(path, O_RDONLY);
-    if (fd < 0)
-        return false;
-    for (int i = 0; i < ms / 10 && !found; i++) {
-        procfs_status st = {.tid = 1};
-
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-            st.tid != 1)
-            break;
-        found = st.state == state;
-        if (!found)
-            sleep_ms(10);
-    }
-    close(fd);
-    return found;
-}
-
 /* A channel of this process and a side-channel connection to it. Returns
  * nonzero when both exist.
  */
@@ -589,56 +536,11 @@ bool test_window_held(unsigned where, int tries)
     return false;
 }
 
-/* Wait, for ms milliseconds at most, until *flag is at least want. Returns
- * nonzero when it is.
- */
-int test_wait_flag(atomic_int *flag, int want, int ms)
-{
-    for (int i = 0; i < ms && atomic_load(flag) < want; i++)
-        sleep_ms(1);
-    return atomic_load(flag) >= want;
-}
-
-/* A caught signal interrupts a blocking reap without consuming the child, so
- * the wait is retried until it returns pid or another error.
- */
-pid_t test_waitpid(pid_t pid, int *status)
-{
-    pid_t got;
-
-    do
-        got = waitpid(pid, status, 0);
-    while (got == -1 && errno == EINTR);
-    return got;
-}
-
-bool test_waitpid_ms(pid_t pid, int *status, int ms)
-{
-    for (int i = 0; i < ms; i++) {
-        pid_t got = waitpid(pid, status, WNOHANG);
-
-        if (got == pid)
-            return true;
-        if (got == -1 && errno != EINTR)
-            return false;
-        sleep_ms(1);
-    }
-    return false;
-}
-
 /* Arm a timeout for the calling thread's next receive. */
 void test_receive_within(uint64_t ns)
 {
     (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
                            NULL);
-}
-
-uint64_t test_mono_ns(void)
-{
-    struct timespec ts;
-
-    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
 void *test_shm_page(const char *name, int create)
@@ -932,6 +834,34 @@ void stall_watch_finish(struct stall_watch *w)
         w->events = -1;
         w->pid = -1;
     }
+}
+
+/* Send a watcher whose site is held the command byte cmd; whether it answered
+ * want (see watch_command in the toolbox).
+ */
+static bool stall_watch_ask(struct stall_watch *w, char cmd, char want)
+{
+    char answer;
+    ssize_t n = -1;
+
+    if (w->pid > 0 && w->release >= 0)
+        while ((n = write(w->release, &cmd, 1)) < 0 && errno == EINTR)
+            ;
+    if (n != 1)
+        return false;
+    while ((n = read(w->events, &answer, 1)) < 0 && errno == EINTR)
+        ;
+    return n == 1 && answer == want;
+}
+
+bool stall_watch_rcu_reset(struct stall_watch *w)
+{
+    return stall_watch_ask(w, 'z', 'Z');
+}
+
+bool stall_watch_rcu_waited(struct stall_watch *w)
+{
+    return stall_watch_ask(w, 'w', 'W');
 }
 
 int stall_watch_entered(struct stall_watch *w)
@@ -1775,7 +1705,7 @@ static void test_notification_priority_zero(void)
     if (pthread_create(&thread, NULL, zero_receiver_main, &rcv) != 0) {
         test_fail("priority 0 notification receiver", "pthread_create failed");
     } else {
-        waited = wait_thread_state(thread, STATE_RECEIVE);
+        waited = test_thread_blocked(thread, STATE_RECEIVE);
         errno = 0;
         rc = msg_send_notification(coid, 0, 41, 410);
         err = errno;
@@ -1792,15 +1722,6 @@ static void test_notification_priority_zero(void)
     }
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
-}
-
-static uint64_t mono_ns(void)
-{
-    struct timespec ts;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
 /* How many notifications another process's sends may keep queued on one
@@ -1824,13 +1745,13 @@ static bool flood_refused(int coid, int prio, int value)
  */
 static uint64_t flood_time_refused(int coid, int prio)
 {
-    uint64_t t0 = mono_ns(), t1;
+    uint64_t t0 = test_mono_ns(), t1;
 
     for (int i = 0; i < FLOOD_TIMED; i++)
         if (!flood_refused(coid, prio | RTMUX_NOTIFICATION_IF_UNIQUE,
                            100000 + i))
             return 0;
-    t1 = mono_ns();
+    t1 = test_mono_ns();
     return t0 && t1 > t0 ? (t1 - t0) / FLOOD_TIMED : 0;
 }
 
@@ -2006,22 +1927,6 @@ static int flood_run(const char *mode, int chid)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
-/* Receive every queued notification; returns how many, and the first value. */
-static int flood_drain(int chid, int *first)
-{
-    struct _notification n;
-    int got = 0;
-
-    for (;;) {
-        test_receive_within(500000000ULL);
-        if (msg_receive_notification(chid, &n, sizeof n, NULL) != 0)
-            break;
-        if (got++ == 0)
-            *first = n.value.sival_int;
-    }
-    return got;
-}
-
 /* Another process may send only codes in the user range: the negative ones
  * are the kernel's (unblock, signal, ...) and the channel owner's, and a code
  * past the range would wrap into them in the 8 bits a notification keeps. The
@@ -2107,7 +2012,7 @@ static void test_notification_foreign_cap(void)
     test_receive_within(500000000ULL);
     rc = msg_receive_notification(chid, &n, sizeof n, NULL);
     one = flood_run("one", chid);
-    got = flood_drain(chid, &first);
+    got = test_drain_notifications(chid, 500000000ULL, &first);
     snprintf(detail, sizeof detail,
              "fill exit %d, owner send %d, receive rc %d value %d, one exit %d, "
              "then %d queued (want %d) first %d",
@@ -2142,7 +2047,6 @@ static void test_notification_foreign_cap(void)
  * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
  */
 #define LEND_WINDOW_MS 1500
-#define LEND_WINDOW_INTO_MS 300
 #define LEND_WINDOW_MARGIN_MS 200
 #define LEND_WINDOW_TRIES 3
 #define LEND_BASE 10
@@ -2226,13 +2130,13 @@ static void *lend_sender(void *arg)
         stall_watch_release(w->watch);
         return NULL;
     }
-    w->send_start_ns = mono_ns();
+    w->send_start_ns = test_mono_ns();
     errno = 0;
     w->send_rc = msg_send_notification(
         w->coid, LEND_PRIO | (w->replace ? RTMUX_NOTIFICATION_REPLACE : 0),
         LEND_CODE, 2);
     w->send_err = errno;
-    w->send_end_ns = mono_ns();
+    w->send_end_ns = test_mono_ns();
     return NULL;
 }
 
@@ -2242,17 +2146,7 @@ static void *lend_sender(void *arg)
  */
 static uint64_t lend_seen_receiving(int fd, pthread_t t)
 {
-    for (int i = 0; i < 300; i++) {
-        procfs_status st = {.tid = t};
-
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-            st.tid != t)
-            return 0;
-        if (st.state == STATE_RECEIVE)
-            return mono_ns();
-        sleep_ms(10);
-    }
-    return 0;
+    return test_tid_wait_state(fd, (int) t, STATE_RECEIVE, 3000) ? test_mono_ns() : 0;
 }
 
 /* One try: 1 when the take came inside the hold (and was checked), 0 when it
@@ -2260,8 +2154,9 @@ static uint64_t lend_seen_receiving(int fd, pthread_t t)
  */
 static int lend_window_try(const char *pidarg, bool replace)
 {
+    struct stall_watch watch = {.pid = -1};
     struct lend_window w;
-    char msarg[16], detail[320], path[32];
+    char msarg[16], detail[320];
     pthread_t sender;
     int fd;
     struct sched_param base = {.sched_priority = LEND_BASE};
@@ -2276,8 +2171,8 @@ static int lend_window_try(const char *pidarg, bool replace)
     w.take_rc = w.send_rc = -1;
     w.chid = w.coid = -1;
     w.replace = replace;
-    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
-    fd = open(path, O_RDONLY);
+    w.watch = &watch;
+    fd = test_proc_open(getpid());
     if (fd < 0 || !test_chan_open(0, &w.chid, &w.coid)) {
         test_fail("notification lend window fixture", strerror(errno));
         goto out;
@@ -2317,8 +2212,9 @@ static int lend_window_try(const char *pidarg, bool replace)
         }
     }
     snprintf(msarg, sizeof msarg, "%d", LEND_WINDOW_MS);
-    if (inject_run("stall-notification-lend", pidarg, msarg) != 0) {
-        test_fail("notification lend window fixture", "arm failed");
+    if (inject_run("stall-notification-lend", pidarg, msarg) != 0 ||
+        stall_watch_start_spin(&watch, "notification-lend") != 0) {
+        test_fail("notification lend window fixture", "arm or watch failed");
         goto out;
     }
     if (pthread_create(&sender, NULL, lend_sender, &w) != 0) {
@@ -2326,7 +2222,13 @@ static int lend_window_try(const char *pidarg, bool replace)
         goto out;
     }
     have_sender = true;
-    sleep_ms(LEND_WINDOW_INTO_MS);
+    /* The send is in its hold before the server may take: a try whose send
+     * never got there missed the window.
+     */
+    if (!stall_watch_entered(&watch)) {
+        ret = 0;
+        goto out;
+    }
     atomic_store(&w.go, 1);
     /* The server has taken the notification and waits again, both while the
      * send is still held: only a lend made after that can raise it.
@@ -2335,7 +2237,7 @@ static int lend_window_try(const char *pidarg, bool replace)
     waiting_ns = took ? lend_seen_receiving(fd, w.server) : 0;
     if (__sched_set(0, (int) w.bystander, SCHED_FIFO, &base) == EOK) {
         reset = cur_prio_of(w.bystander);
-        reset_ns = mono_ns();
+        reset_ns = test_mono_ns();
     }
     (void) pthread_join(sender, NULL);
     have_sender = false;
@@ -2394,6 +2296,7 @@ static int lend_window_try(const char *pidarg, bool replace)
 out:
     if (have_sender)
         (void) pthread_join(sender, NULL);
+    stall_watch_finish(&watch); /* the hold is over: its release is moot */
     (void) inject_run("site-release", "notification-lend", NULL);
     (void) inject_run("stall-notification-lend", "2147483647", "1"); /* disarm */
     if (have_server) {
@@ -2454,7 +2357,8 @@ int notification_lend_window(void)
  * last received on the channel. A send that cleared the server's pending loan
  * after the hold left it serving the request at the client's priority with the
  * notification still queued. As in the lend window case, nothing spawns while
- * the hold spins: the client times its own call.
+ * the hold spins: the watch on the hold is started before the client, which
+ * times its own call.
  *
  * The hand-off has two branches: with no timeout on either side the send
  * stores the server's priority itself, otherwise it settles it through the
@@ -2468,10 +2372,11 @@ int notification_lend_window(void)
 struct handoff_window {
     int chid, coid;
     bool timed; /* timeouts on the send and the receive */
-    atomic_int started, took, done, returned;
+    atomic_int took, done, returned;
     atomic_int unpinned;
     int rcvid, send_rc;
     uint64_t send_start_ns, send_end_ns;
+    struct stall_watch *watch;
 };
 
 static void *handoff_server(void *arg)
@@ -2502,9 +2407,15 @@ static void *handoff_client(void *arg)
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
         atomic_store(&w->returned, 1);
+        stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) set_self_fifo(HANDOFF_CLIENT_PRIO);
+    if (stall_watch_go(w->watch) != 0) {
+        stall_watch_release(w->watch);
+        atomic_store(&w->returned, 1);
+        return NULL;
+    }
     /* Bounded, so a send that missed the server (the notification took its
      * receive) fails the fixture instead of hanging the stage.
      */
@@ -2512,16 +2423,16 @@ static void *handoff_client(void *arg)
         (void) __timer_timeout(CLOCK_MONOTONIC,
                                RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
                                &bound, NULL);
-    w->send_start_ns = mono_ns();
-    atomic_store(&w->started, 1);
+    w->send_start_ns = test_mono_ns();
     w->send_rc = msg_send(w->coid, &req, 1, &rep, 1);
-    w->send_end_ns = mono_ns();
+    w->send_end_ns = test_mono_ns();
     atomic_store(&w->returned, 1);
     return NULL;
 }
 
 static void handoff_window_try(const char *pidarg, bool timed)
 {
+    struct stall_watch watch = {.pid = -1};
     struct handoff_window w;
     const char *branch = timed ? "with timeouts" : "inline";
     char msarg[16], detail[256], name[96];
@@ -2535,6 +2446,7 @@ static void handoff_window_try(const char *pidarg, bool timed)
     w.rcvid = w.send_rc = -1;
     w.chid = w.coid = -1;
     w.timed = timed;
+    w.watch = &watch;
     if (!test_chan_open(0, &w.chid, &w.coid)) {
         test_fail("send handoff window fixture", "channel failed");
         goto out;
@@ -2549,7 +2461,8 @@ static void handoff_window_try(const char *pidarg, bool timed)
         goto out;
     }
     snprintf(msarg, sizeof msarg, "%d", LEND_WINDOW_MS);
-    if (inject_run("stall-send-handoff", pidarg, msarg) != 0) {
+    if (inject_run("stall-send-handoff", pidarg, msarg) != 0 ||
+        stall_watch_start_spin(&watch, "send-handoff") != 0) {
         test_fail("send handoff window fixture", "arm failed");
         goto out;
     }
@@ -2558,14 +2471,17 @@ static void handoff_window_try(const char *pidarg, bool timed)
         goto out;
     }
     have_client = true;
-    /* Timed from the client's send, not its creation, so a late start does
-     * not let the notification take the server's receive first.
+    /* The send is in its hold, so the server's receive is already taken: a
+     * pause timed from the client's start let a client that a loaded host
+     * held off find the notification first, or come after the hold.
      */
-    (void) test_wait_flag(&w.started, 1, 5000);
-    sleep_ms(LEND_WINDOW_INTO_MS);
+    if (!stall_watch_entered(&watch)) {
+        test_fail("send handoff window fixture", "the send did not reach the hold");
+        goto out;
+    }
     /* No receiver waits while the send is held, so this is queued. */
     notify_rc = msg_send_notification(w.coid, LEND_PRIO, HANDOFF_CODE, 1);
-    notify_ns = mono_ns();
+    notify_ns = test_mono_ns();
     if (test_wait_flag(&w.took, 1, 5000))
         served_prio = cur_prio_of(server);
     atomic_store(&w.done, 1);
@@ -2621,6 +2537,7 @@ out:
     }
     if (have_client)
         (void) pthread_join(client, NULL);
+    stall_watch_finish(&watch);
     (void) inject_run("site-release", "send-handoff", NULL);
     (void) inject_run("stall-send-handoff", INJECT_PID_NONE, "1"); /* disarm */
     if (have_server)
@@ -2705,17 +2622,24 @@ static void *send_lend_client(void *arg)
 
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
+        if (w->watch)
+            stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) set_self_fifo(SEND_LEND_CLIENT_PRIO);
+    /* Start the bounded poll once the client is ready to enter the syscall. */
+    if (w->watch && stall_watch_go(w->watch) != 0) {
+        stall_watch_release(w->watch);
+        return NULL;
+    }
     (void) __timer_timeout(CLOCK_MONOTONIC,
                            RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
                            &bound, NULL);
-    w->send_start_ns = mono_ns();
+    w->send_start_ns = test_mono_ns();
     errno = 0;
     w->send_rc = msg_send(w->coid, &req, 1, &rep, 1);
     w->send_err = errno;
-    w->send_end_ns = mono_ns();
+    w->send_end_ns = test_mono_ns();
     return NULL;
 }
 
@@ -2724,6 +2648,7 @@ static void *send_lend_client(void *arg)
  */
 static int send_lend_try(const char *pidarg)
 {
+    struct stall_watch watch = {.pid = -1};
     struct lend_window w;
     struct sched_param base = {.sched_priority = LEND_BASE};
     char msarg[16], detail[256];
@@ -2736,6 +2661,7 @@ static int send_lend_try(const char *pidarg)
     memset(&w, 0, sizeof w);
     w.take_rc = w.send_rc = -1;
     w.chid = w.coid = -1;
+    w.watch = &watch;
     if (!test_chan_open(0, &w.chid, &w.coid)) {
         test_fail("send lend window fixture", strerror(errno));
         goto out;
@@ -2755,8 +2681,9 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     snprintf(msarg, sizeof msarg, "%d", LEND_WINDOW_MS);
-    if (inject_run("stall-send-lend", pidarg, msarg) != 0) {
-        test_fail("send lend window fixture", "arm failed");
+    if (inject_run("stall-send-lend", pidarg, msarg) != 0 ||
+        stall_watch_start_spin(&watch, "send-lend") != 0) {
+        test_fail("send lend window fixture", "arm or watch failed");
         goto out;
     }
     if (pthread_create(&client, NULL, send_lend_client, &w) != 0) {
@@ -2764,7 +2691,13 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     have_client = true;
-    sleep_ms(LEND_WINDOW_INTO_MS);
+    /* The send is in its hold before the server may take: a try whose send
+     * never got there missed the window.
+     */
+    if (!stall_watch_entered(&watch)) {
+        ret = 0;
+        goto out;
+    }
     atomic_store(&w.go, 1);
     /* The server has taken the request while the send is still held: only a
      * lend made after that can raise the bystander.
@@ -2772,7 +2705,7 @@ static int send_lend_try(const char *pidarg)
     took = test_wait_flag(&w.took, 1, 3000);
     if (took && __sched_set(0, (int) w.bystander, SCHED_FIFO, &base) == EOK) {
         reset = cur_prio_of(w.bystander);
-        reset_ns = mono_ns();
+        reset_ns = test_mono_ns();
     }
     /* The take shows the send was queued, so the hold began before it: reply
      * only once the hold has surely ended.
@@ -2820,6 +2753,7 @@ out:
     atomic_store(&w.done, 1);
     if (have_client)
         (void) pthread_join(client, NULL);
+    stall_watch_finish(&watch); /* the hold is over: its release is moot */
     (void) inject_run("site-release", "send-lend", NULL);
     (void) inject_run("stall-send-lend", INJECT_PID_NONE, "1"); /* disarm */
     if (have_server)
@@ -2962,7 +2896,7 @@ void held_loan_move(void)
     moved = entered && move_to_empty(b) && move_to_empty(c) &&
             move_send_go(&high);
     during = move_curprio();
-    moved_at = mono_ns();
+    moved_at = test_mono_ns();
     if (entered)
         stall_watch_release(&watch);
     (void) pthread_join(sender, NULL);
@@ -3174,11 +3108,11 @@ int pending_loan_held(void)
             test_pin_mask((1U << PL_HOLD_HART) | (1U << PL_WAKE_HART)) == 0;
         test_receive_within(1000000ULL);
         errno = 0;
-        t0 = mono_ns();
+        t0 = test_mono_ns();
         rc_b = msg_receive_notification(chid_b, &n, sizeof n, NULL);
         err_b = errno;
         after = move_curprio();
-        waited = mono_ns() - t0;
+        waited = test_mono_ns() - t0;
 
         /* Counted: the settle was deferred and held, and the hold lasted until
          * the release made after the look above. A settle that reached the hold

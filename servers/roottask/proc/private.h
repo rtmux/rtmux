@@ -53,6 +53,7 @@ struct proc_snap {
     pid_t fg;  /* foreground group of the session's terminal */
     int fd;    /* roottask's descriptor to the terminal, or -1 */
     unsigned flags;
+    unsigned tty_hold; /* root_process_t.tty_hold, read with the rest */
 };
 
 int proc_snapshot(pid_t pid, struct proc_snap *s);

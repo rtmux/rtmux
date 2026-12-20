@@ -51,12 +51,18 @@
  */
 #define PTE_SW_WP (1UL << 9)
 
-#define PA2PTE(pa) ((((uint64_t) pa) >> 12) << 10)
-
 /* PPN is bits 10..53; 54..63 are attributes (Svpbmt, Svnapot). */
 #define PTE_PPN_MASK ((1UL << 44) - 1)
 
+/* A physical address past the 56 bits Sv39 encodes loses its high bits rather
+ * than setting attribute bits.
+ */
+#define PA2PTE(pa) (((((uint64_t) (pa)) >> 12) & PTE_PPN_MASK) << 10)
+
 #define PTE2PA(pte) (((((uint64_t) (pte)) >> 10) & PTE_PPN_MASK) << 12)
+
+/* One past the highest physical address a PTE encodes (2^56). */
+#define PTE_PA_LIMIT ((PTE_PPN_MASK + 1) << PGSHIFT)
 
 /* V..D and the two RSW bits; a protection change keeps the rest. */
 #define PTE_FLAG_BITS 0x3FFUL
@@ -126,6 +132,14 @@ static inline int pte_refresh_marked(pte_t e)
     const pte_t want = PTE_V | PTE_U | PTE_SW_TRK | PTE_SW_WP;
 
     return (e & want) == want;
+}
+
+/* Whether the len bytes at pa lie below PTE_PA_LIMIT: past it PA2PTE would
+ * alias a low page. len 0 (a size that wrapped when rounded) fails.
+ */
+static inline int pte_pa_range_ok(uint64_t pa, uint64_t len)
+{
+    return len != 0 && len <= PTE_PA_LIMIT && pa <= PTE_PA_LIMIT - len;
 }
 #endif
 

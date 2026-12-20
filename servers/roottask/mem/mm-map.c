@@ -451,8 +451,8 @@ int map_create(struct map_set *ms,
             }
         }
 
-        /* If repl is NULL, we're being called from a location that knows that
-         * there can't be anything to replace (e.g. as_dup()).
+        /* A NULL repl is from a caller that knows there can't be anything to
+         * replace.
          */
         if (repl) {
             r = map_isolate(repl, mh, va, size, MI_SPLIT);

@@ -60,6 +60,18 @@ static inline void prio_defer_owe(thread_t *thp, int d)
     __atomic_fetch_add(&thp->prio_defer_owed, (unsigned) d, __ATOMIC_RELEASE);
 }
 
+/* Take queued thp off its list, through its back link; with prio_defer_slock
+ * held.
+ */
+static inline void prio_defer_remove(thread_t *thp)
+{
+    *thp->prio_defer_pprev = thp->prio_defer_next;
+    if (thp->prio_defer_next)
+        thp->prio_defer_next->prio_defer_pprev = thp->prio_defer_pprev;
+    thp->prio_defer_next = NULL;
+    thp->prio_defer_pprev = NULL;
+}
+
 void prio_defer_init(void)
 {
     kspinlock_init(&prio_defer_slock, LOCK_CLASS_PRIO_DEFER,
@@ -98,11 +110,7 @@ void rdecl thread_prio_run_deferred(void)
 
         srv = prio_defer_head[cpu];
         if (srv) {
-            prio_defer_head[cpu] = srv->prio_defer_next;
-            if (srv->prio_defer_next)
-                srv->prio_defer_next->prio_defer_pprev = &prio_defer_head[cpu];
-            srv->prio_defer_next = NULL;
-            srv->prio_defer_pprev = NULL;
+            prio_defer_remove(srv);
             pinned = tthread_pin(srv) == EOK;
             if (!pinned)
                 prio_defer_owe(srv, -1);
@@ -137,11 +145,7 @@ static bool prio_defer_unlink(thread_t *thp)
 {
     if (!thp->prio_defer_pprev)
         return __atomic_load_n(&thp->prio_defer_owed, __ATOMIC_ACQUIRE) != 0;
-    *thp->prio_defer_pprev = thp->prio_defer_next;
-    if (thp->prio_defer_next)
-        thp->prio_defer_next->prio_defer_pprev = thp->prio_defer_pprev;
-    thp->prio_defer_next = NULL;
-    thp->prio_defer_pprev = NULL;
+    prio_defer_remove(thp);
     prio_defer_owe(thp, -1);
     return true;
 }

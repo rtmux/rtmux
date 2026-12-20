@@ -8,58 +8,213 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Minimal error table — covers the most common POSIX errors. Entries with NULL
- * will fall through to "Unknown error".
+/* The message of each error number <errno.h> defines (EWOULDBLOCK is EAGAIN),
+ * or NULL. scripts/check-strerror-names.py keeps the cases in step with the
+ * header. A switch rather than an array indexed by the number: the numbers run
+ * to 276 with wide gaps.
  */
-static const char *const _errlist[] = {
-    [0] = "Success",
-    [EPERM] = "Operation not permitted",
-    [ENOENT] = "No such file or directory",
-    [ESRCH] = "No such process",
-    [EINTR] = "Interrupted system call",
-    [EIO] = "Input/output error",
-    [ENXIO] = "No such device or address",
-    [E2BIG] = "Argument list too long",
-    [ENOEXEC] = "Exec format error",
-    [EBADF] = "Bad file descriptor",
-    [ECHILD] = "No child processes",
-    [EAGAIN] = "Resource temporarily unavailable",
-    [ENOMEM] = "Cannot allocate memory",
-    [EACCES] = "Permission denied",
-    [EFAULT] = "Bad address",
-    [ENOTBLK] = "Block device required",
-    [EBUSY] = "Device or resource busy",
-    [EEXIST] = "File exists",
-    [EXDEV] = "Invalid cross-device link",
-    [ENODEV] = "No such device",
-    [ENOTDIR] = "Not a directory",
-    [EISDIR] = "Is a directory",
-    [EINVAL] = "Invalid argument",
-    [ENFILE] = "Too many open files in system",
-    [EMFILE] = "Too many open files",
-    [ENOTTY] = "Inappropriate ioctl for device",
-    [EFBIG] = "File too large",
-    [ENOSPC] = "No space left on device",
-    [ESPIPE] = "Illegal seek",
-    [EROFS] = "Read-only file system",
-    [EMLINK] = "Too many links",
-    [EPIPE] = "Broken pipe",
-    [EDOM] = "Numerical argument out of domain",
-    [ERANGE] = "Numerical result out of range",
-    [ENOSYS] = "Function not implemented",
-    [ENOTEMPTY] = "Directory not empty",
-    [ENAMETOOLONG] = "File name too long",
-    [EOWNERDEAD] = "Owner died",
-    [ENOTRECOVERABLE] = "State not recoverable",
-};
+static const char *errmsg(int err)
+{
+    switch (err) {
+    case EOK:
+        return "Success";
+    case EPERM:
+        return "Operation not permitted";
+    case ENOENT:
+        return "No such file or directory";
+    case ESRCH:
+        return "No such process";
+    case EINTR:
+        return "Interrupted system call";
+    case EIO:
+        return "Input/output error";
+    case ENXIO:
+        return "No such device or address";
+    case E2BIG:
+        return "Argument list too long";
+    case ENOEXEC:
+        return "Exec format error";
+    case EBADF:
+        return "Bad file descriptor";
+    case ECHILD:
+        return "No child processes";
+    case EAGAIN:
+        return "Resource temporarily unavailable";
+    case ENOMEM:
+        return "Cannot allocate memory";
+    case EACCES:
+        return "Permission denied";
+    case EFAULT:
+        return "Bad address";
+    case ENOTBLK:
+        return "Block device required";
+    case EBUSY:
+        return "Device or resource busy";
+    case EEXIST:
+        return "File exists";
+    case EXDEV:
+        return "Invalid cross-device link";
+    case ENODEV:
+        return "No such device";
+    case ENOTDIR:
+        return "Not a directory";
+    case EISDIR:
+        return "Is a directory";
+    case EINVAL:
+        return "Invalid argument";
+    case ENFILE:
+        return "Too many open files in system";
+    case EMFILE:
+        return "Too many open files";
+    case ENOTTY:
+        return "Inappropriate ioctl for device";
+    case ETXTBSY:
+        return "Text file busy";
+    case EFBIG:
+        return "File too large";
+    case ENOSPC:
+        return "No space left on device";
+    case ESPIPE:
+        return "Illegal seek";
+    case EROFS:
+        return "Read-only file system";
+    case EMLINK:
+        return "Too many links";
+    case EPIPE:
+        return "Broken pipe";
+    case EDOM:
+        return "Numerical argument out of domain";
+    case ERANGE:
+        return "Numerical result out of range";
+    case ENOMSG:
+        return "No message of desired type";
+    case EIDRM:
+        return "Identifier removed";
+    case EL3HLT:
+        return "Level 3 halted";
+    case EL2HLT:
+        return "Level 2 halted";
+    case EDEADLK:
+        return "Resource deadlock avoided";
+    case ENOLCK:
+        return "No locks available";
+    case ECANCELED:
+        return "Operation canceled";
+    case ENOTSUP:
+        return "Not supported";
+    case EDQUOT:
+        return "Disk quota exceeded";
+    case EOWNERDEAD:
+        return "Owner died";
+    case ENOTRECOVERABLE:
+        return "State not recoverable";
+    case EREMOTE:
+        return "Object is remote";
+    case ENOLINK:
+        return "Link has been severed";
+    case EPROTO:
+        return "Protocol error";
+    case EBADMSG:
+        return "Bad message";
+    case ENAMETOOLONG:
+        return "File name too long";
+    case EOVERFLOW:
+        return "Value too large for defined data type";
+    case ELIBACC:
+        return "Can not access a needed shared library";
+    case ELIBBAD:
+        return "Accessing a corrupted shared library";
+    case EILSEQ:
+        return "Invalid or incomplete multibyte or wide character";
+    case ENOSYS:
+        return "Function not implemented";
+    case ELOOP:
+        return "Too many levels of symbolic links";
+    case ERESTART:
+        return "Interrupted system call should be restarted";
+    case ENOTEMPTY:
+        return "Directory not empty";
+    case EOPNOTSUPP:
+        return "Operation not supported";
+    case ESTALE:
+        return "Stale file handle";
+    case EINPROGRESS:
+        return "Operation now in progress";
+    case EALREADY:
+        return "Operation already in progress";
+    case ENOTSOCK:
+        return "Socket operation on non-socket";
+    case EDESTADDRREQ:
+        return "Destination address required";
+    case EMSGSIZE:
+        return "Message too long";
+    case EPROTOTYPE:
+        return "Protocol wrong type for socket";
+    case ENOPROTOOPT:
+        return "Protocol not available";
+    case EPROTONOSUPPORT:
+        return "Protocol not supported";
+    case ESOCKTNOSUPPORT:
+        return "Socket type not supported";
+    case EPFNOSUPPORT:
+        return "Protocol family not supported";
+    case EAFNOSUPPORT:
+        return "Address family not supported by protocol";
+    case EADDRINUSE:
+        return "Address already in use";
+    case EADDRNOTAVAIL:
+        return "Cannot assign requested address";
+    case ENETDOWN:
+        return "Network is down";
+    case ENETUNREACH:
+        return "Network is unreachable";
+    case ENETRESET:
+        return "Network dropped connection on reset";
+    case ECONNABORTED:
+        return "Software caused connection abort";
+    case ECONNRESET:
+        return "Connection reset by peer";
+    case ENOBUFS:
+        return "No buffer space available";
+    case EISCONN:
+        return "Transport endpoint is already connected";
+    case ENOTCONN:
+        return "Transport endpoint is not connected";
+    case ESHUTDOWN:
+        return "Cannot send after transport endpoint shutdown";
+    case ETOOMANYREFS:
+        return "Too many references: cannot splice";
+    case ETIMEDOUT:
+        return "Connection timed out";
+    case ECONNREFUSED:
+        return "Connection refused";
+    case EHOSTDOWN:
+        return "Host is down";
+    case EHOSTUNREACH:
+        return "No route to host";
+    case EBADRPC:
+        return "RPC struct is bad";
+    case ERPCMISMATCH:
+        return "RPC version wrong";
+    case EPROGUNAVAIL:
+        return "RPC program not available";
+    case EPROGMISMATCH:
+        return "RPC program version wrong";
+    case EPROCUNAVAIL:
+        return "RPC bad procedure for program";
+    default:
+        return NULL;
+    }
+}
 
 static char _unknown_buf[32];
 
 char *strerror(int err)
 {
-    if (err >= 0 && err < (int) (sizeof(_errlist) / sizeof(_errlist[0])) &&
-        _errlist[err])
-        return (char *) _errlist[err];
+    const char *msg = errmsg(err);
+
+    if (msg)
+        return (char *) msg;
 
     /* Format unknown error */
     snprintf(_unknown_buf, sizeof(_unknown_buf), "Unknown error %d", err);
@@ -72,15 +227,11 @@ char *strerror(int err)
  */
 int strerror_r(int err, char *buf, size_t buflen)
 {
-    const char *msg = NULL;
+    const char *msg = errmsg(err);
     size_t len;
 
     if (!buf || buflen == 0)
         return EINVAL;
-
-    if (err >= 0 && err < (int) (sizeof(_errlist) / sizeof(_errlist[0])) &&
-        _errlist[err])
-        msg = _errlist[err];
 
     if (!msg) {
         /* Unknown error: format straight into the caller's buffer. */

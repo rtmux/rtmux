@@ -79,8 +79,11 @@ int kdecl ksys_thread_create(thread_t *act,
         goto out;
     }
 
-    event.sigev_notify_function = kap->func;
-    event.sigev_value.sival_ptr = kap->arg;
+    /* thread_create reads only the entry and its argument; the rest is zero. */
+    event = (struct sigevent) {
+        .sigev_notify_function = kap->func,
+        .sigev_value.sival_ptr = kap->arg,
+    };
 
     ret = thread_create(act, prp, &event, THREAD_CREATE_BLOCK_FLAG,
                         kap->attr ? &attr_copy : NULL);
@@ -647,12 +650,6 @@ int kcall_op_thread_ctl(thread_t *act,
     char *prev_name;
     size_t prev_name_len;
     struct _thread_destroy_stats tds;
-
-    if (kcall_op_thread_ctl_hook) {
-        r = kcall_op_thread_ctl_hook(act, op, kap);
-        if (r != ENOSYS)
-            return r;
-    }
 
     switch (kap->cmd) {
     case RTMUX_TCTL_IO:

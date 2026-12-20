@@ -39,6 +39,22 @@ static inline int elf_roundup_overflows(uintptr_t value,
     return 0;
 }
 
+/* PT_LOADs ascend and share no page. The segment [start, end) must start at or
+ * past *load_endp, the end of the segment before it rounded up to page, which
+ * becomes this segment's end rounded up. Start *load_endp at 0.
+ *
+ * Returns nonzero when the segment breaks the order or its end overflows.
+ */
+static inline int elf_load_order_bad(uintptr_t start,
+                                     uintptr_t end,
+                                     uintptr_t page,
+                                     uintptr_t *load_endp)
+{
+    if ((start & ~(page - 1)) < *load_endp)
+        return 1;
+    return elf_roundup_overflows(end, page, load_endp);
+}
+
 static inline int elf_addr_reloc_overflows(uintptr_t start,
                                            intptr_t reloc,
                                            uintptr_t *resultp)

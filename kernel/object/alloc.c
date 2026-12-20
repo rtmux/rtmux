@@ -13,7 +13,6 @@
 
 #define ALIGN(x) \
     ((size_t) ((((size_t) (x)) + (_MALLOC_ALIGN - 1)) & ~(_MALLOC_ALIGN - 1)))
-#define PTRDIFF(x, y) (((paddr_t) (x)) - ((paddr_t) (y)))
 #define PTRADD(x, y) ((void *) ((char *) (x) + (y)))
 
 struct free_entry {

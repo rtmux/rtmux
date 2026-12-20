@@ -60,11 +60,6 @@ static const struct monitor_slock monitor_slocks[] = {
 #define QEMU_PCI_SERIAL_VENDOR 0x1b36
 #define QEMU_PCI_SERIAL_DEVICE 0x0002
 
-#define UART_THR 0
-#define UART_LSR 5
-#define UART_LSR_THRE 0x20 /* TX holding empty */
-#define UART_LSR_TEMT 0x40 /* TX shift register empty */
-
 static volatile uint8_t *uart_mmio;
 
 static inline uint32_t mmio_r32(volatile uint32_t *p)
@@ -402,46 +397,6 @@ static void mon_dump_ghost_running(void)
  */
 #define MON_TRACE_MAX_PER_BUF 64
 
-static const char *mon_trace_class(unsigned cl)
-{
-    switch (cl) {
-    case 0:
-        return "EMPTY  ";
-    case 1:
-        return "CONTROL";
-    case 2:
-        return "KCALL";
-    case 3:
-        return "INT    ";
-    case 4:
-        return "PR_TH  ";
-    case 5:
-        return "SYSTEM ";
-    case 6:
-        return "USER   ";
-    case 7:
-        return "COMM   ";
-    default:
-        return "???    ";
-    }
-}
-
-static const char *mon_trace_struct(unsigned s)
-{
-    switch (s) {
-    case 0:
-        return "S ";
-    case 1:
-        return "CB";
-    case 2:
-        return "CC";
-    case 3:
-        return "CE";
-    default:
-        return "??";
-    }
-}
-
 static void mon_dump_one_buf(const tracebuf_t *b)
 {
     uint32_t n = b->h.num_events;
@@ -473,9 +428,9 @@ static void mon_dump_one_buf(const tracebuf_t *b)
         mon_puts("] cpu");
         mon_put_dec(cp);
         mon_putc(' ');
-        mon_puts(mon_trace_struct(st));
+        mon_puts(tr_struct_name(st));
         mon_putc(' ');
-        mon_puts(mon_trace_class(cl));
+        mon_puts(tr_class_name(cl));
         mon_puts(" ev=");
         mon_put_dec(ec);
         mon_puts("  ");

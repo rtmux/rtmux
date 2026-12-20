@@ -75,9 +75,6 @@ struct fault_info;
 
 #define AS_FUNCS(extra)                                                       \
     MMF(void, init_mem, (int phase), extra)                                   \
-    MMF(int, dup,                                                             \
-        (pid_t pprp_pid, process_t * pprp, pid_t prp_pid, process_t * prp),   \
-        extra)                                                                \
     MMF(int, mmap,                                                            \
         (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int prot,    \
          int flags, path_object_t *obp, uint64_t off, size_t align,           \

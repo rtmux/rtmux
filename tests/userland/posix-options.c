@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/procfs.h>
+#include <sys/procmsg.h>
 #include <sys/resource.h>
 #include <sys/siginfo.h>
 #include <sys/wait.h>
@@ -337,6 +338,30 @@ void test_posix_options(void)
             check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
                   "pthread_create past RLIMIT_NTHR is EAGAIN", detail);
         }
+    }
+
+    /* roottask reads every limit from the kernel's arrays: the ones nothing
+     * enforces or sets read as unlimited, and a resource past the last is
+     * refused even when it bypasses libc's own check.
+     */
+    {
+        proc_resource_getlimit_t msg = {
+            .i.type = _PROC_RESOURCE,
+            .i.subtype = _PROC_RESOURCE_GETLIMIT,
+            .i.count = 1,
+            .i.resource = {RLIM_NLIMITS},
+        };
+        struct rlimit fs, ml, out;
+        int rc;
+
+        check(getrlimit(RLIMIT_FSIZE, &fs) == 0 && fs.rlim_cur == RLIM_INFINITY &&
+                  fs.rlim_max == RLIM_INFINITY && getrlimit(RLIMIT_MEMLOCK, &ml) == 0 &&
+                  ml.rlim_cur == RLIM_INFINITY && ml.rlim_max == RLIM_INFINITY,
+              "getrlimit FSIZE and MEMLOCK unlimited", "an unenforced limit must read as such");
+        errno = 0;
+        rc = msg_sendnc(ROOTTASK_COID, &msg.i, sizeof msg.i, &out, sizeof out);
+        check(rc == -1 && errno == EINVAL, "GETLIMIT past RLIM_NLIMITS is EINVAL",
+              strerror(errno));
     }
 
     /* _POSIX_THREAD_ATTR_STACKSIZE — the stack size round-trips through attr.

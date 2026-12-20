@@ -8,12 +8,12 @@
 #ifndef _ROOTTASK_EXTERNS_H
 #define _ROOTTASK_EXTERNS_H
 
-/* Project-wide Kconfig macros (CONFIG_PROCESSORS_MAX, CONFIG_SMP,
- * CONFIG_PA_BITS, etc.). Without this, every CONFIG_* in roottask code silently
- * expands to 0 — e.g. process_shutdown's SMP wait loop guarded by "#if
- * CONFIG_PROCESSORS_MAX > 1" would compile out, while the same source compiled
- * into the kernel sees the macro and includes the loop. Mirrors
- * kernel/include/config.h's role on the kernel side.
+/* Project-wide Kconfig macros (CONFIG_PROCESSORS_MAX, CONFIG_SMP, etc.).
+ * Without this, every CONFIG_* in roottask code silently expands to 0 — e.g.
+ * process_shutdown's SMP wait loop guarded by "#if CONFIG_PROCESSORS_MAX > 1"
+ * would compile out, while the same source compiled into the kernel sees the
+ * macro and includes the loop. Mirrors kernel/include/config.h's role on the
+ * kernel side.
  */
 #include <generated/autoconf.h>
 
@@ -160,8 +160,7 @@ EXT int (*elf_load_hook)(int fd,
                          struct stat *statlocal,
                          struct inheritance *parms);
 
-/* These two variables automatically created every link in the timestamp.c file.
- */
+/* The build time and release string, defined in sys/misc.c. */
 extern const char timestamp[];
 extern const char os_version_string[];
 

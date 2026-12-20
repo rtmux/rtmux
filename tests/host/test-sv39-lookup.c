@@ -126,6 +126,11 @@ static void check_ppn_mask(void)
     assert(PTE2PA(e) == 0x90007000UL);
     /* The top PPN bit (PA bit 55) survives the mask. */
     assert(PTE2PA(PA2PTE(1UL << 55) | PTE_V) == (1UL << 55));
+    /* An address past 56 bits sets no attribute bit. */
+    assert(PA2PTE((1UL << 56) | (1UL << 63) | 0x90007000UL) ==
+           PA2PTE(0x90007000UL));
+    /* The argument is cast as a whole: pointer arithmetic, not its operand. */
+    assert(PA2PTE((pte_t *) 0x2000 + 512) == PA2PTE(0x3000UL));
 }
 
 int main(void)

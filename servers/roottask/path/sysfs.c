@@ -807,11 +807,7 @@ static int sysfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *handle)
 
     if (msg->i.devctl_cmd == DEVCTL_GET_MOUNT_FLAGS) {
         int flags = _MOUNT_READONLY | _MOUNT_NOEXEC;
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(flags);
-        memcpy(&msg->o + 1, &flags, sizeof(flags));
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(flags));
+        return ioserv_devctl_reply(ctp, msg, &flags, sizeof flags);
     }
     return ENOSYS;
 }

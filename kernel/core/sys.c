@@ -8,7 +8,14 @@
 #include <core/globals.h>
 #include <core/call-table.h>
 
-ksys_call_t *ksys_call_table[] = {MK_KSYSTABLE(ksys)};
+/* Each handler is cast to ksys_call_t *; it re-narrows its void * args. */
+ksys_call_t *ksys_call_table[__KSYS_BAD] = {
+    [0 ... __KSYS_BAD - 1] = (ksys_call_t *) ksys_bad,
+#define KSYS_TABLE_ROW(slot, handler, name) \
+    [__KSYS_##slot] = (ksys_call_t *) ksys_##handler,
+    KSYS_CALL_LIST(KSYS_TABLE_ROW)
+#undef KSYS_TABLE_ROW
+};
 
 const int ksys_call_entry_num = NUM_ELTS(ksys_call_table);
 

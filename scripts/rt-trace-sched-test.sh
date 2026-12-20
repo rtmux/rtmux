@@ -268,14 +268,19 @@ if not m or int(m.group(1)) != mod.TRACE_MAX_KER_CALL_NUM:
     sys.exit("rt-trace-sched.py: TRACE_MAX_KER_CALL_NUM disagrees with "
              "_TRACE_MAX_KER_CALL_NUM in internal/include/sys/trace.h")
 
-table = open(root + "/kernel/include/core/call-table.h").read()
-handlers = re.findall(r"_KT\(pref##_([a-z0-9_]+)\)", table)
 calls_h = open(root + "/internal/include/sys/calls.h").read()
 syms = {}
 for mm in re.finditer(
         r"^\s*(__KSYS_[A-Z0-9_]+)(?:\s*=\s*\d+)?\s*,?\s*/\*\s*(\d+)",
         calls_h, re.M):
     syms[int(mm.group(2))] = mm.group(1)
+# The dispatch table: KSYS_CALL_LIST's handler for each slot it names, else
+# bad (kernel/core/sys.c), __KSYS_BAD slots in all.
+values = {name: num for num, name in syms.items()}
+handlers = ["bad"] * values["__KSYS_BAD"]
+table = open(root + "/kernel/include/core/call-table.h").read()
+for slot, fn in re.findall(r"\bX\(([A-Z0-9_]+),\s*([a-z0-9_]+),\s*\"", table):
+    handlers[values["__KSYS_" + slot]] = fn
 
 bad = []
 for i, fn in enumerate(handlers):

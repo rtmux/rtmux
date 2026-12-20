@@ -98,6 +98,9 @@ int proc_event(ioserv_context_t *ctp, proc_event_t *msg)
 
     switch (msg->i.subtype) {
     case _PROC_EVENT_NOTIFY_ADD:
+        /* The dispatcher checked the shorter DEL and TRIGGER shape. */
+        if (ctp->info.msglen < sizeof msg->i)
+            return EBADMSG;
         if (!root_proc_lock(ctp->info.pid)) {
             return ESRCH;
         }

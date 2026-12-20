@@ -19,33 +19,12 @@ set -eu
 . "$(dirname "$0")/gate-cert-lib.sh"
 cert_begin
 
-if ! command -v z3 >/dev/null 2>&1; then
-    echo "SRR/PI SMT: z3 not found (apt-get install z3)" >&2
-    exit 1
-fi
+gate_need "SRR/PI SMT" z3
 
 MODEL=tests/smt/srr-pi-safety.smt2
 PLANTED=tests/smt/srr-pi-safety-planted.smt2
 
-count() { printf '%s\n' "$1" | grep -c "^$2\$" || true; }
-
-out=$(z3 "$MODEL")
-printf '%s\n' "$out"
-if [ "$(count "$out" unknown)" -ne 0 ] ||
-   [ "$(count "$out" sat)" -ne 7 ] ||
-   [ "$(count "$out" unsat)" -ne 7 ]; then
-    echo "SRR/PI SMT: model did not verify (expected 7 sat + 7 unsat, no unknown)" >&2
-    exit 1
-fi
-cert_assert "$MODEL: $(count "$out" sat) sat, $(count "$out" unsat) unsat, $(count "$out" unknown) unknown"
-
-pout=$(z3 "$PLANTED")
-if [ "$(count "$pout" sat)" -ne 7 ] || [ "$(count "$pout" unsat)" -ne 0 ]; then
-    echo "SRR/PI SMT: planted-bug model did not go all-sat; an invariant check is vacuous" >&2
-    printf '%s\n' "$pout"
-    exit 1
-fi
-
-cert_assert "$PLANTED: $(count "$pout" sat) sat, $(count "$pout" unsat) unsat"
+smt_model "SRR/PI SMT" "$MODEL" 7 7
+smt_planted "SRR/PI SMT" "$PLANTED" 7
 cert_result "model checks held and every planted bug was satisfiable"
 echo "srr-pi-smt: ok"

@@ -14,14 +14,7 @@
 #include <core/globals.h>
 
 #include <page-merge-cas.h>
-
-struct kcall_args_as_memcpy {
-    pid_t target_pid;
-    void *target_va;    /* user VA in target's as */
-    void *roottask_buf; /* kernel-direct-map VA */
-    size_t len;
-    int direction; /* 0 = read from target, 1 = write to target */
-};
+#include <private/priv-args.h>
 
 #define AS_MEMCPY_FROM_TARGET 0
 #define AS_MEMCPY_TO_TARGET 1
@@ -110,11 +103,6 @@ void kext_as_memcpy(void *data)
  * when the budget is spent or a preemption is pending, leaving paddr and len at
  * the rest for the caller to call again.
  */
-struct kcall_args_kpage_zero {
-    paddr_t paddr;
-    size_t len;
-};
-
 #define KZERO_PIECE 4096u /* one page between looks at the clock */
 
 void kext_kpage_zero(void *data)
@@ -169,13 +157,6 @@ void kext_kpage_zero(void *data)
  * swaps; after a piece that ran out, or with a preemption pending, the call
  * returns with the arguments at the rest for the caller to call again.
  */
-struct kcall_args_kpage_merge {
-    paddr_t paddr;
-    const uint8_t *base;
-    const uint8_t *new;
-    size_t len;
-};
-
 #define KMERGE_PIECE 256u
 #define KMERGE_TRIES (2 * KMERGE_PIECE / 8)
 

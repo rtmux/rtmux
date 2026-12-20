@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <cpu-inline.h>
+#include <sys/rtmux-core.h> /* RTMUX_RCU_BUSY_LIST */
 
 #ifndef __ASSEMBLY__
 
@@ -25,35 +26,9 @@ struct rcu_sched_busy {
     uint64_t scan_cycles;
     uint64_t post_scan_cycles;
     unsigned peers;
-    unsigned thread;
-    unsigned msg;
-    unsigned sys;
-    unsigned channel;
-    unsigned connect;
-    unsigned interrupt;
-    unsigned sync;
-    unsigned sched;
-    unsigned time;
-    unsigned idle;
-    unsigned dispatch;
-    unsigned timer;
-    unsigned fault;
-    unsigned priv;
-    unsigned heartbeat;
-    unsigned priv_system;
-    unsigned priv_vm;
-    unsigned priv_ipc;
-    unsigned priv_process;
-    unsigned priv_thread;
-    unsigned priv_pa;
-    unsigned priv_pa_alloc;
-    unsigned priv_pa_free;
-    unsigned priv_pa_zero;
-    unsigned priv_pa_info;
-    unsigned priv_pa_xlat;
-    unsigned priv_pa_pq;
-    unsigned unstamped;
-    unsigned other;
+#define RCU_BUSY_FIELD(n) unsigned n;
+    RTMUX_RCU_BUSY_LIST(RCU_BUSY_FIELD)
+#undef RCU_BUSY_FIELD
 };
 
 #define RCU_EPOCH_INIT ((rcu_epoch_t) 0u)

@@ -385,6 +385,13 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
         return EOK;
     }
 
+    /* roottask names the frames (pte_map, kext_root_mmap_phys_user): refuse
+     * any a PTE cannot hold, before anything is mapped.
+     */
+    if (mop == PTE_OP_MAP && end > start &&
+        !pte_pa_range_ok(paddr, ROUNDUP(end - start, __PAGESIZE)))
+        return EINVAL;
+
     if (mop == PTE_OP_MAP && (bits & PTE_U) && start < KERNEL_VIRT_BASE) {
         extern char _text_start[], _end[];
         uintptr_t uend = end < KERNEL_VIRT_BASE ? end : KERNEL_VIRT_BASE;

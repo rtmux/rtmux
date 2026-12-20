@@ -53,7 +53,7 @@ static inline void timer_set_expiry(ktimer_t *tip, uint64_t nsec, bool abs)
     } else {
         tip->flags &= (uint8_t) ~(RTMUX_TI_ABSOLUTE | RTMUX_TI_TOD_BASED);
         SNAP_TIME_INLINE(tip->itime.nsec, 0);
-        tip->itime.nsec += nsec;
+        tip->itime.nsec = timer_rel_deadline(tip->itime.nsec, nsec);
     }
 }
 
@@ -482,7 +482,7 @@ int kdecl ksys_timer_timeout(thread_t *act,
         tip->flags &= (uint8_t) ~RTMUX_TI_ABSOLUTE;
         SNAP_TIME_INLINE(tip->itime.nsec, 0);
         if (kap->ntime)
-            tip->itime.nsec += ntime;
+            tip->itime.nsec = timer_rel_deadline(tip->itime.nsec, ntime);
         else
             tip->flags |= RTMUX_TI_ABSOLUTE;
     }

@@ -34,10 +34,12 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <devctl.h>
@@ -311,6 +313,37 @@ out:
     (void) shm_unlink(SPE_CTL_NAME);
 }
 
+/* shm_ctl with a size within a page of the top: its page round-up wraps to 0,
+ * which read as no change and gave the object that size. It must be refused,
+ * the object left empty.
+ */
+static void spe_shmctl_huge(void)
+{
+    devctl_mem_object obj = {.size = UINT64_MAX - 100, .flags = SPE_SHMCTL_ANON};
+    char detail[96];
+    struct stat st;
+    int info = 0;
+    int fd;
+    int rc;
+
+    (void) shm_unlink(SPE_CTL_NAME);
+    fd = shm_open(SPE_CTL_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1) {
+        snprintf(detail, sizeof detail, "shm_open errno %d", errno);
+        test_fail("shm past end huge shm_ctl fixture", detail);
+        return;
+    }
+    rc = devctl(fd, DEVCTL_MEM_OBJECT_SET, &obj, sizeof obj, &info);
+    st.st_size = -1;
+    (void) fstat(fd, &st);
+    snprintf(detail, sizeof detail, "shm_ctl rc %d info %d size %lld", rc, info,
+             (long long) st.st_size);
+    check((rc != EOK || info != 0) && st.st_size == 0,
+          "shm past end refuses a size whose page round-up wraps", detail);
+    (void) close(fd);
+    (void) shm_unlink(SPE_CTL_NAME);
+}
+
 void test_shm_past_end(void)
 {
     struct spe_shared *sh = NULL;
@@ -337,6 +370,7 @@ void test_shm_past_end(void)
     memset(sh, 0, sizeof *sh);
     spe_mark_cost(fd);
     spe_shmctl(sh);
+    spe_shmctl_huge();
 
     holder = spe_spawn("hold");
     priv = spe_spawn("private");

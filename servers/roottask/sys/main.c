@@ -29,15 +29,7 @@ RTMUX_IDENT(RTMUX_TYPE_EXEC, 0, 1);
 /* Cross-boundary helper registration: kernel-side kext_*.c bodies call back
  * into roottask-side helpers via these pointers.
  */
-extern void kext_register_mm_helpers(uintptr_t *va_rover_p,
-                                     int (*ptem)(address_t *,
-                                                 uintptr_t,
-                                                 uintptr_t,
-                                                 int,
-                                                 path_object_t *,
-                                                 paddr_t,
-                                                 unsigned),
-                                     struct pa_restrict **restrict_proc_pp,
+extern void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
                                      struct cpu_mm_as **pgtbl_list_pp);
 
 /* pa allocator now lives in kernel/ext/pa.c — roottask accesses it through
@@ -233,11 +225,9 @@ int roottask_main(int argc, char **argv)
             (struct mm_as *) syscall_priv(__KSYS_PRIV_SELF_ADP, NULL);
     }
 
-    /* Bump our priority to the roottask base (10) before creating any child
-     * threads. We arrived here running on the CPU's idle thread (priority 0,
-     * set by kernel/init/init.c); without this, every pool worker
-     * pthread_create would inherit priority 0 and the whole roottask service
-     * would run at idle priority. Roottask's base priority is 10r.
+    /* Every pool worker inherits this thread's scheduling, so set the server
+     * band (10, round robin) before creating any. The kernel starts the thread
+     * there (kernel/init/roottask.c); roottask does not depend on that.
      */
     {
         struct sched_param sp = {.sched_priority = RTMUX_PRIO_SERVER};
@@ -253,7 +243,7 @@ int roottask_main(int argc, char **argv)
      * slice along with mm_pte / as_switch). pa.c is now fully kernel-resident,
      * so no pa_* registration needed.
      */
-    kext_register_mm_helpers(&va_rover, pte_map, &restrict_proc, &pgtbl_list);
+    kext_register_mm_helpers(&restrict_proc, &pgtbl_list);
 
     /* Fetch LEGAL_CPU_BITMASK, cached for spawn-time runmask validation in
      * proc_loader. message_start fetches it again after SMP bring-up, which

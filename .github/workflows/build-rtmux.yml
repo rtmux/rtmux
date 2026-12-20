@@ -31,16 +31,9 @@ concurrency:
 permissions:
   contents: read
 
-# GitHub runners are several times slower than a development host, so give
-# every guest boot more time than the Makefile default.
-env:
-  QEMU_BOOT_TIMEOUT: '600'
-  # Set QEMU_REGRESS_GDB_ON_TIMEOUT to 1 here only while chasing a hang: a
-  # guest that hangs then leaves a per-hart dump (build/lkl-logs/*.dump), which
-  # the log upload collects. It is off by default because every guest then
-  # boots with a gdb stub attached, and the CPU time accounting test fails
-  # under it in about half the lanes. It also needs gdb-multiarch, passed as
-  # the setup action's "packages" input.
+# The setup action runs make defconfig and, for jobs that boot a guest, sets
+# QEMU_BOOT_TIMEOUT for a runner's speed. Every job keeps its logs when it
+# fails or times out.
 
 jobs:
   single-hart-build:
@@ -53,7 +46,6 @@ jobs:
       - uses: ./.github/actions/setup-rtmux
       - name: Configure one hart
         run: |
-          make defconfig
           sed -i 's/^CONFIG_PROCESSORS_MAX=.*/CONFIG_PROCESSORS_MAX=1/' .config
       - name: Build
         run: make -j"$(nproc)"
@@ -63,6 +55,10 @@ jobs:
       # build drops the priority before it takes the dispatch lock.
       - name: Sporadic budget on one hart
         run: CPUS=1 ./scripts/qemu-regress.sh --mode sporadic-budget --timeout "$QEMU_BOOT_TIMEOUT"
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: single-hart-logs
 
   static:
     runs-on: ubuntu-24.04
@@ -71,6 +67,28 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # A pull request's own commits, for the commit check below.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      # The pre-push hook's other half: every commit a pull request brings must
+      # pass commit-msg.hook, and its diff must hold no whitespace error or
+      # leftover conflict marker (what pre-commit.hook rejects). A push that
+      # skipped the hooks is caught here instead of after the merge.
+      - name: Commit messages and whitespace
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          status=0
+          git diff --check "$BASE...$HEAD" || status=1
+          while IFS= read -r -d '' entry; do
+            c=${entry%%$'\n'*}
+            if ! printf '%s' "${entry#*$'\n'}" | scripts/commit-msg.hook -; then
+              printf 'in %s\n' "$(git show -s --format='%h %s' "$c" | cat -v)" >&2
+              status=1
+            fi
+          done < <(git log -z --no-merges --format='%H%n%B' "$BASE..$HEAD")
+          exit "$status"
       - uses: ./.github/actions/setup-rtmux
         with:
           qemu: 'false'
@@ -85,8 +103,6 @@ jobs:
           ./scripts/install-release-binary.sh sysprog21/commentflow latest \
               commentflow-x86_64-unknown-linux-gnu.tar.gz commentflow
           command -v commentflow
-      - name: Configure
-        run: make defconfig
       - name: Build
         run: make -j"$(nproc)"
       # check-quick is the list the pre-push hook runs; only the gates that need
@@ -113,6 +129,10 @@ jobs:
       # target compiling at the same moment would see them rebuild.
       - name: Header dependency tracking
         run: make check-header-deps
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: static-logs
 
   formal:
     runs-on: ubuntu-24.04
@@ -124,9 +144,12 @@ jobs:
       - uses: ./.github/actions/setup-rtmux
         with:
           formal: 'true'
-      - run: make defconfig
       - name: Formal gates
         run: make check-formal
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: formal-logs
 
   litmus:
     runs-on: ubuntu-24.04
@@ -152,11 +175,14 @@ jobs:
           opam switch create rtmux-herd ocaml-system -y
           eval "$(opam env --switch=rtmux-herd)"
           opam install -y herdtools7.7.58
-      - run: make defconfig
       - name: Litmus gates
         run: |
           eval "$(opam env --switch=rtmux-herd)"
           make check-rcu-litmus check-ipc-litmus
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: litmus-logs
 
   host:
     runs-on: ubuntu-24.04
@@ -168,15 +194,25 @@ jobs:
       - uses: ./.github/actions/setup-rtmux
         with:
           qemu: 'false'
-      - run: make defconfig
       - name: Host tests
         run: |
           make -j"$(nproc)" host-tests host-lkl-fence-asm \
                RISCV_CC='riscv-none-elf-gcc -march=rv64g -mabi=lp64d'
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: host-logs
 
   runtime:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A leg whose boots could together run past an hour names its own limit:
+    # its worst case is the sum of each boot's timeout (QEMU_BOOT_TIMEOUT, 600 s
+    # here, unless the target names one), plus 15 minutes for its builds, so
+    # that a hang ends in the guest's timeout report rather than a cancelled
+    # job. qemu-regress.sh boots fdt-cpu-status twice, boot-reserve 14 times
+    # and a wake-probe or rt-abuse mode once more after a run the host was too
+    # loaded to judge.
+    timeout-minutes: ${{ matrix.timeout || 60 }}
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
@@ -213,6 +249,7 @@ jobs:
             run: |
               make check-channel-teardown-race check-reply-timeout-race \
                    check-debug-blocked-on check-opts-pse51
+          # Two boots of up to 900 s and one of 300 s: 35 minutes of guest.
           - name: block-and-pci
             run: |
               make -j"$(nproc)" startup initramfs
@@ -224,10 +261,14 @@ jobs:
           # Promoted after passing every run on shared runners (35 to 48 runs
           # each): the IRQ modes, SMP bring-up, the 200-process spawn storm, the
           # crash storm's heartbeat-gap bound and the two-tree version-skew build.
+          # Eight modes, fdt-cpu-status two boots: 9 x 600 s, 90 minutes.
           - name: irq-modes
+            timeout: 105
             run: make check-irq-modes
             packages: device-tree-compiler # the DTB fixture modes need dtc
+          # Seven modes: 7 x 600 s, 70 minutes.
           - name: smp-bringup
+            timeout: 85
             run: make check-smp-bringup
             packages: device-tree-compiler # smp-sparse-harts needs dtc
           - name: spawn-storm-200
@@ -258,29 +299,42 @@ jobs:
           # instrumented kernel, leak-gate runs the suite three times). Promote
           # each once it has been green; EXPERIMENTAL in
           # scripts/check-ci-coverage.py names every target only these legs run.
+          # Thirteen modes, preempt-latency up to two boots: 14 x 600 s, 140
+          # minutes.
           - name: rt-extra
+            timeout: 155
             run: make check-rt-extra
             experimental: true
           # The teardown-span ratio is a timing comparison inside one boot.
           - name: rt-instr
             run: make check-rt-instr QEMU_RT_INSTR_TIMEOUT=1500
             experimental: true
+          # Six one-boot modes and boot-reserve's 14 boots: 20 x 600 s, 200
+          # minutes.
           - name: guest-misc
+            timeout: 215
             run: make check-guest-misc
             packages: device-tree-compiler # boot-reserve's aligned case needs dtc
             experimental: true
+          # debug-inject's 1500 s and four modes of 600 s: 65 minutes.
           - name: hart-watchdog
+            timeout: 80
             run: make check-hart-watchdog
             experimental: true
           - name: trace-modes
             run: make check-trace-modes QEMU_TRACE_TIMEOUT=300
             experimental: true
+          # Five boots on four harts and two on two, 600 s each: 70 minutes.
           - name: spawn-storm
+            timeout: 85
             run: make check-spawn-storm
             experimental: true
           # The ordered events, the miss count and the counters are functional;
-          # the lateness behind them is timing on a shared runner.
+          # the lateness behind them is timing on a shared runner. Three modes of
+          # RT_ABUSE_TIMEOUT (900 s), each booted once more after a run the host
+          # was too loaded to judge: 6 x 900 s, 90 minutes.
           - name: rt-abuse
+            timeout: 105
             run: make check-rt-abuse
             experimental: true
           - name: leak-gate
@@ -295,7 +349,6 @@ jobs:
         with:
           formal: ${{ matrix.formal || 'false' }}
           packages: ${{ matrix.packages || '' }}
-      - run: make defconfig
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
       - if: failure() || cancelled()
@@ -315,7 +368,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rtmux
-      - run: make defconfig
       - name: Boot probe (${{ matrix.profile }})
         env:
           PROBE_TIMEOUT: '900'

@@ -15,14 +15,11 @@
 
 #include "externs.h"
 #include "root-log.h"
+#include <private/priv-args.h>
 
 /* Wrapper for __KSYS_PRIV_PROC_REGISTER_SYSCHAN. Lives in kext-wrappers.c once
  * we've grown enough of these; for now keep the call site local.
  */
-struct kcall_args_proc_register_syschan {
-    pid_t pid;
-    int chid;
-};
 
 /* proc_syschan — handle a _PROC_SYSCHAN message.
  *

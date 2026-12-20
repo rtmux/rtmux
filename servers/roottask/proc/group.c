@@ -82,11 +82,23 @@ int proc_pgrp_window_arm(unsigned where, unsigned ms, pid_t caller)
                    ? EOK
                    : EAGAIN;
     }
-    if ((where > PGRP_WINDOW_IO_SIZED && where != PGRP_WINDOW_FDMEM_RELOCK &&
-         where != PGRP_WINDOW_MSYNC_PAGE && where != PGRP_WINDOW_MSYNC_MERGE &&
-         where != PGRP_WINDOW_FILE_POS) ||
-        where == PGRP_DEBUG_EXIT_UNMAP || where == PGRP_DEBUG_WRITE_FAIL ||
-        ms > 5000)
+
+    /* Every _PROC_JOBCTL_DEBUG selector is a case label here, so a reused
+     * number does not compile; only the windows are armed (ACTIVE is answered
+     * above).
+     */
+#define PGRP_CASE(name, value) case name:
+#define PGRP_SKIP(name, value)
+    switch (where) {
+        PGRP_DEBUG_SELECTORS(PGRP_CASE, PGRP_SKIP)
+        break;
+        PGRP_DEBUG_SELECTORS(PGRP_SKIP, PGRP_CASE)
+    default:
+        return EINVAL;
+    }
+#undef PGRP_SKIP
+#undef PGRP_CASE
+    if (ms > 5000)
         return EINVAL;
     atomic_store(&pgrp_window_armed, pgrp_window_record(where, ms, caller));
     return EOK;

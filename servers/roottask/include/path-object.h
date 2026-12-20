@@ -85,16 +85,6 @@ struct mm_object {
     struct vm_stuff {
         struct proc_mux_lock *mux;
         struct pa_quantum *pmem;
-
-        /* Walk-resume hint: the predecessor pa_quantum visited by the last
-         * memobj_pmem_walk / memobj_pmem_del* / memobj_pmem_add call. NULL
-         * means "start at head". Pre-U-mode-roottask this was "pa_quantum **"
-         * (a pointer to the .next slot of the predecessor, typed for direct
-         * *cache = newval mutation). That was a kernel-VA pointer for any
-         * non-head position; U-mode roottask cannot deref it. Now we hold the
-         * predecessor pq* directly and use pa_pq_inuse_next() to advance.
-         */
-        struct pa_quantum *pmem_cache;
         struct mm_object_ref *refs;
 
         /* RUSH2: Another restriction list for where to allocate COR memory

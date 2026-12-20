@@ -504,13 +504,10 @@ empirically about 1 ms here) still fires even when the CPU is idle, so the syste
 is not tickless-idle. That tick is owned by consumers that are checked or advanced
 per tick rather than off the timer wheel: round-robin timeslice accounting; the
 boot-CPU time base, since clock_handler publishes qtp->nsec each tick and snap_time
-reads that field rather than arch_timer_now_ns, plus one TOD-adjustment increment
-applied and decremented per tick while adjust.tick_count is nonzero; the
-sporadic-server replenishment deadline (ss_replenish_time), a sorted list checked
-from the scheduler and clock path, not a wheel timer; and the stall-detector
-heartbeat and its per-tick threshold check. The clock handler also exposes two
-per-tick hook slots (scheduler_tick_hook, kcall_op_clock_handler_hook), but no in-tree
-code assigns them, so they are latent surfaces, not current owners. The residual
+reads that field rather than arch_timer_now_ns; the sporadic-server
+replenishment deadline (ss_replenish_time), a sorted list checked from the
+scheduler and clock path, not a wheel timer; and the stall-detector heartbeat
+and its per-tick threshold check. The residual
 tick's worst-case contribution to a non-timer-driven preemption is one tick period;
 timer expiry itself does not pay it because the trim above programs the exact
 deadline.
@@ -538,15 +535,14 @@ removing the one-shot trim pushes the 500 us row max from about 55 us to about
 Full tickless-idle (extending the idle interrupt past one tick to the next real
 deadline) requires a composite next-deadline over every per-tick consumer above,
 not just the wheel. clock_next_deadline (kernel/time/clock-core.c) computes that
-minimum across five owners in the shared arch_timer_now_ns monotonic base: the
+minimum across four owners in the shared arch_timer_now_ns monotonic base: the
 timer-wheel deadline (timer_next_deadline), the running RR/OTHER thread's
 remaining-timeslice expiry, sporadic-server replenishment (ss_replenish_time),
-the next TOD-adjustment tick while adjust.tick_count is nonzero, and the
-stall-detector heartbeat window (stall_next_deadline). It is read-only and
+and the stall-detector heartbeat window (stall_next_deadline). It is read-only and
 allocation-free so the idle path and the clock ISR can both call it. Skipping
 ticks to only the wheel deadline would otherwise delay a sporadic-server
-replenishment, miss an RR preemption, or stretch a TOD adjustment; the composite
-minimum keeps each owner's wakeup intact.
+replenishment or miss an RR preemption; the composite minimum keeps each owner's
+wakeup intact.
 
 cpu_idle now sleeps to that composite deadline. The idle reprogram path
 (arch_timer_program_next with idle set, arch/riscv/cpu-misc.c) calls
@@ -586,12 +582,10 @@ CLOCK_MONOTONIC while the boot CPU is idle would otherwise see time frozen acros
 the skipped-tick gap. Both the clock_gettime path and the timer-base timestamps
 move together so relative sleeps stay consistent: the timer wheel fires against
 the qtp->nsec that clock_handler refreshes to the same cycle-counter value at
-each tick, and a converging TOD adjustment keeps the boot CPU ticking at nsec_inc
-through clock_next_deadline's TOD owner, so adjtime convergence is unchanged. The
-monotonic-time qemu-regress mode busy-reads CLOCK_MONOTONIC and asserts it never
-steps backward and never repeats the same value for a long run (a frozen clock
-would), then sleeps a second and confirms the elapsed time reflects the gap. A
-pin-to-CPU1 reproducer confirmed the pre-fix read freezes on a non-boot hart.
+each tick. The monotonic-time qemu-regress mode busy-reads CLOCK_MONOTONIC and
+asserts it never steps backward and never repeats the same value for a long run
+(a frozen clock would), then sleeps a second and confirms the elapsed time
+reflects the gap. A pin-to-CPU1 reproducer confirmed the pre-fix read freezes on a non-boot hart.
 
 QTIME_FLAG_TICKLESS (internal/include/sys/syspage.h) is set on idle reprograms
 and cleared otherwise, marking the reprogram context the idle sleep path reads.
@@ -5295,7 +5289,7 @@ The [mutex ownership evidence contract](fdmem-ownership-evidence.md) defines
 the coverage and validity needed for complete ownership measurements.
 
 For the current RV64 layout and the default 2 MiB roottask heap, each indexed fd
-object, including a zombie, requests 240 bytes and occupies a 256-byte block
+object, including a zombie, requests 232 bytes and occupies a 256-byte block
 including its 8-byte header. The ordinary build asserts only that this object is
 at most 255 bytes. `make check-fdmem-bound` additionally checks the built RV64
 ELF's object/header sizes, arena size and large-allocation threshold, and runs a
@@ -5701,7 +5695,7 @@ class: Null kernel call instruction count
 unit: count
 gate-row: null-kcall
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5720,7 +5714,7 @@ class: Yield round trip instruction count
 unit: count
 gate-row: yield-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5739,7 +5733,7 @@ class: Direct message round trip instruction count
 unit: count
 gate-row: ipc-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5747,9 +5741,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6250
-p99-count: 6250
-budget-count: 6250
+max-count: 6312
+p99-count: 6312
+budget-count: 6312
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5758,7 +5752,7 @@ class: Direct message round trip, server below the client, instruction count
 unit: count
 gate-row: ipc-donate-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5766,9 +5760,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7869
-p99-count: 7869
-budget-count: 7869
+max-count: 7928
+p99-count: 7928
+budget-count: 7928
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5777,7 +5771,7 @@ class: Notification send and receive instruction count
 unit: count
 gate-row: notification-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5785,9 +5779,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2875
-p99-count: 2875
-budget-count: 2875
+max-count: 2874
+p99-count: 2874
+budget-count: 2874
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5796,7 +5790,7 @@ class: Semaphore wait and post between two threads instruction count
 unit: count
 gate-row: sync-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5815,7 +5809,7 @@ class: Channel create and destroy instruction count
 unit: count
 gate-row: channel-create-destroy
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5834,7 +5828,7 @@ class: Connection attach, detach and reap instruction count
 unit: count
 gate-row: connection-lifecycle
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5853,7 +5847,7 @@ class: Connection attach and detach on one channel instruction count
 unit: count
 gate-row: connection-reuse
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1

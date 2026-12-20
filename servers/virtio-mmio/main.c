@@ -22,6 +22,7 @@
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
 #include <sys/virtio-mmio-msg.h>
+#include <sys/ioserv-open.h>
 
 #define VIRTIO_MMIO_MODE (S_IFCHR | 0600)
 #define VIRTIO_MMIO_DELEGATION_MAX 32U
@@ -52,11 +53,7 @@ static int virtio_open(ioserv_context_t *ctp,
 
     (void) handle;
     (void) extra;
-    if (msg->connect.subtype != _IO_CONNECT_OPEN &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE_CLOSE)
-        return ENOSYS;
-    if (msg->connect.file_type != _FTYPE_ANY)
+    if (!ioserv_open_is_open(msg) || msg->connect.file_type != _FTYPE_ANY)
         return ENOSYS;
     want = msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR);
     if (want != 0) {

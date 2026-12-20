@@ -32,6 +32,7 @@
 #include <rtmux-version.h>
 #include <sys/rtmux-core.h>
 #include "vector-limit.h"
+#include <private/priv-args.h>
 
 const char timestamp[] = __DATE__ " " __TIME__;
 const char os_version_string[] = RTMUX_VERSION_STRING;
@@ -73,8 +74,8 @@ void _sfree(void *data, size_t size)
  *
  * RTMux's kernel has its own object_alloc/object_free for the kernel souls
  * (process_souls, thread_souls, credential_souls, …); this is an independent
- * implementation for the two roottask-private souls (open_souls in path-open.c,
- * wait_souls in wait.c). The two implementations never touch each other's
+ * implementation for the two roottask-private souls (open_souls in path/open.c,
+ * wait_souls in proc/wait.c). The two implementations never touch each other's
  * memory: kernel souls live in kernel heap, roottask souls in libc heap; the
  * soul descriptors themselves are static globals in their owning binary.
  *
@@ -198,43 +199,18 @@ int main(int argc, char **argv)
  * helpers roottask still calls.
  */
 
-struct kcall_args_register_mm {
-    uintptr_t *va_rover_p;
-    int (*pte_map)(address_t *,
-                   uintptr_t,
-                   uintptr_t,
-                   int,
-                   path_object_t *,
-                   paddr_t,
-                   unsigned);
-    struct pa_restrict **restrict_proc_pp;
-    struct cpu_mm_as **pgtbl_list_pp;
-};
-
 /* Hand the kernel-side mm kernel extensions the roottask-side pointers they
  * call into.
  *
- * Forwards the four pointers through the __KSYS_PRIV_REGISTER_MM_HELPERS slot
- * so kernel-resident VM helpers can reach them. Parameters:
- *   va_rover_p       : pointer to roottask's VA rover
- *   pte_map          : roottask's PTE-map helper
+ * Forwards the two pointers through the __KSYS_PRIV_REGISTER_MM_HELPERS slot so
+ * kernel-resident VM helpers can reach them. Parameters:
  *   restrict_proc_pp : pointer to the restrict_proc pointer
  *   pgtbl_list_pp    : pointer to the page-table list pointer
  */
-void kext_register_mm_helpers(uintptr_t *va_rover_p,
-                              int (*pte_map)(address_t *,
-                                             uintptr_t,
-                                             uintptr_t,
-                                             int,
-                                             path_object_t *,
-                                             paddr_t,
-                                             unsigned),
-                              struct pa_restrict **restrict_proc_pp,
+void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
                               struct cpu_mm_as **pgtbl_list_pp)
 {
     struct kcall_args_register_mm args = {
-        .va_rover_p = va_rover_p,
-        .pte_map = pte_map,
         .restrict_proc_pp = restrict_proc_pp,
         .pgtbl_list_pp = pgtbl_list_pp,
     };
@@ -268,16 +244,12 @@ void kext_register_mm_helpers(uintptr_t *va_rover_p,
  * same logic as the object pool above.
  */
 
-/* Local copies of the VEC* macros (kernel/core/macros.h is kernel- internal —
- * roottask shouldn't include it).
+/* Local copies of the VEC* macros (kernel/include/core/macros.h is
+ * kernel-internal; roottask does not include it).
  */
 #define VEC(vec, index) ((vec)->vector[index])
 #define VECP(ptr, vec, index) \
     (((uintptr_t) ((ptr) = (vec)->vector[index]) & 3) ? NULL : (ptr))
-#define VECP2(ptr, vec, index)                        \
-    (((uintptr_t) ((ptr) = (vec)->vector[index]) & 1) \
-         ? NULL                                       \
-         : (void *) ((uintptr_t) (ptr) & ~(uintptr_t) 3))
 #define VECAND(ptr, bits) ((void *) ((uintptr_t) (bits) & (uintptr_t) (ptr)))
 #define VECOR(ptr, bits) ((void *) ((bits) | (uintptr_t) (ptr)))
 

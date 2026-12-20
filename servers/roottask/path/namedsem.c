@@ -31,6 +31,7 @@ struct semaphore;
 #include <sys/ioserv.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <sys/ioserv-open.h>
 
 #define OCB2SEM(_ocb) ((semaphore_t *) ((_ocb)->attr))
 
@@ -93,34 +94,7 @@ static int sem_check_access(const sem_attr_t *attr,
                             mode_t check,
                             const struct _client_info *info)
 {
-    mode_t allowed;
-
-    if (info->cred.euid == 0)
-        return EOK;
-    if ((check & S_ISUID) && info->cred.euid == attr->uid)
-        return EOK;
-    if (check & S_ISGID) {
-        if (info->cred.egid == attr->gid)
-            return EOK;
-        for (uint32_t i = 0; i < info->cred.ngroups; i++)
-            if (info->cred.grouplist[i] == attr->gid)
-                return EOK;
-    }
-
-    check &= S_IRWXU;
-    if (check == 0)
-        return EPERM;
-
-    if (info->cred.euid == attr->uid) {
-        allowed = attr->mode;
-    } else {
-        int in_group = info->cred.egid == attr->gid;
-
-        for (uint32_t i = 0; !in_group && i < info->cred.ngroups; i++)
-            in_group = info->cred.grouplist[i] == attr->gid;
-        allowed = in_group ? attr->mode << 3 : attr->mode << 6;
-    }
-    return (allowed & check) == check ? EOK : EACCES;
+    return mode_check_access(attr->mode, attr->uid, attr->gid, check, info);
 }
 
 static void sem_attr_init(sem_attr_t *attr,
@@ -147,12 +121,9 @@ static int sem_open_check(io_open_t *msg,
     unsigned ioflag;
     mode_t check = 0;
 
-    if (msg->connect.subtype != _IO_CONNECT_OPEN &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE_CLOSE)
+    if (!ioserv_open_is_open(msg))
         return ENOSYS;
-    ioflag =
-        msg->connect.ioflag & (~(unsigned) _IO_FLAG_MASK | msg->connect.access);
+    ioflag = ioserv_open_ioflag(msg);
     if ((ioflag & (_IO_FLAG_WR | O_TRUNC)) == O_TRUNC)
         msg->connect.ioflag &= ~(unsigned) O_TRUNC;
     if ((ioflag & _IO_FLAG_WR) && S_ISDIR(attr->mode))
@@ -170,8 +141,7 @@ static int sem_ocb_attach(ioserv_context_t *ctp,
                           sem_attr_t *attr)
 {
     ocb->attr = attr;
-    ocb->ioflag = (int) (msg->connect.ioflag &
-                         (~(unsigned) _IO_FLAG_MASK | msg->connect.access));
+    ocb->ioflag = (int) ioserv_open_ioflag(msg);
     ocb->offset = 0;
     if (ioserv_open_bind(ctp, ocb, NULL) == -1)
         return errno;
@@ -654,47 +624,32 @@ static int sem_service_devctl(ioserv_context_t *ctp,
                               io_devctl_t *msg,
                               IOSERV_OCB_T *ocb)
 {
-    semaphore_t *sem;
-    struct mq_attr *value;
-    union {
-        int oflag;
-        int mountflag;
-    } *data = (void *) (msg + 1);
-    int error;
+    semaphore_t *sem = OCB2SEM(ocb);
+    struct mq_attr value;
+    int val, error;
 
-    sem = OCB2SEM(ocb);
     switch (msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
-        data->oflag =
-            (ocb->ioflag & O_SETFLAG) | ((ocb->ioflag - 1) & O_ACCMODE);
-        msg->o.ret_val = 0;
-        error = IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->oflag));
-        break;
+        val = io_oflag((unsigned) ocb->ioflag, O_SETFLAG);
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
     case DEVCTL_SET_FLAGS:
-        ocb->ioflag = (ocb->ioflag & ~O_SETFLAG) | (data->oflag & O_SETFLAG);
-        error = EOK;
-        break;
+        if ((error = ioserv_devctl_int(ctp, msg, &val)) != EOK)
+            return error;
+        ocb->ioflag = (int) io_setflag((unsigned) ocb->ioflag, val);
+        return EOK;
     case DEVCTL_GET_MOUNT_FLAGS:
-        data->mountflag = 0;
-        msg->o.ret_val = 0;
-        error =
-            IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->mountflag));
-        break;
+        val = 0;
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
     case DEVCTL_MQ_GET_ATTR:
-        memset(value = (struct mq_attr *) _DEVCTL_DATA(msg->i), 0,
-               sizeof(struct mq_attr));
-        value->mq_curmsgs = (sem->attr.nbytes >= 0) ? sem->attr.nbytes : 0;
+        memset(&value, 0, sizeof value);
+        value.mq_curmsgs = (sem->attr.nbytes >= 0) ? sem->attr.nbytes : 0;
         if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            ENDIAN_SWAP32(&value->mq_curmsgs);
+            ENDIAN_SWAP32(&value.mq_curmsgs);
         }
-        error =
-            IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(struct mq_attr));
-        break;
+        return ioserv_devctl_reply(ctp, msg, &value, sizeof value);
     default:
-        error = IOSERV_DEFAULT;
-        break;
+        return IOSERV_DEFAULT;
     }
-    return (error);
 }
 
 /* Handle unblocking (client sem_wait()). */

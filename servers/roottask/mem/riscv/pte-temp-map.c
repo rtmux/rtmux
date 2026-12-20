@@ -13,10 +13,6 @@
  * page table is loaded in satp. This means we never need to create temporary
  * user-space PTE mappings to initialize pages -- we can always reach the
  * physical pages through their kernel VA.
- *
- * The generic mm-temp-map.c creates temp PTEs in the target process's address
- * space, which breaks when the kernel (S-mode) runs with a different satp than
- * the target. This override avoids the problem entirely.
  */
 
 #include "as.h"

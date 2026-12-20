@@ -1590,7 +1590,6 @@ out:
  * attach; the attach must then fail and leave no connection.
  */
 #define ATTACH_RACE_HOLD_MS "1000"
-#define ATTACH_RACE_RELEASE_NS 400000000ULL
 
 /* Another quality of service: the same node as RTMUX_LOCAL_NODE to
  * RTMUX_NODE_CMP, which compares the low 16 bits.
@@ -1663,6 +1662,7 @@ static void attach_remote_destroy(void)
     char *argv[] = {"syscall_testing", "--remote-pin-service", pidarg, chidarg,
                     NULL};
     int chid, rcvid, held = 0, replied = -1, waits, again = -1;
+    bool gp_waited = false;
     char buf = 0, report = 0;
     struct _msg_info info;
     pid_t pid = -1;
@@ -1698,14 +1698,15 @@ static void attach_remote_destroy(void)
     }
     held = stall_watch_go(&w) == 0 && stall_watch_entered(&w);
 
-    /* The service destroys its channel; give the destroy time to unpublish it,
-     * without sleeping on a hart the hold may stop the clock of, then let the
-     * attach go on.
+    /* The service destroys its channel. Once the destroy has unpublished it,
+     * its grace period waits for the held attach: the watcher, already
+     * running, says when a grace-period wait has found the hold, counted from
+     * the reply on. Then let the attach go on. A fixed 400 ms stood in for
+     * this, which a loaded host could pass before the destroy got there.
      */
+    held = held && stall_watch_rcu_reset(&w);
     replied = msg_reply(rcvid, 0, NULL, 0);
-    for (uint64_t end = test_mono_ns() + ATTACH_RACE_RELEASE_NS;
-         test_mono_ns() < end;)
-        (void) sched_yield();
+    gp_waited = held && replied == 0 && stall_watch_rcu_waited(&w);
     stall_watch_release(&w);
     (void) pthread_join(t, NULL);
     stall_watch_finish(&w);
@@ -1715,11 +1716,14 @@ static void attach_remote_destroy(void)
     if (a.coid != -1)
         (void) __connect_detach((uint64_t) a.coid);
     snprintf(detail, sizeof detail,
-             "hold taken %d, reply %d, destroy report %c, grace-period waits "
-             "that found the hold %d, attach coid %d errno %d",
-             held, replied, again > 0 ? report : '-', waits, a.coid, a.err);
-    check(held && replied == 0 && again > 0 && report == 'd' && waits > 0 &&
-              a.coid == -1 && (a.err == EAGAIN || a.err == EREMOTE),
+             "hold taken %d, reply %d, seen in its grace period %d, destroy "
+             "report %c, grace-period waits that found the hold %d, attach "
+             "coid %d errno %d",
+             held, replied, gp_waited, again > 0 ? report : '-', waits, a.coid,
+             a.err);
+    check(held && replied == 0 && gp_waited && again > 0 && report == 'd' &&
+              waits > 0 && a.coid == -1 &&
+              (a.err == EAGAIN || a.err == EREMOTE),
           name, detail);
 out:
     (void) inject_run("stall-attach-publish", "2147483647", "1"); /* disarm */

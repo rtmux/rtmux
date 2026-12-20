@@ -214,10 +214,6 @@ config DEBUG_VECTOR
     help
       Enable extra validation in the kernel vector table operations.
 
-config COUNT_CYCLES
-    bool "CPU cycle counting"
-    default n
-
 config PSP_STARTUP
     bool "Print syspage during startup"
     default n

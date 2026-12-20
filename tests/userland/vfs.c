@@ -12,6 +12,7 @@
 #include <mqueue.h>
 #include <pwd.h>
 #include <devctl.h>
+#include <devctl/common.h>
 #include <devctl/proc.h>
 #include <fcntl.h>
 #include <semaphore.h>
@@ -34,6 +35,7 @@
 #include <sys/ioctl.h>
 #include <sys/ioserv.h>
 #include <sys/iomsg.h>
+#include <sys/memmsg.h>
 #include <sys/mman.h>
 #include <sys/path-registry.h>
 #include <sys/poll.h>
@@ -43,6 +45,7 @@
 #include <sys/select.h>
 #include <sys/resource.h>
 #include <sys/rtmux-core.h>
+#include <sys/slog.h>
 #include <sys/statvfs.h>
 #include <sys/syspage.h>
 #include <sys/sysmsg.h>
@@ -50,7 +53,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 
-#include "test.h"
+#include "test-util.h"
 
 static bool wait_child_exit(pid_t pid, int *status, int loops)
 {
@@ -751,6 +754,31 @@ static void test_posix_shm_contract(void)
     errno = 0;
     check(shm_unlink("bad/name") == -1 && errno == EINVAL,
           "shm_unlink bad name", "expected EINVAL");
+
+    /* One name rule for both calls: an object shm_open could create must be
+     * removable by shm_unlink, so a further slash, "." and ".." fail both.
+     */
+    {
+        static const char *const bad[] = {"/rtmux-shm/nested", "/", "/.", "/.."};
+        char detail[96];
+
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            int ofd, oerr, urc, uerr;
+
+            errno = 0;
+            ofd = shm_open(bad[i], O_RDWR | O_CREAT, 0600);
+            oerr = errno;
+            errno = 0;
+            urc = shm_unlink(bad[i]);
+            uerr = errno;
+            snprintf(detail, sizeof detail, "%s: open %d/%d unlink %d/%d", bad[i],
+                     ofd, oerr, urc, uerr);
+            check(ofd == -1 && oerr == EINVAL && urc == -1 && uerr == EINVAL,
+                  "shm_open and shm_unlink share one name rule", detail);
+            if (ofd != -1)
+                (void) close(ofd);
+        }
+    }
 }
 
 static atomic_int pause_signal_seen;
@@ -797,6 +825,70 @@ static void test_pause_returns_after_caught_signal(void)
     (void) sigaction(SIGUSR1, &old, NULL);
 }
 
+/* Write the pipe once the poller is seen blocked in its wait (or, failing
+ * that, after the state wait gives up, so it cannot stay blocked forever).
+ */
+struct poll_late_write {
+    pthread_t poller;
+    int fd;
+    bool blocked;
+};
+
+static void *poll_write_when_blocked(void *arg)
+{
+    struct poll_late_write *w = arg;
+
+    w->blocked = test_thread_blocked(w->poller, STATE_RECEIVE);
+    (void) write(w->fd, "b", 1);
+    return NULL;
+}
+
+/* POSIX: poll treats any negative timeout as infinite, not only -1. With -2,
+ * a ready descriptor returns at once, and with none ready poll blocks until
+ * one is. (A caught signal does not end a plain poll here: only pselect
+ * registers its wait to be woken, so that is not checked.)
+ */
+static void test_poll_negative_timeout(void)
+{
+    struct poll_late_write w;
+    struct pollfd pfd;
+    pthread_t tid;
+    char detail[96];
+    int fds[2], rc, err;
+
+    if (pipe(fds) != 0) {
+        test_fail("poll negative timeout pipe fixture", strerror(errno));
+        return;
+    }
+    (void) write(fds[1], "r", 1);
+    pfd = (struct pollfd){.fd = fds[0], .events = POLLIN};
+    errno = 0;
+    rc = poll(&pfd, 1, -2);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d revents=%#x", rc, errno,
+             (unsigned) pfd.revents);
+    check(rc == 1 && (pfd.revents & POLLIN), "poll timeout -2 returns a ready fd",
+          detail);
+    (void) read(fds[0], &rc, 1);
+
+    w = (struct poll_late_write){.poller = pthread_self(), .fd = fds[1]};
+    if (pthread_create(&tid, NULL, poll_write_when_blocked, &w) != 0) {
+        test_fail("poll negative timeout writer", "pthread_create failed");
+        goto out;
+    }
+    pfd = (struct pollfd){.fd = fds[0], .events = POLLIN};
+    errno = 0;
+    rc = poll(&pfd, 1, -2);
+    err = errno;
+    (void) pthread_join(tid, NULL);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d revents=%#x blocked=%d", rc,
+             err, (unsigned) pfd.revents, (int) w.blocked);
+    check(rc == 1 && (pfd.revents & POLLIN) && w.blocked,
+          "poll timeout -2 blocks until a descriptor is ready", detail);
+out:
+    (void) close(fds[0]);
+    (void) close(fds[1]);
+}
+
 static void test_posix_stubs_fail_closed(void)
 {
     struct rusage usage;
@@ -807,9 +899,7 @@ static void test_posix_stubs_fail_closed(void)
     errno = 0;
     check(poll(NULL, 0, 0) == 0, "poll zero fds immediate",
           "nfds==0 with zero timeout must return immediately");
-    errno = 0;
-    check(poll(NULL, 0, -2) == -1 && errno == EINVAL,
-          "poll rejects bad timeout", "timeout less than -1 must fail");
+    test_poll_negative_timeout();
 
     /* tcflush, tcdrain, tcsendbreak, and tcflow are backed by the terminal
      * drivers. TCOOFF/TCOON are successful no-ops on RTMux's synchronous
@@ -2073,13 +2163,13 @@ static int absent(const char *path)
 
 /* Needs lkl-fsd on /fs/root, over an image that holds a directory "dir". */
 /* Shared memory objects are the one thing the namespace itself renames. */
-static long nsd_ms_since(const struct timespec *t0);
 
 struct shm_creator {
     const char *path;
     int oflag;
     int fd, err;
     long ms; /* how long the open took */
+    atomic_int done;
 };
 
 static void *shm_create(void *arg)
@@ -2090,8 +2180,49 @@ static void *shm_create(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     c->fd = open(c->path, c->oflag, 0600);
     c->err = c->fd < 0 ? errno : 0;
-    c->ms = nsd_ms_since(&t0);
+    c->ms = ms_since(&t0);
+    atomic_store(&c->done, 1);
     return NULL;
+}
+
+/* Start shm_create(c) on *t and wait until its open is with roottask
+ * (reply-blocked) or over, then 200 ms more for roottask to reach the hold the
+ * name asks for. A fixed 200 ms from the thread's creation let a creator that a
+ * loaded host started late come after what the case does next, which then
+ * found no creation in progress. The process's /proc entry is opened before the
+ * creator starts, so that open never waits behind the held one. Returns the
+ * pthread_create error, or ETIMEDOUT, the creator joined and its descriptor
+ * closed, when it was not seen to get that far.
+ */
+static int shm_creator_match(const procfs_status *st, const void *arg)
+{
+    const struct shm_creator *c = arg;
+
+    return atomic_load(&c->done) || st->state == STATE_REPLY;
+}
+
+static int shm_creator_start(pthread_t *t, struct shm_creator *c)
+{
+    bool seen = false;
+    int fd, rc;
+
+    atomic_store(&c->done, 0);
+    fd = test_proc_open(getpid());
+    rc = pthread_create(t, NULL, shm_create, c);
+    if (rc == 0 && fd >= 0)
+        seen = test_tid_wait(fd, (int) *t, 3000, shm_creator_match, c) || atomic_load(&c->done);
+    if (fd >= 0)
+        (void) close(fd);
+    if (rc != 0)
+        return rc;
+    if (!seen && !atomic_load(&c->done)) {
+        (void) pthread_join(*t, NULL);
+        if (c->fd >= 0)
+            (void) close(c->fd);
+        return ETIMEDOUT;
+    }
+    sleep_ms(200);
+    return 0;
 }
 
 /* Two creators that both found the name absent, which a CONFIG_DEBUG_INJECT
@@ -2118,7 +2249,7 @@ static void shm_create_race(int excl)
     }
     while (i > 0)
         (void) pthread_join(t[--i], NULL);
-    if (nsd_ms_since(&t0) < 400) {
+    if (ms_since(&t0) < 400) {
         test_skip("shm create race", "no create stall in this image");
     } else if (c[0].ms < 400 || c[1].ms < 400) {
         /* One that came after the other was done never raced it. */
@@ -2158,11 +2289,10 @@ static void shm_open_creating(void)
 
     (void) unlink(path);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-        test_fail("open of a shm object being created", "pthread_create");
+    if (shm_creator_start(&t, &c) != 0) {
+        test_fail("open of a shm object being created", "creator start");
         return;
     }
-    sleep_ms(200);
     if (seteuid(1000) != 0) {
         test_fail("open of a shm object being created", "seteuid");
         (void) pthread_join(t, NULL);
@@ -2176,7 +2306,7 @@ static void shm_open_creating(void)
     err = errno;
     check(seteuid(0) == 0, "return to root", strerror(errno));
     (void) pthread_join(t, NULL);
-    if (nsd_ms_since(&t0) < 400) {
+    if (ms_since(&t0) < 400) {
         test_skip("open of a shm object being created",
                   "no create hold in this image");
     } else {
@@ -2207,15 +2337,14 @@ static void shm_trunc_creating(void)
 
     (void) unlink(path);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-        test_fail("write to a shm object being created", "pthread_create");
+    if (shm_creator_start(&t, &c) != 0) {
+        test_fail("write to a shm object being created", "creator start");
         return;
     }
-    sleep_ms(200);
     fd = open(path, O_RDWR);
     wrote = fd >= 0 && write(fd, "kept", 4) == 4;
     (void) pthread_join(t, NULL);
-    if (nsd_ms_since(&t0) < 500)
+    if (ms_since(&t0) < 500)
         test_skip("write to a shm object being created",
                   "no create hold in this image");
     else
@@ -2273,7 +2402,7 @@ static void shm_create_after_unlink(int slash)
 
     (void) unlink(path);
     fd = open(path, O_RDWR | O_CREAT, 0600);
-    if (fd < 0 || pthread_create(&t, NULL, shm_create, &c) != 0) {
+    if (fd < 0 || shm_creator_start(&t, &c) != 0) {
         test_fail("create of a shm object being unlinked", "setup");
         if (fd >= 0)
             (void) close(fd);
@@ -2281,7 +2410,6 @@ static void shm_create_after_unlink(int slash)
         return;
     }
     (void) close(fd);
-    sleep_ms(200);
     gone = unlink(path) == 0;
     (void) pthread_join(t, NULL);
     if (c.ms < 400)
@@ -2319,11 +2447,10 @@ static void shm_join_creating(void)
         (void) unlink(path);
         c.fd = -1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-            test_fail("open of a failing shm creation", "pthread_create");
+        if (shm_creator_start(&t, &c) != 0) {
+            test_fail("open of a failing shm creation", "creator start");
             return;
         }
-        sleep_ms(200);
         if (who == REFUSED && seteuid(1000) != 0) {
             test_fail("open of a failing shm creation", "seteuid");
             (void) pthread_join(t, NULL);
@@ -2339,7 +2466,7 @@ static void shm_join_creating(void)
         err = errno;
         check(seteuid(0) == 0, "return to root", strerror(errno));
         (void) pthread_join(t, NULL);
-        if (nsd_ms_since(&t0) < 500) {
+        if (ms_since(&t0) < 500) {
             test_skip("open of a failing shm creation",
                       "no create failure in this image");
             who = EXCL;
@@ -2395,12 +2522,11 @@ static void shm_rename_creating(void)
     check(put_text(other, "other\n", 0600), "shm rename over fixture",
           strerror(errno));
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-        test_fail("rename of a shm object being created", "pthread_create");
+    if (shm_creator_start(&t, &c) != 0) {
+        test_fail("rename of a shm object being created", "creator start");
         (void) unlink(other);
         return;
     }
-    sleep_ms(200);
     errno = 0;
     rc = rename(path, moved);
     err = errno;
@@ -2408,7 +2534,7 @@ static void shm_rename_creating(void)
     over = rename(other, path);
     over_err = errno;
     (void) pthread_join(t, NULL);
-    if (nsd_ms_since(&t0) < 600) {
+    if (ms_since(&t0) < 600) {
         test_skip("rename of a shm object being created",
                   "no create failure in this image");
         if (c.fd >= 0)
@@ -2490,6 +2616,21 @@ static void test_posix_rename_shm(void)
     check(holds_text(a, "new bytes\n") && holds_text(b, "mine\n") &&
               holds_text(in, "inner\n"),
           "refused shm renames leave the objects", strerror(errno));
+
+    /* mv renames within a server: the object keeps its inode, not a copy. */
+    {
+        char *argv[] = {"mv", (char *) a, (char *) b, NULL};
+        struct stat before, after;
+        int status = -1;
+        pid_t pid;
+
+        check(stat(a, &before) == 0 &&
+                  posix_spawn(&pid, "/bin/mv", NULL, NULL, argv, NULL) == 0 &&
+                  test_waitpid(pid, &status) == pid && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == 0 && absent(a) && stat(b, &after) == 0 &&
+                  after.st_ino == before.st_ino && holds_text(b, "new bytes\n"),
+              "mv within /dev/shmem renames the object", strerror(errno));
+    }
     (void) unlink(a);
     (void) unlink(b);
     (void) unlink(in);
@@ -4083,6 +4224,23 @@ static void test_notify_hangup_arm(void)
                       "without a hangup the request must be armed");
         }
     }
+
+    /* A hung-up line reports POLLHUP and never POLLOUT, and a write there fails
+     * at once with EIO, so select reports a write request on it ready rather
+     * than leaving it out of the wait until the timeout.
+     */
+    {
+        struct timeval tv = {.tv_sec = 2};
+        fd_set wset;
+        int rc;
+
+        atomic_store(&hup_arm_hup, (unsigned) POLLHUP);
+        FD_ZERO(&wset);
+        FD_SET(fd, &wset);
+        rc = select(fd + 1, NULL, &wset, NULL, &tv);
+        check(rc == 1 && FD_ISSET(fd, &wset), "select hangup on a write request",
+              "a hung-up descriptor selected for writing must be write-ready");
+    }
     (void) close(fd);
 out:
     (void) ioserv_detach(dpp, id, 0);
@@ -4210,6 +4368,78 @@ static void test_posix_poll_hup(void)
         }
         (void) close(fds[0]);
     }
+}
+
+/* poll reports POLLERR and POLLHUP whether asked for or not; select must put
+ * a descriptor only in the sets it was requested in. A pipe write end whose
+ * reader closed polls POLLERR; a read end whose writer closed polls POLLHUP.
+ */
+static void test_select_error_sets(void)
+{
+    fd_set rset, wset, eset;
+    struct timeval tv = {0};
+    char detail[96];
+    int fds[2], rc;
+
+    if (pipe(fds) != 0) {
+        test_fail("select error sets pipe fixture", strerror(errno));
+        return;
+    }
+    (void) close(fds[0]);
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_ZERO(&eset);
+    FD_SET(fds[1], &wset);
+    rc = select(fds[1] + 1, &rset, &wset, &eset, &tv);
+    snprintf(detail, sizeof detail, "rc=%d r=%d w=%d e=%d", rc,
+             FD_ISSET(fds[1], &rset), FD_ISSET(fds[1], &wset),
+             FD_ISSET(fds[1], &eset));
+    check(rc == 1 && FD_ISSET(fds[1], &wset) && !FD_ISSET(fds[1], &rset) &&
+              !FD_ISSET(fds[1], &eset),
+          "select error on a write-only request stays out of readfds", detail);
+
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_ZERO(&eset);
+    FD_SET(fds[1], &eset);
+    rc = select(fds[1] + 1, &rset, &wset, &eset, &tv);
+    snprintf(detail, sizeof detail, "rc=%d r=%d w=%d", rc,
+             FD_ISSET(fds[1], &rset), FD_ISSET(fds[1], &wset));
+    check(rc == 0 && !FD_ISSET(fds[1], &rset) && !FD_ISSET(fds[1], &wset),
+          "select error on an except-only request sets no read or write bit",
+          detail);
+
+    /* That unasked error is no answer: a timed select waits its timeout. */
+    {
+        struct timeval wait = {.tv_usec = 200000};
+        uint64_t t0 = test_mono_ns();
+        long ms;
+
+        FD_ZERO(&eset);
+        FD_SET(fds[1], &eset);
+        rc = select(fds[1] + 1, NULL, NULL, &eset, &wait);
+        ms = (long) ((test_mono_ns() - t0) / 1000000ULL);
+        snprintf(detail, sizeof detail, "rc=%d e=%d after %ld ms", rc,
+                 FD_ISSET(fds[1], &eset), ms);
+        check(rc == 0 && !FD_ISSET(fds[1], &eset) && ms >= 190,
+              "select error on an except-only request waits the timeout",
+              detail);
+    }
+    (void) close(fds[1]);
+
+    if (pipe(fds) != 0) {
+        test_fail("select error sets pipe fixture", strerror(errno));
+        return;
+    }
+    (void) close(fds[1]);
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_SET(fds[0], &wset);
+    rc = select(fds[0] + 1, &rset, &wset, NULL, &tv);
+    snprintf(detail, sizeof detail, "rc=%d r=%d", rc, FD_ISSET(fds[0], &rset));
+    check(rc >= 0 && !FD_ISSET(fds[0], &rset),
+          "select hangup on a write-only request stays out of readfds", detail);
+    (void) close(fds[0]);
 }
 
 /* select() over poll(): non-blocking readiness, the FD_* macros, a bounded
@@ -4742,7 +4972,16 @@ static void console_hangup_wakes_reader(int fd)
         test_fail("console_poll hangup wakes a reader", "setup failed");
         return;
     }
-    sleep_ms(150); /* the reader is waiting */
+    /* The reader must be waiting on the console before the hangup; after a
+     * fixed pause a reader that a loaded host started late read on a live line
+     * and stayed blocked.
+     */
+    if (!test_thread_blocked(th, STATE_REPLY)) {
+        console_inject('g');
+        (void) pthread_join(th, NULL);
+        test_fail("console_poll hangup wakes a reader", "fixture: the reader never waited");
+        return;
+    }
     hung = saved;
     cfsetospeed(&hung, B0);
     (void) tcsetattr(fd, TCSANOW, &hung);
@@ -5563,13 +5802,6 @@ static void test_posix_sync(void)
 #define SYNC_CAP_THREADS 8
 static long sync_cap_ms[SYNC_CAP_THREADS];
 
-static void sync_cap_sleep_ms(long ms)
-{
-    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-
-    (void) nanosleep(&ts, NULL);
-}
-
 static void *sync_cap_caller(void *arg)
 {
     long *out = arg;
@@ -5601,7 +5833,7 @@ static void test_sync_waiter_cap(void)
             (void) close(fd);
             break;
         }
-        sync_cap_sleep_ms(50);
+        sleep_ms(50);
     }
     if (fd == -1) {
         test_fail("sync waiter cap fixture", "/sync-ignore never attached");
@@ -5614,7 +5846,7 @@ static void test_sync_waiter_cap(void)
         started++;
     }
     /* Roottask must keep answering while the sweep is stuck on the mount. */
-    sync_cap_sleep_ms(300);
+    sleep_ms(300);
     fd = open("/usr/conf/passwd", O_RDONLY);
     check(fd != -1, "roottask answers while sync callers are blocked",
           "an open during concurrent wedged sync() calls must succeed");
@@ -6908,6 +7140,57 @@ static void test_logger_native_messages(void)
     (void) close(fd);
 }
 
+/* A read whose buffer holds exactly the oldest event gets that event, not
+ * E2BIG.
+ */
+static void test_logger_exact_read(void)
+{
+    static int all[1024], one[1024];
+    int fd = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    int fd2 = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    ssize_t n = fd < 0 ? -1 : read(fd, all, sizeof all);
+    size_t bytes;
+
+    if (fd2 < 0 || n < (ssize_t) (_SLOG_HDRINTS * sizeof(int))) {
+        test_fail("logger exact read fixture", strerror(errno));
+    } else {
+        bytes = (_SLOG_HDRINTS + (size_t) _SLOG_GETCOUNT(all[0])) * sizeof(int);
+        errno = 0;
+        check(read(fd2, one, bytes) == (ssize_t) bytes && !memcmp(one, all, bytes),
+              "logger read of exactly one event", strerror(errno));
+    }
+    if (fd >= 0)
+        (void) close(fd);
+    if (fd2 >= 0)
+        (void) close(fd2);
+}
+
+/* sleep with more seconds than an unsigned holds keeps sleeping instead of
+ * returning at once. The child is first seen asleep, so a loaded host that
+ * starts it late cannot pass the case before it has even reached its sleep;
+ * 300 ms on, it must still be there.
+ */
+static void test_toolbox_sleep_long(void)
+{
+    char *argv[] = {"sleep", "4294967296", NULL};
+    struct timespec pause = {.tv_nsec = 300 * 1000 * 1000};
+    int status = 0;
+    bool asleep;
+    pid_t pid;
+
+    if (posix_spawn(&pid, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail("sleep past UINT_MAX seconds", strerror(errno));
+        return;
+    }
+    asleep = test_child_blocked(pid, STATE_NANOSLEEP, 3000);
+    (void) nanosleep(&pause, NULL);
+    check(asleep && waitpid(pid, &status, WNOHANG) == 0, "sleep past UINT_MAX seconds",
+          asleep ? "sleep 2^32 must not return at once"
+                 : "sleep 2^32 never blocked in nanosleep within 3 s");
+    (void) kill(pid, SIGKILL);
+    (void) test_waitpid(pid, &status);
+}
+
 static void test_namespace_version(void)
 {
     const char path[] = "/dev/name/local/rtmux-version-probe";
@@ -7276,14 +7559,6 @@ static long nsd_ms_between(const struct timespec *a, const struct timespec *b)
     return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
 }
 
-static long nsd_ms_since(const struct timespec *t0)
-{
-    struct timespec t1;
-
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    return nsd_ms_between(t0, &t1);
-}
-
 static void *nsd_thread(void *arg)
 {
     (void) arg;
@@ -7357,7 +7632,7 @@ static int nsd_run(const char *tag, const char *name, const char *path, long sta
     }
     clock_gettime(CLOCK_MONOTONIC, &t0);
     rc = stat(path, &st);
-    ms = nsd_ms_since(&t0);
+    ms = ms_since(&t0);
     (void) name_detach(attach, 0);
     if (rc != 0) {
         test_fail(what, strerror(errno));
@@ -7403,7 +7678,7 @@ static int nsd_round(bool use_access)
     errno = 0;
     unlink_rc = unlink(NSD_PATH);
     unlink_err = errno;
-    unlink_ms = nsd_ms_since(&t0);
+    unlink_ms = ms_since(&t0);
     (void) pthread_join(th, NULL);
     (void) name_detach(attach, 0);
 
@@ -7570,7 +7845,7 @@ int ns_open_detach(void)
     }
     clock_gettime(CLOCK_MONOTONIC, &t0);
     rc = stat(NSO_PATH, &st);
-    ms = nsd_ms_since(&t0);
+    ms = ms_since(&t0);
     (void) close(fd);
     if (rc != 0) {
         test_fail("ns_open_detach fixture", strerror(errno));
@@ -7748,6 +8023,47 @@ static void test_memobj_metadata_typed(void)
           "POSIX typed-memory info must return typed metadata");
 
     (void) close(fd);
+}
+
+/* A MAP_FIXED typed-memory mapping that fails after it has unmapped what it
+ * replaces (an allocating map at an offset other than 0 is refused then) must
+ * leave the replaced entries alone: they were freed or merged by the unmap,
+ * and the failure path merged them again. Repeated so that freed entries are
+ * reused meanwhile; the address range must stay usable throughout.
+ */
+static void test_typed_fixed_replace_fails(void)
+{
+    const char *name = "typed MAP_FIXED replace that fails keeps the map list";
+    char detail[96] = "";
+    int fd = open_typed_mem_sysram(POSIX_TYPED_MEM_ALLOCATE);
+    int i;
+
+    if (fd == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    for (i = 0; i < 64 && !detail[0]; i++) {
+        char *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+        char *b;
+
+        if (a == MAP_FAILED) {
+            snprintf(detail, sizeof detail, "pass %d: anon mmap errno %d", i, errno);
+            break;
+        }
+        a[0] = 1;
+        b = mmap(a, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                 fd, 4096);
+        if (b != MAP_FAILED) {
+            snprintf(detail, sizeof detail, "pass %d: offset 4096 mapped", i);
+            (void) munmap(b, 2 * 4096);
+            break;
+        }
+        if (munmap(a, 2 * 4096) != 0)
+            snprintf(detail, sizeof detail, "pass %d: munmap errno %d", i, errno);
+    }
+    (void) close(fd);
+    check(!detail[0], name, detail);
 }
 
 /* The errno of mapping a page of fd shared with prot, EOK when it mapped. A
@@ -8702,6 +9018,71 @@ static void test_proc_fd_directory_shape(void)
     found = proc_fd_dir_has(fd);
     check(found == 1, "proc pid fd lists descriptor",
           "/proc/<pid>/fd must list live descriptor numbers");
+    (void) close(fd);
+}
+
+/* DEVCTL_SET_FLAGS (F_SETFL) without the oflag it claims is EINVAL in every
+ * service, rather than flags made of bytes an earlier message left behind
+ * (sys/ioserv-devctl.h ioserv_devctl_int); an open for no access reads back as
+ * O_RDONLY from every service, not O_ACCMODE.
+ */
+static void test_devctl_flags_contract(void)
+{
+    static const struct {
+        const char *path;
+        int oflag;
+    } files[] = {
+        {"/usr/conf/passwd", O_RDONLY},                      /* romfs */
+        {"/dev/shmem/rtmux-devctl-flags", O_RDWR | O_CREAT}, /* devmem */
+        {"/proc/self", O_RDONLY},                            /* procfs */
+    };
+    io_devctl_t hdr;
+    char what[96];
+    int fd, rc, before;
+
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        fd = open(files[i].path, files[i].oflag, 0600);
+        if (fd == -1) {
+            snprintf(what, sizeof what, "devctl flags open %s", files[i].path);
+            test_fail(what, strerror(errno));
+            continue;
+        }
+        before = fcntl(fd, F_GETFL);
+
+        /* No data, by the client's count. */
+        rc = devctl(fd, DEVCTL_SET_FLAGS, NULL, 0, NULL);
+        snprintf(what, sizeof what, "%s: F_SETFL with no oflag", files[i].path);
+        check(rc == EINVAL, what, "an empty DEVCTL_SET_FLAGS must be EINVAL");
+
+        /* An oflag claimed but not sent. */
+        memset(&hdr, 0, sizeof hdr);
+        hdr.i.type = _IO_DEVCTL;
+        hdr.i.combine_len = sizeof hdr.i;
+        hdr.i.devctl_cmd = DEVCTL_SET_FLAGS;
+        hdr.i.nbytes = (int32_t) sizeof(int);
+        errno = 0;
+        rc = (int) msg_send(fd, &hdr.i, sizeof hdr.i, NULL, 0);
+        snprintf(what, sizeof what, "%s: F_SETFL with a cut oflag",
+                 files[i].path);
+        check(rc == -1 && errno == EINVAL, what,
+              "a claimed oflag that was not sent must be EINVAL");
+        snprintf(what, sizeof what, "%s: F_SETFL refusal keeps the flags",
+                 files[i].path);
+        check(before != -1 && fcntl(fd, F_GETFL) == before, what,
+              "a refused DEVCTL_SET_FLAGS must not change the flags");
+        (void) close(fd);
+    }
+    (void) unlink("/dev/shmem/rtmux-devctl-flags");
+
+    fd = open("/dev/null", O_ACCMODE);
+    if (fd == -1) {
+        test_skip("/dev/null open for no access", strerror(errno));
+        return;
+    }
+    rc = fcntl(fd, F_GETFL);
+    snprintf(what, sizeof what, "F_GETFL %#x", rc);
+    check(rc != -1 && (rc & O_ACCMODE) == O_RDONLY,
+          "/dev/null open for no access reads back O_RDONLY", what);
     (void) close(fd);
 }
 
@@ -9987,6 +10368,68 @@ void test_spawn_loader_einval_log(void)
     snprintf(detail, sizeof detail, "%d log lines for 64 requests", lines);
     check(lines >= 1 && lines <= 9,
           "the loader's EINVAL log is rate limited", detail);
+}
+
+/* A roottask request shorter than the fixed part of its type is EBADMSG before
+ * its handler reads a field past the bytes sent (proc/dispatch.c PROC_REQUESTS,
+ * mem/vm-init.c vm_msg_min). Each request here only reads or names the sender,
+ * so a missing check reads stale bytes without changing anything.
+ */
+static void test_roottask_short_requests_rejected(void)
+{
+    static const struct {
+        uint16_t type, subtype;
+        size_t len;
+        const char *what;
+    } cases[] = {
+        {_PROC_GETSETID, _PROC_ID_GETID, 4, "_PROC_GETSETID header only"},
+        {_PROC_UMASK, _PROC_UMASK_GET, 4, "_PROC_UMASK header only"},
+        {_PROC_SESSION, _PROC_SESSION_VALIDATE_PGRP, 4,
+         "_PROC_SESSION header only"},
+        {_PROC_EVENT, _PROC_EVENT_NOTIFY_DEL, 4, "_PROC_EVENT header only"},
+        {_PROC_EVENT, _PROC_EVENT_NOTIFY_ADD, 8,
+         "_PROC_EVENT add without event"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_USAGE, 4, "_PROC_RESOURCE header cut"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_USAGE, 8, "_PROC_RESOURCE usage cut"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_GETLIMIT, 8,
+         "_PROC_RESOURCE getlimit cut"},
+        {_PROC_JOBCTL, _PROC_JOBCTL_QUERY, 4, "_PROC_JOBCTL header only"},
+        {_SYS_CONF, _SYS_SUB_GET, 4, "_SYS_CONF header only"},
+        {_MEM_INFO, 0, 4, "_MEM_INFO header only"},
+        {_MEM_OFFSET, _MEM_OFFSET_PHYS, 4, "_MEM_OFFSET header only"},
+        {_MEM_PEER, 0, 4, "_MEM_PEER header only"},
+    };
+    union {
+        uint16_t hdr[2];
+        uint64_t align[8];
+    } msg;
+    struct {
+        struct _mem_peer peer;
+        uint16_t inner[2];
+    } peer;
+    char detail[64];
+    int rc;
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        memset(&msg, 0, sizeof msg);
+        msg.hdr[0] = cases[i].type;
+        msg.hdr[1] = cases[i].subtype;
+        rc = roottask_errno_status(
+            msg_sendnc_r(ROOTTASK_COID, &msg, cases[i].len, NULL, 0));
+        snprintf(detail, sizeof detail, "errno %d, want EBADMSG", rc);
+        check(rc == EBADMSG, cases[i].what, detail);
+    }
+
+    /* The request a _MEM_PEER wraps is checked as well, after the unwrap. */
+    memset(&peer, 0, sizeof peer);
+    peer.peer.type = _MEM_PEER;
+    peer.peer.peer_msg_len = sizeof peer.peer;
+    peer.peer.pid = (uint32_t) getpid();
+    peer.inner[0] = _MEM_INFO;
+    rc = roottask_errno_status(
+        msg_sendnc_r(ROOTTASK_COID, &peer, sizeof peer, NULL, 0));
+    snprintf(detail, sizeof detail, "errno %d, want EBADMSG", rc);
+    check(rc == EBADMSG, "_MEM_PEER around a cut _MEM_INFO", detail);
 }
 
 static void test_spawn_malformed_messages_fail_closed(void)
@@ -11447,7 +11890,7 @@ static int loader_probe(pid_t probe, int go, int ms, long *elapsed)
             if (!done)
                 sleep_ms(20);
         }
-    *elapsed = nsd_ms_since(&t0);
+    *elapsed = ms_since(&t0);
     return done && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -11686,7 +12129,7 @@ static void spawn_heap_gate_order(void)
         during = atomic_load(&g.done);
         clock_gettime(CLOCK_MONOTONIC, &t0);
         rc = spawn_wait_code("/./bin/true", &fa, NULL, argv, envp, NULL, &code);
-        ms = nsd_ms_since(&t0);
+        ms = ms_since(&t0);
         during = atomic_load(&g.done) - during;
         snprintf(detail, sizeof detail,
                  "round %d: errno %d, exit %d after %ld ms, %d medium spawns meanwhile", round,
@@ -12277,6 +12720,71 @@ static void test_named_channel_registry(void)
         (void) name_detach(attach_a, 0);
 }
 
+/* A name with a "." or ".." component is refused, by libc name_attach and by
+ * roottask for a raw namespace_link of a NAME object, and a raw NAME link
+ * outside /dev/name/local is refused too: the path walk would resolve the dot
+ * and register the name outside the name directory. Nothing may appear at the
+ * escaped paths.
+ */
+static void test_name_attach_dot_components(void)
+{
+    static const char *const attach_names[] = {
+        "../rtmux-s12-a", "/dev/name/local/../rtmux-s12-b", "rtmux-s12-c/..",
+        "./rtmux-s12-d",
+    };
+    static const char *const raw_paths[] = {
+        "/dev/name/local/../rtmux-s12-e", "/dev/name/rtmux-s12-f",
+        "/dev/rtmux-s12-g",
+    };
+    static const char *const escaped[] = {
+        "/dev/name/rtmux-s12-a", "/dev/name/rtmux-s12-b", "/dev/name/rtmux-s12-e",
+        "/dev/name/rtmux-s12-f", "/dev/rtmux-s12-g",
+    };
+    char detail[128];
+    int chid;
+
+    for (size_t i = 0; i < sizeof attach_names / sizeof attach_names[0]; i++) {
+        name_attach_t *att;
+        int err;
+
+        errno = 0;
+        att = name_attach(NULL, attach_names[i], 0);
+        err = errno;
+        snprintf(detail, sizeof detail, "%s: %s errno=%d", attach_names[i],
+                 att ? "attached" : "refused", err);
+        check(!att && err == EINVAL, "name_attach refuses a dot component", detail);
+        if (att)
+            (void) name_detach(att, 0);
+    }
+
+    chid = channel_create(0);
+    if (chid == -1) {
+        test_fail("raw NAME link fixture channel", strerror(errno));
+        return;
+    }
+    for (size_t i = 0; i < sizeof raw_paths / sizeof raw_paths[0]; i++) {
+        int rc, err;
+
+        errno = 0;
+        rc = namespace_link(raw_paths[i], 0, getpid(), chid, 0, _FTYPE_NAME,
+                            NAMESPACE_FLAG_STICKY);
+        err = errno;
+        snprintf(detail, sizeof detail, "%s: rc=%d errno=%d", raw_paths[i], rc, err);
+        check(rc == -1 && err == EINVAL,
+              "roottask refuses a NAME link outside /dev/name/local", detail);
+    }
+    for (size_t i = 0; i < sizeof escaped / sizeof escaped[0]; i++) {
+        struct stat st;
+        int rc = stat(escaped[i], &st);
+
+        snprintf(detail, sizeof detail, "%s exists", escaped[i]);
+        check(rc == -1, "no name appears outside /dev/name/local", detail);
+        if (rc == 0)
+            (void) unlink(escaped[i]);
+    }
+    (void) channel_destroy(chid);
+}
+
 struct endpoint_revoke_args {
     const char *name;
     int chid;
@@ -12498,6 +13006,50 @@ static void endpoint_probe_stop(struct endpoint_probe_args *args,
     }
 }
 
+/* connect_attach_cap_r follows the _r convention: EOK and the cap, or a
+ * negative errno with errno left alone. connect_attach_cap maps a failure to
+ * 0 and a positive errno.
+ */
+static void test_connect_attach_cap_r_convention(void)
+{
+    uint64_t cap = 1;
+    char detail[96];
+    int chid, r;
+
+    errno = 12345;
+    r = connect_attach_cap_r(0, getpid(), -1, RTMUX_SIDE_CHANNEL, 0, &cap);
+    snprintf(detail, sizeof detail, "r=%d errno=%d cap=%llu", r, errno,
+             (unsigned long long) cap);
+    check(r < 0 && errno == 12345 && cap == 0,
+          "connect_attach_cap_r bad chid: negative errno, errno untouched", detail);
+
+    errno = 12345;
+    r = connect_attach_cap_r(0, getpid(), -1, RTMUX_SIDE_CHANNEL, 0, NULL);
+    snprintf(detail, sizeof detail, "r=%d errno=%d", r, errno);
+    check(r == -EINVAL && errno == 12345, "connect_attach_cap_r NULL cap: -EINVAL",
+          detail);
+
+    errno = 0;
+    cap = connect_attach_cap(0, getpid(), -1, RTMUX_SIDE_CHANNEL, 0);
+    snprintf(detail, sizeof detail, "cap=%llu errno=%d", (unsigned long long) cap,
+             errno);
+    check(cap == 0 && errno > 0, "connect_attach_cap bad chid: 0, positive errno",
+          detail);
+
+    chid = channel_create(0);
+    if (chid == -1) {
+        test_fail("connect_attach_cap_r fixture channel", strerror(errno));
+        return;
+    }
+    cap = 0;
+    r = connect_attach_cap_r(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0, &cap);
+    snprintf(detail, sizeof detail, "r=%d cap=%llu", r, (unsigned long long) cap);
+    check(r == EOK && cap != 0, "connect_attach_cap_r success: EOK and a cap", detail);
+    if (r == EOK && cap != 0)
+        (void) __connect_detach(cap);
+    (void) channel_destroy(chid);
+}
+
 static void test_endpoint_cap_lifecycle_handles(void)
 {
     enum {
@@ -12651,6 +13203,58 @@ static void test_endpoint_single_consumer(void)
     check(atomic_load_explicit(&args.done, memory_order_acquire) == NRECEIVERS,
           "endpoint receiver teardown",
           "channel destroy must unblock every detached receiver");
+}
+
+struct wnowait_arg {
+    pid_t pid;
+    int rc;
+    siginfo_t si;
+};
+
+static void *wnowait_thread(void *p)
+{
+    struct wnowait_arg *a = p;
+
+    a->rc = waitid(P_PID, (id_t) a->pid, &a->si, WEXITED | WNOWAIT);
+    return NULL;
+}
+
+/* A WNOWAIT waiter blocked when the child exits only looks at the status: the
+ * child stays a zombie that a later waitpid collects. The exit's cleanup took
+ * any answered waiter for one that consumed the status and reaped the child,
+ * so the waitpid found no child.
+ */
+static void test_proc_wnowait_blocked(void)
+{
+    int hold, fd, status = 0;
+    pid_t pid = test_hold_spawn("--getsid-hold", &hold), got;
+    struct wnowait_arg a = {.pid = pid, .rc = -1};
+    bool blocked = false;
+    char detail[96];
+    pthread_t t;
+
+    if (pid == (pid_t) -1) {
+        test_fail("wait WNOWAIT waiter keeps the child", "spawn failed");
+        return;
+    }
+    if (pthread_create(&t, NULL, wnowait_thread, &a) != 0) {
+        test_hold_release(pid, hold);
+        test_fail("wait WNOWAIT waiter keeps the child", "pthread_create failed");
+        return;
+    }
+    if ((fd = test_proc_open(getpid())) >= 0) {
+        blocked = test_tid_wait_state(fd, (int) t, STATE_REPLY, 3000);
+        (void) close(fd);
+    }
+    (void) close(hold);
+    (void) pthread_join(t, NULL);
+    do {
+        got = waitpid(pid, &status, 0);
+    } while (got == -1 && errno == EINTR);
+    snprintf(detail, sizeof detail, "blocked %d waitid %d si_pid %d waitpid %d errno %d",
+             blocked, a.rc, (int) a.si.si_pid, (int) got, got == -1 ? errno : 0);
+    check(blocked && a.rc == 0 && a.si.si_pid == pid && got == pid && WIFEXITED(status),
+          "wait WNOWAIT waiter keeps the child", detail);
 }
 
 static void test_proc_lifecycle_burst_wait(void)
@@ -15479,6 +16083,7 @@ void test_vfs(void)
     test_posix_poll_blocking();
     test_posix_poll_hup();
     test_posix_select();
+    test_select_error_sets();
     test_posix_at_fd_relative();
     test_posix_pipe_access_mode();
     test_posix_lstat();
@@ -15518,14 +16123,18 @@ void test_vfs(void)
     test_cap_self_introspection();
     test_cap_self_native_messages();
     test_endpoint_cap_lifecycle_handles();
+    test_connect_attach_cap_r_convention();
     test_endpoint_single_consumer();
     test_logger_native_messages();
+    test_logger_exact_read();
+    test_toolbox_sleep_long();
     test_namespace_version();
     test_namespace_open_race();
     test_namespace_open_entry_generation_race();
     test_namespace_uncacheable_bypass();
     test_memobj_metadata_devmem();
     test_memobj_metadata_typed();
+    test_typed_fixed_replace_fails();
     test_typed_mem_descriptor_access();
     test_memobj_handle_backed_shared_mapping();
     test_memobj_handle_backed_typed_lifecycle();
@@ -15548,6 +16157,7 @@ void test_vfs(void)
     test_namespace_sandbox_conformance();
     test_proc_fd_directory_shape();
     test_proc_fd_reopen();
+    test_devctl_flags_contract();
     test_proc_fd_closed_descriptor_hidden();
     test_spawn_cloexec_fd_not_inherited();
     test_proc_wait_handle_shape();
@@ -15559,6 +16169,7 @@ void test_vfs(void)
     test_spawn_file_actions_addopen();
     test_spawn_file_actions_close_dup2();
     test_spawn_malformed_messages_fail_closed();
+    test_roottask_short_requests_rejected();
     test_spawn_file_actions_close_dup2_spawn();
     test_spawnp_absolute_path();
     test_spawn_search_contract();
@@ -15579,9 +16190,11 @@ void test_vfs(void)
     test_getsid_cases();
     test_pgrp_model();
     test_proc_lifecycle_burst_wait();
+    test_proc_wnowait_blocked();
     test_proc_wait_handle_stale_after_reap();
     test_kill_zero_after_reap();
     test_named_channel_registry();
+    test_name_attach_dot_components();
     test_name_unlink_open_race();
     test_named_endpoint_destroy_stress();
     test_endpoint_sender_identity_from_kernel();

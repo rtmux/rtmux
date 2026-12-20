@@ -40,6 +40,8 @@
 #include <sys/rtmux-core.h>
 #include <sys/wait.h>
 
+#include "probe-util.h"
+
 #define WORK_MS 600
 #define SS_HI_PRIO 30
 #define SS_LO_PRIO 10
@@ -78,30 +80,6 @@ static void wait_for_gate(void)
     while (!atomic_load_explicit(&start_gate, memory_order_acquire) &&
            !atomic_load_explicit(&stop_workers, memory_order_acquire))
         ;
-}
-
-static int pin_to_cpu(unsigned cpu)
-{
-    unsigned size = 1U;
-    size_t bytes =
-        sizeof(struct _thread_runmask) + 2U * size * sizeof(unsigned);
-    struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
-    unsigned *inherit;
-    unsigned mask = 0;
-    int rc;
-
-    if (!m)
-        return -1;
-    RMSK_SET(cpu, &mask);
-    m->size = size;
-    runmask = (unsigned *) (m + 1);
-    inherit = runmask + size;
-    runmask[0] = mask;
-    inherit[0] = mask;
-    rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
-    free(m);
-    return rc;
 }
 
 /* Raise scheduling policy before pinning: pinning at the inherited low priority
@@ -144,20 +122,6 @@ static void *comp_worker(void *arg)
     while (!atomic_load_explicit(&stop_workers, memory_order_acquire))
         (*counter)++;
     return NULL;
-}
-
-static int sleep_ms(unsigned ms)
-{
-    struct timespec ts = {
-        .tv_sec = ms / 1000U,
-        .tv_nsec = (long) (ms % 1000U) * 1000000L,
-    };
-
-    while (nanosleep(&ts, &ts) != 0) {
-        if (errno != EINTR)
-            return -1;
-    }
-    return 0;
 }
 
 /* The one-hart waker: a timer wakeup every tick or so, readying it while a

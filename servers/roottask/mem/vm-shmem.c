@@ -21,7 +21,6 @@ int shmem_create(path_object_t *obp, void *d)
     obp->mem.pm.mtime = time(0);
     /* RUSH2: Need a way to inherit/modify the restrict list. */
     obp->mem.mm.restriction = restrict_user;
-    obp->mem.mm.pmem_cache = NULL; /* start at head */
     obp->shmem.vaddr = VA_INVALID;
     if (msg) {
         if (msg->i.flags & MAP_ANON) {

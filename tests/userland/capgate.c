@@ -177,24 +177,6 @@ out:
     (void) waitpid(pid, &status, 0);
 }
 
-static int debug_read_ready(int fd, void *buf, size_t len)
-{
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    size_t done = 0;
-
-    while (done < len) {
-        ssize_t n;
-        int rc = poll(&pfd, 1, 5000);
-        if (rc != 1 || !(pfd.revents & POLLIN))
-            return 0;
-        n = read(fd, (char *) buf + done, len - done);
-        if (n <= 0)
-            return 0;
-        done += (size_t) n;
-    }
-    return 1;
-}
-
 static void test_debug_flag_stale_thread(void)
 {
     char *argv[] = {"syscall_testing", "--debug-stale-child", NULL};
@@ -231,14 +213,14 @@ static void test_debug_flag_stale_thread(void)
     posix_spawn_file_actions_destroy(&actions);
     (void) close(input[0]); input[0] = -1;
     (void) close(output[1]); output[1] = -1;
-    if (!debug_read_ready(output[0], &tid, sizeof tid))
+    if (!test_read_full(output[0], &tid, sizeof tid, 5000))
         goto out;
     snprintf(path, sizeof path, "/proc/%d/as", (int) pid);
     fd = open(path, O_RDWR);
     if (fd < 0 || devctl(fd, DEVCTL_PROC_CURTHREAD, &tid, sizeof tid, NULL) != EOK)
         goto out;
     if (write(input[1], &byte, 1) != 1 ||
-        !debug_read_ready(output[0], &byte, 1) || byte != 'D')
+        !test_read_full(output[0], &byte, 1, 5000) || byte != 'D')
         goto out;
     info.tid = tid;
     status = devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL);
@@ -287,45 +269,20 @@ static long pool_count_stable(const char *key)
 /* Read all of /sys/kstats into buf as a string; -1 if it does not fit. */
 static int kstats_read_all(char *buf, size_t size)
 {
-    size_t total = 0;
-    ssize_t n = 0;
-    unsigned interruptions = 0;
-    int fd = open("/sys/kstats", O_RDONLY);
+    int fd = open("/sys/kstats", O_RDONLY), n;
 
     if (fd < 0)
         return -1;
-    while (total < size - 1) {
-        n = read(fd, buf + total, size - 1 - total);
-        if (n < 0 && errno == EINTR && interruptions++ < 3)
-            continue;
-        if (n <= 0)
-            break;
-        total += (size_t) n;
-    }
+    n = kstats_read(fd, buf, size);
     (void) close(fd);
-    if (n < 0 || total == size - 1)
-        return -1;
-    buf[total] = '\0';
-    return 0;
+    return n < 0 || (size_t) n == size - 1 ? -1 : 0;
 }
 
 static long notification_used_count(void)
 {
     static char buf[32768];
-    char *line;
 
-    if (kstats_read_all(buf, sizeof buf) < 0)
-        return -1;
-    line = buf;
-    do {
-        static const char key[] = "soul.notification.used=";
-        if (!strncmp(line, key, sizeof key - 1))
-            return strtol(line + sizeof key - 1, NULL, 10);
-        line = strchr(line, '\n');
-        if (line)
-            ++line;
-    } while (line && *line);
-    return -1;
+    return kstats_read_all(buf, sizeof buf) < 0 ? -1 : kstats_get(buf, "soul.notification.used");
 }
 
 static void test_notification_unknown_priority_bits(void)
@@ -3286,17 +3243,8 @@ static int flag_notification(uint32_t bits)
  */
 static bool flag_notification_drain(void)
 {
-    struct _notification pulse;
-    uint64_t ns = 1000000;
-    int rc;
-
-    do {
-        if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
-                            NULL) < 0)
-            return false;
-        rc = msg_receive(flag_fx.chid, &pulse, sizeof pulse, NULL);
-    } while (rc == 0 || (rc == -1 && errno == EINTR));
-    return rc == -1 && errno == ETIMEDOUT;
+    (void) test_drain_notifications(flag_fx.chid, 1000000, NULL);
+    return errno == ETIMEDOUT;
 }
 
 static int flag_thread_create(uint32_t bits)

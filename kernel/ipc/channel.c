@@ -419,6 +419,38 @@ static void deregister_service(channel_t *chp)
     kspinlock_unlock(&vthread_slock);
 }
 
+/* The tail of both destroy paths, once the queues are drained: unpublish chid,
+ * then revoke gating caps and drain connobj_rcu readers before the soul is
+ * reused.
+ */
+static inline __attribute__((always_inline)) int channel_retire(
+    process_t *prp,
+    channel_t *chp,
+    vector_t *chvec,
+    kspinlock_t *chvec_lock,
+    unsigned chid)
+{
+    soul_t *souls;
+
+    kspinlock_lock(chvec_lock);
+    deregister_service(chp);
+    chp = vector_rem(chvec, chid);
+    kspinlock_unlock(chvec_lock);
+    if (!chp)
+        return EINVAL;
+
+    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+        souls = &global_channel_souls;
+    else
+        souls = &channel_souls;
+
+    global_channel_revoke_gates(chp);
+    rcu_sched_synchronize();
+    channel_wait_matches(chp);
+    object_free(prp, souls, chp);
+    return EOK;
+}
+
 /* Internal variant for process teardown: no act, no KSYS_PREEMPT. */
 int _channel_destroy(process_t *prp, int chid_arg)
 {
@@ -427,7 +459,6 @@ int _channel_destroy(process_t *prp, int chid_arg)
     thread_t *thp;
     unsigned i;
     unsigned chid = (unsigned) chid_arg;
-    soul_t *souls;
     vector_t *chvec;
     kspinlock_t *chvec_lock = &prp->vec_slock;
 
@@ -554,27 +585,7 @@ send_done:
         global_chancons_release((global_channel_t *) chp);
     }
 
-    kspinlock_lock(chvec_lock);
-    deregister_service(chp);
-    chp = vector_rem(chvec, chid);
-    kspinlock_unlock(chvec_lock);
-    if (!chp)
-        return EINVAL;
-
-    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
-        souls = &global_channel_souls;
-    else
-        souls = &channel_souls;
-
-    /* chp is unpublished: revoke gating caps and drain connobj_rcu readers
-     * before the soul is reused.
-     */
-    global_channel_revoke_gates(chp);
-    rcu_sched_synchronize();
-    channel_wait_matches(chp);
-    object_free(prp, souls, chp);
-
-    return EOK;
+    return channel_retire(prp, chp, chvec, chvec_lock, chid);
 }
 
 /* channel_destroy kcall: wakes every queued thread with ESRCH. Restartable. */
@@ -587,7 +598,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
     thread_t *thp;
     unsigned i;
     unsigned chid;
-    soul_t *souls;
     vector_t *chvec;
     kspinlock_t *chvec_lock;
 
@@ -777,24 +787,5 @@ int kdecl ksys_channel_destroy(thread_t *act,
         global_chancons_release((global_channel_t *) chp);
     }
 
-    kspinlock_lock(chvec_lock);
-    deregister_service(chp);
-    chp = vector_rem(chvec, chid);
-    kspinlock_unlock(chvec_lock);
-    if (!chp) {
-        return EINVAL;
-    }
-
-    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
-        souls = &global_channel_souls;
-    else
-        souls = &channel_souls;
-
-    /* As in _channel_destroy. */
-    global_channel_revoke_gates(chp);
-    rcu_sched_synchronize();
-    channel_wait_matches(chp);
-    object_free(prp, souls, chp);
-
-    return EOK;
+    return channel_retire(prp, chp, chvec, chvec_lock, chid);
 }

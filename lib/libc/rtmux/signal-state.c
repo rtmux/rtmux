@@ -23,11 +23,12 @@
  * returns, deliver_one picks ONE registered waiter, the lowest tid that has not
  * already been chosen, and breaks its wait with
  * thread_ctl(RTMUX_TCTL_INTERRUPT), so the call returns EINTR. A handler with
- * SA_RESTART interrupts nothing: the call just keeps blocking. The mask is
- * process-wide, so a blocked signal never reaches deliver_one and interrupts
- * nobody; it does so when unblocked. Only threads already inside a wrapper when
- * the signal is delivered are eligible: a handler installed while a call is
- * already blocked does not interrupt it.
+ * SA_RESTART interrupts only a call that is never restarted (poll, and select
+ * without a mask, registered with __libc_wait_enter_any): any other call just
+ * keeps blocking. The mask is process-wide, so a blocked signal never reaches
+ * deliver_one and interrupts nobody; it does so when unblocked. Only threads
+ * already inside a wrapper when the signal is delivered are eligible: a handler
+ * installed while a call is already blocked does not interrupt it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -94,13 +95,18 @@ static struct {
 
     /* Interruptible-wait registry (see signal-state.h). `waiters` and
      * `wait_seq` are guarded by lock. `intr_armed` counts the handlers that can
-     * interrupt a blocked call (real handler, no SA_RESTART); it is written
-     * under lock and read lock-free by __libc_wait_enter so that I/O costs one
-     * atomic load while nothing could interrupt it.
+     * interrupt a blocked call (real handler, no SA_RESTART), and `catch_armed`
+     * the real handlers, which can interrupt a call that is never restarted;
+     * both are written under lock and read lock-free by the enter calls so that
+     * I/O costs one atomic load while nothing could interrupt it. `wait_any`
+     * counts the registrations in `waiters` made with __libc_wait_enter_any,
+     * guarded by lock: a handler with SA_RESTART interrupts only those.
      */
     libc_waiter_t *waiters;
     unsigned wait_seq;
+    int wait_any;
     int intr_armed;
+    int catch_armed;
 
     /* Job control. `stopped` is written only by the system thread (stop and
      * continue are both done there). While it is set the system thread keeps
@@ -255,37 +261,67 @@ static int signo_uncatchable(int signo)
 #define LIBC_INTR_RETRY_MAX 16
 #define LIBC_INTR_RETRY_NS 100000ULL
 
-/* Whether a handler installed with these flags can interrupt a blocked call. */
+/* Whether a handler is installed: it can interrupt a call that is never
+ * restarted.
+ */
+static int handler_catches(const struct sigaction *sa)
+{
+    return sa->sa_handler != SIG_DFL && sa->sa_handler != SIG_IGN;
+}
+
+/* Whether a handler installed with these flags can interrupt any blocked call.
+ */
 static int handler_interrupts(const struct sigaction *sa)
 {
-    return sa->sa_handler != SIG_DFL && sa->sa_handler != SIG_IGN &&
-           !(sa->sa_flags & SA_RESTART);
+    return handler_catches(sa) && !(sa->sa_flags & SA_RESTART);
 }
 
-/* Recompute intr_armed from the table. Caller holds state.lock. */
+/* Recompute intr_armed and catch_armed from the table. Caller holds state.lock.
+ */
 static void intr_rearm(void)
 {
-    int i, n = 0;
+    int i, n = 0, c = 0;
 
-    for (i = 1; i <= LIBC_NSIG; i++)
+    for (i = 1; i <= LIBC_NSIG; i++) {
         n += handler_interrupts(&state.handlers[i]);
+        c += handler_catches(&state.handlers[i]);
+    }
     __atomic_store_n(&state.intr_armed, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&state.catch_armed, c, __ATOMIC_RELEASE);
 }
 
-/* Register the calling thread as interruptibly blocked (see signal-state.h). */
-void __libc_wait_enter(libc_waiter_t *w)
+/* Register the calling thread as interruptibly blocked, if a handler that can
+ * interrupt its call is installed: one that catches at all for a call any
+ * caught signal ends (any), else one without SA_RESTART.
+ */
+static void wait_register(libc_waiter_t *w, int any)
 {
     w->tid = 0;
-    if (!__atomic_load_n(&state.intr_armed, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(any ? &state.catch_armed : &state.intr_armed,
+                         __ATOMIC_ACQUIRE))
         return;
 
     w->hit = 0;
+    w->any = any;
     w->tid = (int) pthread_self();
     pthread_mutex_lock(&state.lock);
     w->seq = ++state.wait_seq;
     w->next = state.waiters;
     state.waiters = w;
+    state.wait_any += any;
     pthread_mutex_unlock(&state.lock);
+}
+
+/* Register the calling thread as interruptibly blocked (see signal-state.h). */
+void __libc_wait_enter(libc_waiter_t *w)
+{
+    wait_register(w, 0);
+}
+
+/* The same, for a call that any caught signal ends, SA_RESTART or not. */
+void __libc_wait_enter_any(libc_waiter_t *w)
+{
+    wait_register(w, 1);
 }
 
 /* Unregister; after this returns no delivery will touch w. */
@@ -303,6 +339,7 @@ void __libc_wait_exit(libc_waiter_t *w)
     for (pp = &state.waiters; *pp; pp = &(*pp)->next) {
         if (*pp == w) {
             *pp = w->next;
+            state.wait_any -= w->any;
             break;
         }
     }
@@ -325,10 +362,12 @@ void __libc_wait_purge(int tid)
         return;
     pthread_mutex_lock(&state.lock);
     for (pp = &state.waiters; *pp;) {
-        if ((*pp)->tid == tid)
+        if ((*pp)->tid == tid) {
+            state.wait_any -= (*pp)->any;
             *pp = (*pp)->next;
-        else
+        } else {
             pp = &(*pp)->next;
+        }
     }
     pthread_mutex_unlock(&state.lock);
 }
@@ -353,8 +392,9 @@ static void signal_nap(uint64_t ns)
                              &ns, NULL);
 }
 
-/* After a handler without SA_RESTART ran: break the lowest-tid registered
- * waiter out of its blocked call with EINTR. One waiter per signal. Caller
+/* After a handler ran: break the lowest-tid registered waiter out of its
+ * blocked call with EINTR, among those registered with __libc_wait_enter_any
+ * only when the handler has SA_RESTART (restart). One waiter per signal. Caller
  * holds state.lock; it is dropped only for the retry pauses and is held on
  * return.
  *
@@ -363,14 +403,14 @@ static void signal_nap(uint64_t ns)
  * can never land after it left the wrapped call and blocked somewhere that does
  * not expect EINTR. thread_ctl never blocks, so holding the lock is bounded.
  */
-static void interrupt_one_waiter(void)
+static void interrupt_one_waiter(int restart)
 {
     libc_waiter_t *p, *w = NULL;
     unsigned seq;
     int tid, i;
 
     for (p = state.waiters; p; p = p->next)
-        if (!p->hit && (!w || p->tid < w->tid))
+        if (!p->hit && (p->any || !restart) && (!w || p->tid < w->tid))
             w = p;
     if (!w)
         return;
@@ -686,8 +726,12 @@ static int deliver_one(int signo)
      */
     state.mask = saved_mask;
     state.delivered++;
-    if (handler_interrupts(&sa))
-        interrupt_one_waiter();
+
+    /* A handler with SA_RESTART interrupts only a call registered with
+     * __libc_wait_enter_any: with none registered there is no list to walk.
+     */
+    if (handler_catches(&sa) && (!(sa.sa_flags & SA_RESTART) || state.wait_any))
+        interrupt_one_waiter(!!(sa.sa_flags & SA_RESTART));
     pthread_cond_signal(&state.wait);
     if (state.pselect_coid != -1)
         (void) msg_send_notification(state.pselect_coid, -1,

@@ -191,7 +191,6 @@ unsigned cpu_start_others(uintptr_t start)
 
 #ifdef CONFIG_MONITORING_KTHREAD
     if (monitor_hart_id != ~0U) {
-        extern void _monitor_start(void);
         uintptr_t mstart = (uintptr_t) _monitor_start;
         if (CPU_VADDR_IN_RANGE(mstart))
             mstart = CPU_V2P(mstart);
@@ -446,10 +445,7 @@ void cpu_idle(unsigned cpu)
     __atomic_store_n(&pcpu_array[cpu].pc_alive, true, __ATOMIC_RELEASE);
 
     /* Sets or clears SIE.SEIE by whether a PLIC exists. */
-    {
-        extern void plic_inithart(void);
-        plic_inithart();
-    }
+    plic_inithart();
 
     /* Global interrupts stay off (sstatus.SIE=0) except around wfi: taking a
      * trap while setting up here re-enters on the same kernel stack.

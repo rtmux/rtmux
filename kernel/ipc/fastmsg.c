@@ -16,9 +16,6 @@
  * blocking and map-and-copy in one pass.
  */
 
-#ifndef __inline_xfer_memcpy
-#define __inline_xfer_memcpy(a, b, c) memcpy(a, b, c)
-#endif
 
 #ifndef NO_INLINE_BLOCKANDREADY
 #if CONFIG_PROCESSORS_MAX <= 1
@@ -2052,17 +2049,24 @@ static int sendv_body(thread_t *act,
         }
         sender->args.ms.srcmsglen = (uint32_t) len;
 
+        /* The boundary check does not say the bytes are mapped: copy through
+         * xfer, which turns a fault into EFAULT instead of a kernel fault.
+         */
         if (len <= sizeof(sender->args.msbuff.buff)) {
-            (void) __inline_xfer_memcpy(
-                sender->args.msbuff.buff, (char *) base,
-                sender->args.msbuff.msglen = (uint32_t) len);
+            if (xfer_memcpy(sender->args.msbuff.buff, (char *) base,
+                            sender->args.msbuff.msglen = (uint32_t) len))
+                return EFAULT;
             th_flags = RTMUX_FLG_THR_BUFF_MSG;
         }
     } else if (kap->sparts == 1) {
         uintptr_t base, last, len;
+        iov_t v;
 
-        base = (uintptr_t) GETIOVBASE(kap->smsg);
-        len = GETIOVLEN(kap->smsg);
+        /* The iov entry is user memory too: snapshot it through xfer. */
+        if (xfer_memcpy(&v, kap->smsg, sizeof(v)))
+            return EFAULT;
+        base = (uintptr_t) GETIOVBASE(&v);
+        len = GETIOVLEN(&v);
         last = base + len - 1;
         if (((base > last) ||
              !WITHIN_BOUNDARY(base, last, sender->process->boundary_addr)) &&
@@ -2071,9 +2075,9 @@ static int sendv_body(thread_t *act,
         }
         sender->args.ms.srcmsglen = (uint32_t) len;
         if (len <= sizeof(sender->args.msbuff.buff)) {
-            (void) __inline_xfer_memcpy(
-                sender->args.msbuff.buff, (char *) base,
-                sender->args.ms.msglen = (uint32_t) len);
+            if (xfer_memcpy(sender->args.msbuff.buff, (char *) base,
+                            sender->args.ms.msglen = (uint32_t) len))
+                return EFAULT;
             th_flags = RTMUX_FLG_THR_BUFF_MSG;
         }
     } else {
@@ -2223,7 +2227,9 @@ static int sendv_body(thread_t *act,
             }
             atomic_or(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
 
-            /* kap is in the original address space: do not use it from here. */
+            /* The receiver's space is current: kap itself is a kernel copy, but
+             * its user pointers (smsg) no longer reach the sender's memory.
+             */
         }
 
 
@@ -3410,9 +3416,18 @@ static int msg_replyv_body(thread_t *act,
             }
         } else if (kap->sparts == 1) {
             uintptr_t base, last, len;
+            iov_t v;
 
-            base = (uintptr_t) GETIOVBASE(kap->smsg);
-            len = GETIOVLEN(kap->smsg);
+            /* A fault-recovering read still succeeds on a mapped kernel
+             * address: the entry must lie in the caller's space first.
+             */
+            if (!fastmsg_iov_array_ok(kap->smsg, 1, act->process) ||
+                xfer_memcpy(&v, kap->smsg, sizeof(v))) {
+                xferstat = XFER_SRC_FAULT;
+                goto xfer_err;
+            }
+            base = (uintptr_t) GETIOVBASE(&v);
+            len = GETIOVLEN(&v);
             last = base + len - 1;
             if (((base > last) ||
                  !WITHIN_BOUNDARY(base, last, act->process->boundary_addr)) &&

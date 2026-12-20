@@ -18,16 +18,22 @@
 
 #include <paging.h>
 
+/* PA_TO_VA / VA_TO_PA, the kernel's direct map, PTE_PPN_MASK and PTE_PA_LIMIT
+ * come from <cpu-paging.h>.
+ */
+#include <cpu-paging.h>
+
 /* Physical address range accessible to the system. Sv39 supports 56-bit
- * physical addresses (44-bit PPN + 12-bit offset). On RISC-V there is no DMA
- * zone or HIGHMEM — the kernel direct-maps all of physical RAM, so system
- * allocations can come from anywhere.
+ * physical addresses (44-bit PPN + 12-bit offset), up to the kernel's
+ * PTE_PA_LIMIT. On RISC-V there is no DMA zone or HIGHMEM — the kernel
+ * direct-maps all of physical RAM, so system allocations can come from
+ * anywhere.
  *
  * Set to 56-bit max so the physical allocator sees all installed RAM (e.g. 16
  * GB on SiFive Unmatched, PA 0x80000000–0x47fffffff).
  */
 #define CPU_SYSTEM_PADDR_START 0
-#define CPU_SYSTEM_PADDR_END ((1UL << 56) - 1)
+#define CPU_SYSTEM_PADDR_END (PTE_PA_LIMIT - 1)
 
 /* RISC-V can map any physical address */
 #define CPU_SYSTEM_PADDR_MUST 0
@@ -43,8 +49,8 @@
 #define CPU_SHMEM_VADDR_START 0x20000000UL
 
 /* 1-to-1 mapping: RISC-V uses the kernel's direct-map region (upper half of
- * Sv39 space), established at boot via the kernel page tables. For now,
- * temp_map always goes through explicit page-table mappings.
+ * Sv39 space), established at boot via the kernel page tables. pte_temp_map
+ * (riscv/pte-temp-map.c) always reaches pages through it.
  */
 #define CPU_1TO1_IS_VADDR(v) ((uintptr_t) (v) >= KERNEL_VIRT_BASE)
 #define CPU_1TO1_IS_PADDR(p) 1
@@ -82,11 +88,6 @@ typedef struct {
 #define RISCV_PTE_BITS 3    /* 8 bytes per PTE = 2^3 */
 #define RISCV_VPN_BITS 9    /* 512 entries per page table */
 #define RISCV_PAGE_LEVELS 3 /* Sv39: 3 levels */
-
-/* PA_TO_VA / VA_TO_PA, the kernel's direct map, and PTE_PPN_MASK come from
- * <cpu-paging.h>.
- */
-#include <cpu-paging.h>
 
 extern void pgtbl_init(void);
 

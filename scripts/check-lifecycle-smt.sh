@@ -27,10 +27,7 @@ set -eu
 . "$(dirname "$0")/gate-cert-lib.sh"
 cert_begin
 
-if ! command -v z3 >/dev/null 2>&1; then
-    echo "lifecycle SMT: z3 not found (apt-get install z3)" >&2
-    exit 1
-fi
+gate_need "lifecycle SMT" z3
 
 MODEL=tests/smt/lifecycle.smt2
 PLANTED=tests/smt/lifecycle-planted.smt2
@@ -38,7 +35,6 @@ WANT_SAT=13
 WANT_UNSAT=11
 WANT_PLANTED=9
 
-count() { printf '%s\n' "$1" | grep -c "^$2\$" || true; }
 shared() { sed -n '/^;; BEGIN-SHARED$/,/^;; END-SHARED$/p' "$1"; }
 
 if [ -z "$(shared "$MODEL")" ] || [ "$(shared "$MODEL")" != "$(shared "$PLANTED")" ]; then
@@ -46,25 +42,9 @@ if [ -z "$(shared "$MODEL")" ] || [ "$(shared "$MODEL")" != "$(shared "$PLANTED"
     exit 1
 fi
 
-out=$(z3 "$MODEL")
-printf '%s\n' "$out"
-if [ "$(count "$out" unknown)" -ne 0 ] ||
-   [ "$(count "$out" sat)" -ne "$WANT_SAT" ] ||
-   [ "$(count "$out" unsat)" -ne "$WANT_UNSAT" ]; then
-    echo "lifecycle SMT: model did not verify (expected $WANT_SAT sat +" \
-         "$WANT_UNSAT unsat, no unknown)" >&2
-    exit 1
-fi
-cert_assert "$MODEL: $(count "$out" sat) sat, $(count "$out" unsat) unsat, $(count "$out" unknown) unknown"
-
-pout=$(z3 "$PLANTED")
-if [ "$(count "$pout" sat)" -ne "$WANT_PLANTED" ] || [ "$(count "$pout" unsat)" -ne 0 ] ||
-   [ "$(count "$pout" unknown)" -ne 0 ]; then
-    echo "lifecycle SMT: planted-bug model did not go all-sat; an invariant check is vacuous" >&2
-    printf '%s\n' "$pout"
-    exit 1
-fi
-cert_assert "$PLANTED: $(count "$pout" sat) sat, $(count "$pout" unsat) unsat"
+smt_model "lifecycle SMT" "$MODEL" "$WANT_SAT" "$WANT_UNSAT"
+out=$smt_out
+smt_planted "lifecycle SMT" "$PLANTED" "$WANT_PLANTED"
 
 # In-place mutations of the real model: each edits one operation, and the
 # clean unsat must then turn sat.
@@ -84,7 +64,7 @@ mutate() { # name sed-expression
         echo "lifecycle SMT: mutation '$1' was not detected by any invariant" >&2
         exit 1
     fi
-    cert_assert "mutation $1: verdicts changed ($(count "$mout" sat) sat, $(count "$mout" unsat) unsat)"
+    cert_assert "mutation $1: verdicts changed ($(smt_count "$mout" sat) sat, $(smt_count "$mout" unsat) unsat)"
     nmut=$((nmut + 1))
 }
 mutate reap-skips-channel-sweep 's/(and (= (st p) 1) (= (nchan p) 0)/(and (= (st p) 1)/'

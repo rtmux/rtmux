@@ -30,6 +30,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/poll.h>
 #include <sys/wait.h>
 #include <sys/states.h>
 #include <sys/rtmux-core.h>
@@ -364,13 +365,6 @@ static void kill_sem_drop(const char *tag, int idx)
     (void) sem_unlink(name);
 }
 
-static void nap(void)
-{
-    struct timespec ts = {.tv_nsec = 10000000L};
-
-    (void) nanosleep(&ts, NULL);
-}
-
 static pid_t kill_spawn(int idx, int uid, int pgid);
 
 /* Victim: --kill-child idx uid pgid. pgid < 0 keeps the inherited group, 0
@@ -419,7 +413,7 @@ static int kill_victim(int idx, uid_t uid, pid_t pgid)
             (void) kill(0, SIGUSR2);
         if (sem_trywait(stop) == 0)
             break;
-        nap();
+        sleep_ms(10);
     }
     if (pgid == -2) {
         /* The members must each have run two SIGUSR1 and one SIGUSR2 too. */
@@ -475,6 +469,7 @@ static int si_prio_child(void);
 static int eintr_remote_child(void);
 static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
+static int wait_many_child(void);
 
 int kill_child(int argc, char **argv)
 {
@@ -502,6 +497,8 @@ int kill_child(int argc, char **argv)
         return eintr_one_child(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "--kill-eintr"))
         return eintr_remote_child();
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-many"))
+        return wait_many_child();
     if (argc >= 3 && !strcmp(argv[1], "--kill-jc"))
         return jc_child(argc, argv);
     if (argc == 5 && !strcmp(argv[1], "--kill-child"))
@@ -621,7 +618,7 @@ static pid_t jc_wait(pid_t pid, int *st, int opts, int ms)
             r = 0; /* an interrupted poll spends its turn of the budget */
         if (r != 0)
             return r;
-        nap();
+        sleep_ms(10);
     }
     return 0;
 }
@@ -673,7 +670,7 @@ static int jc_spin(const char *mode)
         (void) sem_post(tick);
         if (sem_trywait(stop) == 0)
             break;
-        nap();
+        sleep_ms(10);
     }
     return 10 * (int) jc_cont + (int) jc_tstp;
 }
@@ -687,7 +684,7 @@ static int jc_tty_open(void)
 static int jc_await_cont(void)
 {
     for (int n = 0; n < JC_WAIT_MS / 10 && !jc_cont; n++)
-        nap();
+        sleep_ms(10);
     return jc_cont ? 0 : 1;
 }
 
@@ -917,8 +914,8 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
         test_fail(name, "tick semaphore");
         goto out;
     }
-    nap();
-    nap();
+    sleep_ms(10);
+    sleep_ms(10);
     check(jc_ticks(tick) > 0, "jobctl child runs", "the child must tick");
 
     check(kill(pid, signo) == 0, "jobctl stop signal", "kill must succeed");
@@ -936,7 +933,7 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
           name, "waitpid(WUNTRACED) must report the stop signal");
     (void) jc_ticks(tick);
     for (int i = 0; i < 10; i++)
-        nap();
+        sleep_ms(10);
     ticks = jc_ticks(tick);
     check(ticks == 0, "jobctl stopped child runs nothing",
           "a stopped process must not execute");
@@ -949,7 +946,7 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
           "jobctl continue reported",
           "waitpid(WCONTINUED) must report the continue");
     for (int i = 0; i < 20 && !(ticks = jc_ticks(tick)); i++)
-        nap();
+        sleep_ms(10);
     check(ticks > 0, "jobctl continued child runs again",
           "a continued process must execute");
 
@@ -1264,7 +1261,7 @@ static void test_jobctl_authority(void)
     /* None of that may have stopped the child. */
     (void) jc_ticks(tick);
     for (int i = 0; i < 5; i++)
-        nap();
+        sleep_ms(10);
     ticks = jc_ticks(tick);
     check(ticks > 0 && jc_wait(pid, &st, WUNTRACED, 50) == 0,
           "jobctl refused requests left the child running",
@@ -1396,7 +1393,7 @@ static int si_install(void)
 static void si_wait(int hits)
 {
     for (int i = 0; i < 500 && si_hits < hits; i++)
-        nap();
+        sleep_ms(10);
 }
 
 /* Child fixtures. --kill-sigsender pid: signal pid once and exit.
@@ -1538,7 +1535,9 @@ enum eintr_kind {
     EK_SLEEP,
     EK_SEM,
     EK_COND,
-    EK_WAITPID
+    EK_WAITPID,
+    EK_POLL,
+    EK_POLL_SLEEP /* poll with no descriptor: a plain timed wait */
 };
 
 static struct {
@@ -1555,6 +1554,7 @@ static struct {
     volatile long rem_ns; /* nanosleep remainder, -1 when not reported */
     volatile unsigned sleep_rem;
     volatile char byte;
+    int poll_ms; /* EK_POLL and EK_POLL_SLEEP timeout */
 } ej;
 
 static volatile sig_atomic_t eintr_hits;
@@ -1617,6 +1617,15 @@ static void *eintr_worker(void *arg)
     case EK_WAITPID:
         ej.ret = waitpid(ej.child, NULL, 0);
         break;
+    case EK_POLL: {
+        struct pollfd pfd = {.fd = ej.fds[0], .events = POLLIN};
+
+        ej.ret = poll(&pfd, 1, ej.poll_ms);
+        break;
+    }
+    case EK_POLL_SLEEP:
+        ej.ret = poll(NULL, 0, ej.poll_ms);
+        break;
     }
     ej.err = errno;
     __atomic_store_n(&ej.done, 1, __ATOMIC_RELEASE);
@@ -1627,11 +1636,36 @@ static int eintr_wait_done(int ms)
 {
     for (int i = 0; i < ms / 10 && !__atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
          i++)
-        nap();
+        sleep_ms(10);
     return __atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
 }
 
-/* Start a worker of the given kind and wait until it is blocked in the call. */
+/* The state a worker of the given kind blocks in: a pipe read and waitpid wait
+ * for a server's reply, the others in the kernel's own wait.
+ */
+static int eintr_state(int kind)
+{
+    switch (kind) {
+    case EK_NANOSLEEP:
+    case EK_SLEEP:
+    case EK_POLL_SLEEP:
+        return STATE_NANOSLEEP;
+    case EK_SEM:
+        return STATE_SEM;
+    case EK_COND:
+        return STATE_CONDVAR;
+    case EK_POLL:
+        return STATE_RECEIVE;
+    default:
+        return STATE_REPLY;
+    }
+}
+
+/* Start a worker of the given kind and wait until it is blocked in the call.
+ * A fixed pause used to stand in for that wait, and a worker a loaded host held
+ * off longer took the signal before it blocked: the handler ran, nothing was
+ * interrupted, and the worker then blocked for good.
+ */
 static pthread_t eintr_start(int kind)
 {
     pthread_t t;
@@ -1647,9 +1681,10 @@ static pthread_t eintr_start(int kind)
     if (pthread_create(&t, NULL, eintr_worker, NULL) != 0)
         return 0;
     for (int i = 0; i < 100 && !ej.started; i++)
-        nap();
-    for (int i = 0; i < 10; i++)
-        nap(); /* 100 ms: let it reach the kernel wait */
+        sleep_ms(10);
+    if (!test_thread_blocked(t, eintr_state(kind)))
+        printf("eintr fixture: worker of kind %d not seen blocked in state %d\n",
+               kind, eintr_state(kind));
     return t;
 }
 
@@ -1752,6 +1787,49 @@ static void test_eintr_cond_wait(void)
     eintr_uninstall();
 }
 
+/* A plain poll() waits on a private channel for readiness pulses: a caught
+ * signal must still end it with EINTR, with no timeout and with one, and so
+ * must it end a poll with no descriptor, which is a plain timed wait. poll is
+ * never restarted, so a handler with SA_RESTART ends either.
+ */
+static void test_eintr_poll(void)
+{
+    static const struct {
+        int kind, timeout;
+    } legs[] = {{EK_POLL, -1}, {EK_POLL, 30000}, {EK_POLL_SLEEP, 30000}};
+    static const int flags[] = {0, SA_RESTART};
+    pthread_t t;
+
+    for (unsigned f = 0; f < sizeof flags / sizeof flags[0]; f++) {
+        for (unsigned i = 0; i < sizeof legs / sizeof legs[0]; i++) {
+            const char *restart = flags[f] ? " under SA_RESTART" : "";
+            char name[96];
+
+            eintr_reset_pipe();
+            eintr_install(flags[f]);
+            ej.poll_ms = legs[i].timeout;
+            t = eintr_start(legs[i].kind);
+            (void) kill(getpid(), SIGUSR1);
+            if (legs[i].kind == EK_POLL_SLEEP)
+                snprintf(name, sizeof name,
+                         "eintr_poll: poll with no descriptor%s returns EINTR",
+                         restart);
+            else
+                snprintf(name, sizeof name,
+                         "eintr_poll: poll(timeout %d)%s returns EINTR",
+                         legs[i].timeout, restart);
+            check(eintr_wait_done(2000) && ej.ret == -1 && ej.err == EINTR,
+                  name, "not interrupted");
+            if (!ej.done)
+                (void) write(ej.fds[1], "x", 1);
+            if (t)
+                pthread_join(t, NULL);
+            eintr_uninstall();
+            eintr_close_pipe();
+        }
+    }
+}
+
 /* SA_RESTART: the handler runs but the read keeps blocking and later gets data.
  */
 static void test_restart_read(void)
@@ -1763,7 +1841,7 @@ static void test_restart_read(void)
     t = eintr_start(EK_READ);
     (void) kill(getpid(), SIGUSR1);
     for (int i = 0; i < 20 && eintr_hits == 0; i++)
-        nap();
+        sleep_ms(10);
     check(eintr_hits == 1 && !ej.done,
           "restart_read: SA_RESTART handler ran and read() kept blocking",
           "read() returned early");
@@ -1792,7 +1870,7 @@ static void test_eintr_masked_thread(void)
     t = eintr_start(EK_READ);
     (void) kill(getpid(), SIGUSR1);
     for (int i = 0; i < 10; i++)
-        nap();
+        sleep_ms(10);
     check(!ej.done && eintr_hits == 0,
           "eintr_masked_thread: a blocked signal does not interrupt the waiter",
           "waiter was interrupted while the signal was blocked");
@@ -1829,7 +1907,7 @@ static int one_wait_done(int i)
 {
     for (int n = 0;
          n < 200 && !__atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE); n++)
-        nap();
+        sleep_ms(10);
     return __atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE);
 }
 
@@ -1878,7 +1956,7 @@ static int eintr_one_child(int report_fd)
         for (int n = 0;
              n < 200 && !__atomic_load_n(&one_entered[i], __ATOMIC_ACQUIRE);
              n++)
-            nap();
+            sleep_ms(10);
         /* After the marker the worker's only request is read's registered
          * _IO_READ. The empty pipe holds that reply until signal or cleanup.
          */
@@ -2019,6 +2097,196 @@ static void test_eintr_waitpid(void)
     kill_cleanup(7, 7);
 }
 
+/* waitpid() whose thread is destroyed while it waits: the destroy sends
+ * roottask no unblock, so the waiter stays queued. When the child is killed,
+ * that dead waiter must not take its status; the child stays a zombie for the
+ * next waitpid.
+ */
+static void *waitpid_parked(void *arg)
+{
+    int st;
+
+    (void) waitpid(*(pid_t *) arg, &st, 0);
+    return NULL;
+}
+
+static void test_waitpid_destroyed_waiter(void)
+{
+    static const char name[] = "waitpid: a destroyed waiter leaves the status";
+    char *argv[] = {"sleep", "30", NULL};
+    pthread_t t;
+    pid_t child;
+    void *ret;
+    int st = -1;
+
+    if (posix_spawn(&child, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "spawn /bin/sleep failed");
+        return;
+    }
+    if (pthread_create(&t, NULL, waitpid_parked, &child) != 0) {
+        test_fail(name, "pthread_create failed");
+        (void) kill(child, SIGKILL);
+        (void) test_waitpid(child, &st);
+        return;
+    }
+    if (!test_thread_blocked(t, STATE_REPLY) ||
+        thread_destroy_r((int) t, -1, NULL) != EOK) {
+        test_fail(name, "the waiter did not block or could not be destroyed");
+        (void) kill(child, SIGKILL);
+        (void) pthread_join(t, &ret);
+        (void) test_waitpid(child, &st);
+        return;
+    }
+    /* The child ends only now, after the destroy: a short sleep could end
+     * first on a loaded host, and the waiter take the status while alive. */
+    (void) pthread_join(t, &ret);
+    (void) kill(child, SIGKILL);
+    check(test_waitpid_ms(child, &st, 5000) && WIFSIGNALED(st) &&
+              WTERMSIG(st) == SIGKILL,
+          name, "the child's status was lost");
+}
+
+/* Every waitpid of a process reaches roottask on its one connection, which
+ * holds one unblock binding for all its waiters. A second waiter's bind finds
+ * that binding in place, and so does every waiter after a destroyed one, which
+ * leaves it behind (run after test_waitpid_destroyed_waiter). Each must still
+ * block, and a signal must still interrupt it: one signal takes one waiter, so
+ * two signals take both.
+ */
+static pid_t shared_child[2];
+static int shared_ret[2], shared_err[2], shared_done[2];
+
+static void *waitpid_shared(void *arg)
+{
+    long i = (long) arg;
+
+    errno = 0;
+    shared_ret[i] = (int) waitpid(shared_child[i], NULL, 0);
+    shared_err[i] = errno;
+    __atomic_store_n(&shared_done[i], 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int shared_done_count(int want)
+{
+    int n = 0;
+
+    for (int t = 0; t < 200; t++) {
+        n = __atomic_load_n(&shared_done[0], __ATOMIC_ACQUIRE) +
+            __atomic_load_n(&shared_done[1], __ATOMIC_ACQUIRE);
+        if (n >= want)
+            break;
+        sleep_ms(10);
+    }
+    return n;
+}
+
+static void test_waitpid_shared_binding(void)
+{
+    static const char name[] =
+        "waitpid: waiters sharing a binding are each interrupted";
+    char *argv[] = {"sleep", "30", NULL};
+    pthread_t t[2];
+    int spawned[2] = {0, 0}, created[2] = {0, 0}, ok = 1, st;
+
+    eintr_install(0);
+    for (long i = 0; i < 2 && ok; i++) {
+        shared_done[i] = shared_ret[i] = shared_err[i] = 0;
+        spawned[i] = posix_spawn(&shared_child[i], "/bin/sleep", NULL, NULL,
+                                 argv, NULL) == 0;
+        created[i] = spawned[i] &&
+                     pthread_create(&t[i], NULL, waitpid_shared, (void *) i) == 0;
+        ok = created[i] && test_thread_blocked(t[i], STATE_REPLY);
+    }
+    if (!ok) {
+        test_fail(name, "the waiters did not block");
+    } else {
+        (void) kill(getpid(), SIGUSR1);
+        int first = shared_done_count(1);
+        (void) kill(getpid(), SIGUSR1);
+        int both = shared_done_count(2);
+
+        check(first == 1 && both == 2 && eintr_hits == 2 &&
+                  shared_ret[0] == -1 && shared_err[0] == EINTR &&
+                  shared_ret[1] == -1 && shared_err[1] == EINTR,
+              name, "a waiter was not interrupted");
+    }
+    /* A waiter left blocked returns once its child is killed. */
+    for (int i = 0; i < 2; i++) {
+        if (!spawned[i])
+            continue;
+        (void) kill(shared_child[i], SIGKILL);
+        if (created[i])
+            pthread_join(t[i], NULL);
+        (void) test_waitpid_ms(shared_child[i], &st, 5000);
+    }
+    eintr_uninstall();
+}
+
+/* More children than roottask's first snapshot of them holds (256). The newest
+ * child heads the list, so the first one spawned is the one a short snapshot
+ * leaves out: waiting for it must still find it, not fail ECHILD. Run in a
+ * child of its own, so its 257 children and their reaping are its alone.
+ */
+#define WAIT_MANY 257
+
+static int wait_many_child(void)
+{
+    static pid_t kids[WAIT_MANY];
+    char *argv[] = {"true", NULL};
+    int n, st, rc = 0;
+
+    for (n = 0; n < WAIT_MANY; n++)
+        if (posix_spawn(&kids[n], "/bin/true", NULL, NULL, argv, NULL) != 0)
+            break;
+    if (n < WAIT_MANY)
+        rc = 99; /* the guest cannot hold that many processes: no test */
+    else if (waitpid(kids[0], &st, 0) != kids[0] || !WIFEXITED(st) ||
+             WEXITSTATUS(st) != 0)
+        rc = 101; /* the oldest child was not found */
+    for (int i = rc ? 0 : 1; i < n; i++)
+        if (waitpid(kids[i], &st, 0) != kids[i] && !rc)
+            rc = 102;
+    if (!rc && (waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD))
+        rc = 103; /* a child left over */
+    return rc;
+}
+
+static void test_wait_many_children(void)
+{
+    static const char name[] =
+        "waitpid: the oldest of more than 256 children is found";
+    char *argv[] = {"syscall_testing", "--kill-wait-many", NULL};
+    char why[64];
+    pid_t child;
+    int st = -1;
+
+    /* Its 257 children, alive at once, would read as some 200 leaked
+     * processes in a soak lap's census (proc.count, docs/kstats.md).
+     */
+    if (test_in_laps) {
+        test_skip(name, "not inside a lap run: its children would read as a leak");
+        return;
+    }
+    if (posix_spawn(&child, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
+        0) {
+        test_fail(name, "spawn failed");
+        return;
+    }
+    if (!test_waitpid_ms(child, &st, 120000)) {
+        (void) kill(child, SIGKILL);
+        (void) test_waitpid_ms(child, &st, 5000);
+        test_fail(name, "the child did not finish");
+        return;
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 99) {
+        test_skip(name, "the guest cannot hold 257 live children");
+        return;
+    }
+    snprintf(why, sizeof why, "child status 0x%x (100+ = step)", (unsigned) st);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
+}
+
 /* Cross-process: the child's handler runs on its system thread (the signal
  * arrives as a notification), and its blocked reader must still get EINTR.
  */
@@ -2043,11 +2311,16 @@ static int eintr_remote_child(void)
     eintr_install(0);
     if (pthread_create(&t, NULL, eintr_remote_reader, NULL) != 0)
         return 101;
-    for (int i = 0; i < 100000; i++)
-        sched_yield(); /* let the reader reach read() */
+    /* The parent signals once ready is posted, so the reader must be parked in
+     * read() first; a run of yields did not ensure that on a loaded host. This
+     * wait is over before the signal can come, so the main thread's sleeps
+     * here cannot take the interrupt.
+     */
+    if (!test_thread_blocked(t, STATE_REPLY))
+        return 104;
     (void) sem_post(ready);
 
-    /* Spin, not nap(): a sleeping main thread would itself be a registered
+    /* Spin, not sleep_ms(): a sleeping main thread would itself be a registered
      * waiter with a lower tid than the reader, and take the interrupt.
      */
     for (int i = 0; i < 5000000 && !__atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
@@ -2072,7 +2345,7 @@ static void test_eintr_remote(void)
         kill_sem_drop("eready", 0);
         return;
     }
-    nap();
+    sleep_ms(10);
     (void) kill(child, SIGUSR1);
     (void) waitpid(child, &status, 0);
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -2103,6 +2376,7 @@ static void test_eintr_ctl_negative(void)
 {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_t t;
+    int blocked;
 
     errno = 0;
     check(thread_ctl(RTMUX_TCTL_INTERRUPT, (void *) 0L) == -1 && errno == EINVAL,
@@ -2121,13 +2395,14 @@ static void test_eintr_ctl_negative(void)
     ej.done = 0;
     pthread_mutex_lock(&m);
     pthread_create(&t, NULL, eintr_mutex_waiter, &m);
-    for (int i = 0; i < 10; i++)
-        nap();
+    /* The refusal is only shown on a thread already in its mutex wait: a
+     * fixed pause let a loaded host try it on one that had not got there. */
+    blocked = test_thread_blocked(t, STATE_MUTEX);
     errno = 0;
-    check(thread_ctl(RTMUX_TCTL_INTERRUPT, (void *) (long) t) == -1 &&
+    check(blocked && thread_ctl(RTMUX_TCTL_INTERRUPT, (void *) (long) t) == -1 &&
               errno == EAGAIN && !ej.done,
           "eintr_ctl: a mutex wait is never interrupted (EAGAIN)",
-          "mutex waiter was disturbed");
+          blocked ? "mutex waiter was disturbed" : "the waiter never blocked on the mutex");
     pthread_mutex_unlock(&m);
     pthread_join(t, NULL);
 }
@@ -2183,6 +2458,7 @@ static void test_eintr_stress(void)
 static void test_eintr_cancel_purge(void)
 {
     pthread_t a, b;
+    int blocked;
 
     eintr_reset_pipe();
     eintr_install(0);
@@ -2190,12 +2466,14 @@ static void test_eintr_cancel_purge(void)
     ej.done = 0;
     ej.started = 0;
     pthread_create(&a, NULL, eintr_worker, NULL);
-    for (int i = 0; i < 10; i++)
-        nap();
+    /* Cancelled before it blocked, the reader would never have registered a
+     * waiter record, and the purge below would go untested. */
+    blocked = test_thread_blocked(a, STATE_REPLY);
     (void) pthread_cancel(a);
     pthread_join(a, NULL);
-    check(!ej.done, "eintr_cancel_purge: cancelled reader never returned",
-          "reader completed instead of being cancelled");
+    check(blocked && !ej.done, "eintr_cancel_purge: cancelled reader never returned",
+          blocked ? "reader completed instead of being cancelled"
+                  : "the reader never blocked in read()");
 
     b = eintr_start(EK_READ);
     (void) kill(getpid(), SIGUSR1);
@@ -2216,6 +2494,7 @@ static void test_eintr(void)
     test_eintr_nanosleep();
     test_eintr_sem_wait();
     test_eintr_cond_wait();
+    test_eintr_poll();
     test_restart_read();
     test_eintr_masked_thread();
     test_eintr_one_waiter();
@@ -2282,5 +2561,8 @@ void test_signals(void)
     test_si_pid_large();
     test_sigthread_prio_stable();
     test_eintr();
+    test_waitpid_destroyed_waiter();
+    test_waitpid_shared_binding();
+    test_wait_many_children();
     test_jobctl();
 }

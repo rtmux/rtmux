@@ -18,6 +18,9 @@
 #include "pa-priv.h"
 #include "mm-xboundary.h"
 #include "log.h"
+#include "user-slice.h"
+#include <private/pa-pq-op.h>
+#include <private/priv-args.h>
 
 #define root_dbg(fmt, ...) LOGF_D(fmt, ##__VA_ARGS__)
 
@@ -28,12 +31,6 @@
 #define NON_HEAD_QUANTUM (0)
 #define IS_BACKQ(run) (run < NON_HEAD_QUANTUM)
 #define IS_HEADQ(run) (run > NON_HEAD_QUANTUM)
-
-#if !defined(NDEBUG)
-#define INLINE
-#else /* NDEBUG */
-#define INLINE __inline__
-#endif /* NDEBUG */
 
 /* Bits preserved when a quantum is freed */
 #define PAQ_FLAG_PRESERVE_BITS (PAQ_FLAG_INIT_REQUIRED | PAQ_FLAG_COLOUR_MASK)
@@ -50,6 +47,9 @@ struct sysram_list {
 
 struct block_head **blk_head;
 static unsigned blk_count; /* entries of blk_head[] before its NULL */
+/* Every quantum pa_init laid out: each block's, and the zero-size one. */
+static struct pa_quantum *quanta_base;
+static size_t quanta_count;
 static paddr_t sysram_end;
 paddr_t mem_free_size;
 memsize_t mem_reserved_size;
@@ -74,7 +74,6 @@ static const struct kdump_private kdump_private = {
     sizeof(paddr_t),
 };
 
-#define dump_all()
 #define verify_blk(a1)
 #define verify_all()
 
@@ -356,6 +355,8 @@ void pa_init(unsigned colors)
 
     quanta = early;
     ADVANCE_EARLY(num_quanta * sizeof(*quanta));
+    quanta_base = quanta;
+    quanta_count = num_quanta;
 
     blk = early;
     ADVANCE_EARLY(sl->count * sizeof(**blk_head));
@@ -1225,12 +1226,10 @@ static bool free_info_cursor_ok(struct block_head *bh,
                                 const struct pa_quantum *pq,
                                 unsigned freeq)
 {
-    uintptr_t off;
-
     if (freeq >= PA_FREE_QUEUES || pq == FREE_LIST_END(bh, freeq))
         return true;
-    off = (uintptr_t) pq - (uintptr_t) bh->quanta;
-    return off < bh->num_quanta * sizeof(*pq) && off % sizeof(*pq) == 0;
+    return pa_pq_in_array((uintptr_t) bh->quanta, bh->num_quanta, sizeof(*pq),
+                          (uintptr_t) pq);
 }
 
 /* One step of a walk over the free runs of block blk_head[ka.blk], under
@@ -1275,14 +1274,6 @@ void kext_pa_free_info(void *data)
 }
 
 /* Run pa_init once for roottask and hand back the values it caches. */
-struct kcall_args_pa_init {
-    unsigned colors;
-    paddr_t last_paddr_out;
-    struct pa_restrict *restrict_proc_out;
-    struct pa_restrict *restrict_user_out;
-    struct vaddr_range system_heap_vaddr_out;
-};
-
 void kext_pa_init(void *data)
 {
     struct kcall_args_pa_init *kap = data;
@@ -1294,22 +1285,40 @@ void kext_pa_init(void *data)
     kext_status(NULL, 0);
 }
 
-#include <private/pa-pq-op.h>
-
 /* Get or set one pa_quantum field for roottask, which cannot read the kernel
  * heap.
+ *
+ * pq comes from roottask: either a quantum of the kernel's array, used in
+ * place, or a fake quantum (pa_alloc_fake) in roottask's own heap, copied in
+ * and back through a user slice so that no other pointer is dereferenced.
  */
 void kext_pa_pq_op(void *data)
 {
     struct kcall_args_pa_pq_op *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
     struct pa_quantum *pq = kap->pq;
+    struct pa_quantum *user_pq = NULL;
+    struct pa_quantum_fake copy;
     uintptr_t result = 0;
+    size_t field = 0, field_len = 0; /* the member a set op wrote */
 
     if (!pq) {
         kap->result = 0;
         SETKSTATUS(act, EINVAL);
         return;
+    }
+    if (!pa_pq_in_array((uintptr_t) quanta_base, quanta_count, sizeof(*pq),
+                        (uintptr_t) pq)) {
+        size_t len =
+            kap->op == PA_PQ_GET_FAKE_PADDR ? sizeof(copy) : sizeof(copy.q);
+
+        if (user_slice_get(act, &copy, pq, len) != EOK) {
+            kap->result = 0;
+            SETKSTATUS(act, EFAULT);
+            return;
+        }
+        user_pq = pq;
+        pq = &copy.q;
     }
 
     switch (kap->op) {
@@ -1320,6 +1329,8 @@ void kext_pa_pq_op(void *data)
         unsigned old = pq->flags;
         pq->flags = (uint16_t) ((old & ~kap->clr) | kap->set);
         result = old;
+        field = offsetof(struct pa_quantum, flags);
+        field_len = sizeof(pq->flags);
         break;
     }
     case PA_PQ_GET_BLK:
@@ -1330,18 +1341,24 @@ void kext_pa_pq_op(void *data)
         break;
     case PA_PQ_SET_RUN:
         pq->run = (int32_t) kap->set;
+        field = offsetof(struct pa_quantum, run);
+        field_len = sizeof(pq->run);
         break;
     case PA_PQ_GET_INUSE_QPOS:
         result = pq->u.inuse.qpos;
         break;
     case PA_PQ_SET_INUSE_QPOS:
         pq->u.inuse.qpos = (uint32_t) kap->set;
+        field = offsetof(struct pa_quantum, u.inuse.qpos);
+        field_len = sizeof(pq->u.inuse.qpos);
         break;
     case PA_PQ_GET_INUSE_NEXT:
         result = (uintptr_t) pq->u.inuse.next;
         break;
     case PA_PQ_SET_INUSE_NEXT:
         pq->u.inuse.next = (struct pa_quantum *) kap->set;
+        field = offsetof(struct pa_quantum, u.inuse.next);
+        field_len = sizeof(pq->u.inuse.next);
         break;
     case PA_PQ_GET_FAKE_PADDR:
         if (pq->blk == PAQ_BLK_FAKE) {
@@ -1351,6 +1368,17 @@ void kext_pa_pq_op(void *data)
     default:
         kap->result = 0;
         SETKSTATUS(act, EINVAL);
+        return;
+    }
+
+    /* Write back only the member set, so a concurrent update of another member
+     * of the same fake quantum is not undone.
+     */
+    if (field_len && user_pq &&
+        user_slice_put(act, (char *) user_pq + field, (char *) pq + field,
+                       field_len) != EOK) {
+        kap->result = 0;
+        SETKSTATUS(act, EFAULT);
         return;
     }
     kap->result = result;
@@ -1380,12 +1408,6 @@ void kext_pa_start_background(void *data)
     kext_status(NULL, 0);
 }
 
-struct kcall_args_pa_free_paddr {
-    paddr_t p;
-    paddr_t s;
-    paddr_t resv_size;
-};
-
 void kext_pa_free_paddr(void *data)
 {
     struct kcall_args_pa_free_paddr *kap = data;
@@ -1412,20 +1434,6 @@ void kext_pa_sysram_overlap(void *data)
     kext_status(NULL, r);
 }
 
-struct kcall_args_pa_sizes {
-    memsize_t used;
-    memsize_t free_unreserved;
-    memsize_t reserved;
-    memsize_t total;
-    memsize_t largest_free_run;
-    unsigned flags; /* in: PA_SIZES_LARGEST_RUN to have largest_free_run */
-};
-_Static_assert(sizeof(memsize_t) == sizeof(uint64_t),
-               "physical-size query ABI requires 64-bit sizes");
-_Static_assert(offsetof(struct kcall_args_pa_sizes, largest_free_run) == 32 &&
-                   offsetof(struct kcall_args_pa_sizes, flags) == 40,
-               "physical-size query ABI layout changed");
-#define PA_SIZES_LARGEST_RUN 1U
 
 /* Bytes of the longest free run: the largest contiguous allocation that can
  * succeed now. The walk is under pa_slock with interrupts off and any

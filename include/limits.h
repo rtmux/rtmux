@@ -257,8 +257,6 @@
 #define _POSIX2_RE_DUP_MAX 255
 
 /* Unix98 requirement limits */
-#define ATEXIT_MAX \
-    32 /* Maximum number of functions that may be registered with atexit */
 #define _XOPEN_IOV_MAX 16
 #undef IOV_MAX  /*  _XOPEN_IOV_MAX */
 #undef PASS_MAX /*  20 */

@@ -8,13 +8,7 @@
 #include <core/globals.h>
 #include "ext-pid.h"
 #include <sys/memmsg.h>
-
-struct kcall_args_stack_cont {
-    pid_t pid;
-    int tid;
-    int err;
-    struct _thread_attr *attr;
-};
+#include <private/priv-args.h>
 
 /* Resume a thread in STATE_STACK with its allocated stack, or fail it with
  * kap->err (self-kill). prp->vec_slock guards the lookup and the thp writes; it
@@ -72,13 +66,6 @@ void kext_stack_cont(void *data)
     tthread_unpin(thp);
     SETKSTATUS(act, EOK);
 }
-
-struct kcall_args_stack_wait_info {
-    union sigval value;
-    pid_t *ppid;
-    int *ptid;
-    struct _thread_attr *attr;
-};
 
 /* Copy out the saved attributes of the STATE_STACK thread that the sync value's
  * (process index, tid) names. process_rcu covers the process_vector read and

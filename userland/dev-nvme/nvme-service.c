@@ -29,11 +29,12 @@ typedef struct nvme_ocb nvme_ocb_t;
 #include <sys/ioserv.h>
 #include <sys/dispatch.h>
 #include <devctl/common.h>
-#include <io-oflag.h>
+#include <sys/ioserv-devctl.h>
 
 #include "nvme.h"
 #include "nvme-devctl.h"
 #include "gpt.h"
+#include <sys/ioserv-open.h>
 
 struct nvme_region {
     dev_t devno;
@@ -157,11 +158,7 @@ static int nvme_open(ioserv_context_t *ctp,
 
     (void) extra;
 
-    if (msg->connect.subtype != _IO_CONNECT_OPEN &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE_CLOSE)
-        return ENOSYS;
-    if (msg->connect.file_type != _FTYPE_ANY)
+    if (!ioserv_open_is_open(msg) || msg->connect.file_type != _FTYPE_ANY)
         return ENOSYS;
 
     want = msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR);
@@ -192,8 +189,7 @@ static int nvme_open(ioserv_context_t *ctp,
     if (!ocb)
         return ENFILE;
     ocb->region = rg;
-    ocb->ioflag =
-        msg->connect.ioflag & (~(unsigned) _IO_FLAG_MASK | msg->connect.access);
+    ocb->ioflag = ioserv_open_ioflag(msg);
     if (ioserv_open_bind(ctp, ocb, NULL) == -1) {
         int rc = errno;
 
@@ -405,40 +401,27 @@ static int nvme_stat(ioserv_context_t *ctp, io_stat_t *msg, nvme_ocb_t *ocb)
 
 static int nvme_devctl(ioserv_context_t *ctp, io_devctl_t *msg, nvme_ocb_t *ocb)
 {
-    union {
-        int oflag;
-        int mountflag;
-        struct nvme_cache_stats stats;
-    } *data = (void *) (msg + 1);
+    struct nvme_cache_stats stats;
+    int val, err;
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case (unsigned) DEVCTL_GET_FLAGS:
-        data->oflag = io_oflag(ocb->ioflag, O_SETFLAG);
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->oflag));
+        val = io_oflag(ocb->ioflag, O_SETFLAG);
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
     case (unsigned) DEVCTL_SET_FLAGS:
-        /* Reject a client that did not actually send the oflag payload, so a
-         * short message cannot make us read stale dispatch-buffer bytes as
-         * flags (mirrors the guard in servers/lkl-fsd).
-         */
-        if (msg->i.nbytes < (int32_t) sizeof(data->oflag) ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof(data->oflag))
-            return EINVAL;
-        ocb->ioflag = (ocb->ioflag & ~(unsigned) O_SETFLAG) |
-                      ((unsigned) data->oflag & (unsigned) O_SETFLAG);
+        if ((err = ioserv_devctl_int(ctp, msg, &val)) != EOK)
+            return err;
+        ocb->ioflag = io_setflag(ocb->ioflag, val);
         return EOK;
     case (unsigned) DEVCTL_GET_MOUNT_FLAGS:
-        data->mountflag = 0;
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o,
-                          sizeof(msg->o) + sizeof(data->mountflag));
+        val = 0;
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
     case (unsigned) DEVCTL_NVME_CACHE_STATS:
-        memset(&data->stats, 0, sizeof(data->stats));
-        data->stats.vwc = g_ctrl->vwc;
-        data->stats.flushes = g_ctrl->flushes;
-        data->stats.flush_errors = g_ctrl->flush_errors;
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->stats));
+        memset(&stats, 0, sizeof stats);
+        stats.vwc = g_ctrl->vwc;
+        stats.flushes = g_ctrl->flushes;
+        stats.flush_errors = g_ctrl->flush_errors;
+        return ioserv_devctl_reply(ctp, msg, &stats, sizeof stats);
     default:
         return IOSERV_DEFAULT;
     }
