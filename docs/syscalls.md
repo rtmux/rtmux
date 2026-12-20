@@ -3,8 +3,9 @@
 RTMux RV64 kcalls use `ecall` with the syscall number in `a7`, up to six
 argument words in `a0-a5`, and the return value in `a0`.  The private
 kernel/libc slot numbers live in `internal/include/sys/calls.h`; the kernel
-dispatch table is emitted from `kernel/include/core/call-table.h`; libc stubs
-live in `lib/libc/riscv/syscalls.c`.
+dispatch table is built from the slot list in `kernel/include/core/call-table.h`,
+which also names the slots for `CONFIG_TRACE_SYSCALLS`; libc stubs live in
+`lib/libc/riscv/syscalls.c`.
 
 The six argument words are represented on the kernel side by `KARGSLOT(...)`
 fields in `kernel/include/core/args.h`.  Pointer-width fields are carried as one

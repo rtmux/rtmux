@@ -50,8 +50,8 @@ static const long roottask_sysconf_table[] = {
     (intptr_t) roottask_sc_pagesize,
 
     /* These entries live entirely on the roottask side; kernel scalars
-     * (kopt.max_fds, clk_tck, num_processors) are not reachable from U-mode
-     * roottask, so these come from roottask/syspage values.
+     * (kopt.max_fds, num_processors) are not reachable from U-mode roottask, so
+     * these come from roottask/syspage values.
      */
     _CONF_VALUE_NUM | _CONF_FCN | _SC_CLK_TCK, (intptr_t) sc_clk_tck,
     _CONF_VALUE_MIN | _CONF_FCN | _SC_OPEN_MAX, (intptr_t) sc_open_max,

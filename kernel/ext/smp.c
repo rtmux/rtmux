@@ -106,7 +106,6 @@ static bool smp_wait_join(unsigned cpu, uint64_t ticks)
 /* Start a CPU already given up on; report whether it arrived and parked. */
 static void smp_inject_late_restart(unsigned cpu, uint64_t ticks)
 {
-    extern void _smpstart(void);
     uintptr_t start = (uintptr_t) _smpstart;
     uint64_t t0;
     bool arrived;
@@ -142,7 +141,6 @@ void kext_smp_bringup(void *unused)
     (void) unused;
 
 #if CONFIG_PROCESSORS_MAX > 1
-    extern void _smpstart(void);
     uint64_t ticks = qtimeptr->cycles_per_sec / 1000 * SMP_START_WAIT_MS;
     unsigned me = get_cpunum();
     unsigned online = 1; /* this hart */

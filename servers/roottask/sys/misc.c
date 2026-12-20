@@ -32,6 +32,7 @@
 #include <rtmux-version.h>
 #include <sys/rtmux-core.h>
 #include "vector-limit.h"
+#include <private/priv-args.h>
 
 const char timestamp[] = __DATE__ " " __TIME__;
 const char os_version_string[] = RTMUX_VERSION_STRING;
@@ -198,11 +199,6 @@ int main(int argc, char **argv)
  * helpers roottask still calls.
  */
 
-struct kcall_args_register_mm {
-    struct pa_restrict **restrict_proc_pp;
-    struct cpu_mm_as **pgtbl_list_pp;
-};
-
 /* Hand the kernel-side mm kernel extensions the roottask-side pointers they
  * call into.
  *
@@ -254,10 +250,6 @@ void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
 #define VEC(vec, index) ((vec)->vector[index])
 #define VECP(ptr, vec, index) \
     (((uintptr_t) ((ptr) = (vec)->vector[index]) & 3) ? NULL : (ptr))
-#define VECP2(ptr, vec, index)                        \
-    (((uintptr_t) ((ptr) = (vec)->vector[index]) & 1) \
-         ? NULL                                       \
-         : (void *) ((uintptr_t) (ptr) & ~(uintptr_t) 3))
 #define VECAND(ptr, bits) ((void *) ((uintptr_t) (bits) & (uintptr_t) (ptr)))
 #define VECOR(ptr, bits) ((void *) ((bits) | (uintptr_t) (ptr)))
 

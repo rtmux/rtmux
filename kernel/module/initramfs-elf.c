@@ -160,9 +160,6 @@ static const char *cmdline_next_arg(const char **pp, size_t *lenp)
  * load_size.
  */
 
-/* Shared with the roottask loader; see cpu-paging.h. */
-#define ROOTTASK_LOAD_BASE RTMUX_ROOTTASK_UADDR_BASE
-
 /* User stack pages, just below TRAPFRAME. */
 #define ROOTTASK_STACK_PAGES 16
 

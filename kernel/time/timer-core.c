@@ -98,7 +98,7 @@ static _Atomic uint64_t cached_next_deadline = ~(uint64_t) 0;
 
 /* A timer's deadline in the monotonic timebase of the hardware rearm path:
  * TOD-based timers store an absolute TOD deadline, so subtract the TOD
- * adjustment (as timer_next() does).
+ * adjustment.
  */
 static uint64_t timer_deadline_mono(const ktimer_t *tip)
 {
@@ -333,6 +333,7 @@ static void timer_insert(ktimer_t *tip)
 {
     ktimer_t *fore;
     ktimer_t *back;
+    ktimer_t *prev;
     struct timer_queue **head;
     struct timer_queue *queue;
     unsigned idx;
@@ -358,42 +359,35 @@ static void timer_insert(ktimer_t *tip)
      */
     if (tip->itime.nsec <= timer_wheel_now(tip))
         idx = queue->fire_idx;
-    back = fore = (ktimer_t *) &queue->slot[idx];
-    if (fore->link.next != back) {
-        /* Not an empty list - search backwards and forwards */
+
+    /* Find the timer tip goes after: search backwards and forwards. */
+    prev = (ktimer_t *) &queue->slot[idx];
+    if (prev->link.next != prev) {
+        back = fore = prev;
         for (;;) {
             CHECK_LINKAGES(fore);
             CHECK_LINKAGES(back);
             fore = fore->link.next;
             back = back->link.prev;
-            if (tip->itime.nsec >= back->itime.nsec)
-                goto insert_after;
-            if (tip->itime.nsec < fore->itime.nsec)
-                goto insert_before;
+            if (tip->itime.nsec >= back->itime.nsec) {
+                prev = back;
+                break;
+            }
+            if (tip->itime.nsec < fore->itime.nsec) {
+                prev = fore->link.prev;
+                break;
+            }
         }
     }
 
-insert_after:
-    tip->link.next = back->link.next;
-    tip->link.prev = back;
-    back->link.next->link.prev = tip;
-    back->link.next = tip;
+    tip->link.next = prev->link.next;
+    tip->link.prev = prev;
+    prev->link.next->link.prev = tip;
+    prev->link.next = tip;
     CHECK_LINKAGES(tip);
-    CHECK_LINKAGES(back);
+    CHECK_LINKAGES(prev);
     queue->num_active += 1;
     timer_note_deadline(tip);
-    return;
-
-insert_before:
-    tip->link.prev = fore->link.prev;
-    tip->link.next = fore;
-    fore->link.prev->link.next = tip;
-    fore->link.prev = tip;
-    CHECK_LINKAGES(tip);
-    CHECK_LINKAGES(fore);
-    queue->num_active += 1;
-    timer_note_deadline(tip);
-    return;
 }
 
 /* Private wait timeouts keep their thread across arms. Process timers hold a
@@ -532,7 +526,7 @@ static ktimer_t *timer_fire(ktimer_t *tip)
     return next;
 }
 
-/* Fire all due timers (at most 50 per call), unchain idle retired queues, then
+/* Fire all due timers (at most 51 per call), unchain idle retired queues, then
  * deliver the recorded fires with the wheel lock released.
  */
 void rdecl timer_expiry(systime_t *qtp)
@@ -839,9 +833,6 @@ static bool timer_activate_impl(ktimer_t *tip,
             timeout_fire_pending[cpu].fire = fire;
             timeout_fire_pending[cpu].valid = 1;
         } else {
-            /* Kext context has INKERNEL_NOW set, so the inline xfer path of
-             * notification_deliver is available.
-             */
             timer_fire_deliver(&fire);
         }
     }
@@ -1093,69 +1084,6 @@ void rdecl timer_deadline_refresh(void)
     timer_recompute_deadline();
     WHEEL_UNLOCK();
     timer_kick_boot_clock();
-}
-
-/* Fault/preempt handler for timer_next: releases the wheel lock. */
-static void timer_next_preempt(thread_t *thp, CPU_REGISTERS *regs)
-{
-    WHEEL_UNLOCK();
-}
-
-static const struct fault_handlers timer_next_handlers = {
-    .fault = 0,
-    .restart = timer_next_preempt,
-};
-
-/* *np = earliest non-soft fire time in the TOD timebase, or ~0 if none. */
-void rdecl timer_next(uint64_t *np)
-{
-    struct timer_queue *queue;
-    ktimer_t *tip;
-    ktimer_t *first;
-    unsigned i;
-    uint64_t tspec;
-    uint64_t check;
-    uint64_t tod_adj;
-
-    tspec = ~(uint64_t) 0;
-
-    SET_XFER_HANDLER(&timer_next_handlers);
-    WHEEL_LOCK();
-
-    {
-        extern volatile uint64_t *nssptr;
-        do {
-            check = qtimeptr->nsec;
-            tod_adj = qtimeptr->nsec_tod_adjust;
-            /* Retry while the TOD adjust is being updated. */
-        } while (check != *nssptr);
-    }
-
-    for (queue = queue_head; queue; queue = queue->next) {
-        if (queue->num_active != 0) {
-            for (i = 0; i <= queue->mask; ++i) {
-                tip = first = (ktimer_t *) &queue->slot[i];
-                for (;;) {
-                    tip = tip->link.next;
-                    if (tip == first)
-                        goto next;
-                    if ((tip->clockid != CLOCK_SOFTTIME) && !tip->pending)
-                        break;
-                }
-                check = tip->itime.nsec;
-                if (!(tip->flags & RTMUX_TI_TOD_BASED)) {
-                    check += tod_adj;
-                }
-                if (check < tspec)
-                    tspec = check;
-            next:;
-            }
-        }
-    }
-    WHEEL_UNLOCK();
-    SET_XFER_HANDLER(NULL);
-
-    *np = tspec;
 }
 
 /* Arm thp's timeout timer for its current blocking state. */

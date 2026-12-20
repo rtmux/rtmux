@@ -16,7 +16,10 @@
 #include <trace/events.h>
 #include <sys/trace.h>
 
-static const char *class_name(unsigned cl)
+/* Padded names of an event header's class and struct fields, shared with the
+ * monitor's trace dump.
+ */
+const char *tr_class_name(unsigned cl)
 {
     switch (cl) {
     case 0:
@@ -40,7 +43,7 @@ static const char *class_name(unsigned cl)
     }
 }
 
-static const char *struct_name(unsigned s)
+const char *tr_struct_name(unsigned s)
 {
     switch (s) {
     case 0:
@@ -83,7 +86,7 @@ static void dump_buffer(const tracebuf_t *b)
         unsigned cl = (h >> 10) & 0xf;
         unsigned ec = h & 0x3ff;
         kprintf("  [%4u] cpu%u %s %s ev=%3u  %08x %08x %08x\n", (unsigned) i,
-                cp, struct_name(st), class_name(cl), ec,
+                cp, tr_struct_name(st), tr_class_name(cl), ec,
                 (unsigned) ev[i].data[0], (unsigned) ev[i].data[1],
                 (unsigned) ev[i].data[2]);
     }

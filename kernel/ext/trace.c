@@ -7,13 +7,7 @@
 
 #include <core/globals.h>
 #include <unistd.h>
-
-struct kcall_args_trace_args {
-    int ev_class;
-    int ev_code;
-    int iov_cnt;
-    iov_t *iovs;
-};
+#include <private/priv-args.h>
 
 #if defined(CONFIG_INSTRUMENTATION)
 

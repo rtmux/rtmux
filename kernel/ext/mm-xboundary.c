@@ -10,6 +10,7 @@
 
 #include <core/globals.h>
 #include "mm-xboundary.h"
+#include <private/priv-args.h>
 
 struct pa_restrict **kext_restrict_proc_pp;
 struct cpu_mm_as **kext_pgtbl_list_pp;
@@ -20,12 +21,6 @@ void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
     kext_restrict_proc_pp = restrict_proc_pp;
     kext_pgtbl_list_pp = pgtbl_list_pp;
 }
-
-/* Must mirror the copy in servers/roottask/sys/misc.c. */
-struct kcall_args_register_mm {
-    struct pa_restrict **restrict_proc_pp;
-    struct cpu_mm_as **pgtbl_list_pp;
-};
 
 void kext_register_mm_helpers_kex(void *data)
 {

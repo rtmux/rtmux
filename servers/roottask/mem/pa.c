@@ -28,6 +28,7 @@
 #include "as.h"
 #include "externs.h"
 #include "pa-priv.h"
+#include <private/priv-args.h>
 
 unsigned mm_flags = MM_FLAG_VPS;
 int munmap_flags_default = MM_UNMAP_INIT_REQUIRED;
@@ -137,12 +138,6 @@ void pa_free(struct pa_quantum *paq, size_t num, paddr_t resv_size)
     _pa_free(paq, num, resv_size);
 }
 
-
-struct kcall_args_pa_free_paddr {
-    paddr_t p;
-    paddr_t s;
-    paddr_t resv_size;
-};
 
 /* Free a physical range by address.
  *
@@ -270,15 +265,6 @@ int pa_sysram_overlap(struct pa_restrict *res)
  * populate the roottask-side cached values (last_paddr, restrict_proc,
  * restrict_user, system_heap_vaddr).
  */
-struct kcall_args_pa_init {
-    unsigned colors;
-    /* OUT */
-    paddr_t last_paddr_out;
-    struct pa_restrict *restrict_proc_out;
-    struct pa_restrict *restrict_user_out;
-    struct vaddr_range system_heap_vaddr_out;
-};
-
 void pa_init(unsigned colors)
 {
     struct kcall_args_pa_init data;
@@ -297,23 +283,7 @@ void pa_start_background(void)
 }
 
 
-/* Size accessors — single-syscall reads. kcall_args_pa_sizes mirrors the
- * kernel-side struct in pa.c.
- */
-struct kcall_args_pa_sizes {
-    memsize_t used;
-    memsize_t free_unreserved;
-    memsize_t reserved;
-    memsize_t total;
-    memsize_t largest_free_run;
-    unsigned flags; /* in: PA_SIZES_LARGEST_RUN to have largest_free_run */
-};
-_Static_assert(sizeof(memsize_t) == sizeof(uint64_t),
-               "physical-size query ABI requires 64-bit sizes");
-_Static_assert(offsetof(struct kcall_args_pa_sizes, largest_free_run) == 32 &&
-                   offsetof(struct kcall_args_pa_sizes, flags) == 40,
-               "physical-size query ABI layout changed");
-#define PA_SIZES_LARGEST_RUN 1U
+/* Size accessors — single-syscall reads of kcall_args_pa_sizes. */
 
 memsize_t pa_free_size(void)
 {

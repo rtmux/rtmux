@@ -88,16 +88,27 @@ static void check_vec(vector_t *vec)
  * array before the size, so any size read names only slots the array read
  * holds. The slot is a dependent load and needs no fence; the array stays
  * allocated for the caller's RCU-sched read section (vector_retire).
+ *
+ * Slot id of vec as stored, or a free-list mark (bit 0) if there is none. NULL
+ * would give both callers the same result, but the mark keeps vector_lookup2
+ * compiled as it was: one flag test sends an absent slot and a free slot down
+ * the same NULL return, where NULL costs it a separate path.
  */
-void *rdecl vector_lookup(vector_t *vec, unsigned id)
+static inline void *vector_slot(vector_t *vec, unsigned id)
 {
     void **slots;
-    void *ptr;
 
-    if (!vec || id >= __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE))
-        return NULL;
+    if (__builtin_expect(
+            !vec || id >= __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE), 0))
+        return (void *) 1;
     slots = rcu_dereference(vec->vector);
-    ptr = __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
+    return __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
+}
+
+void *rdecl vector_lookup(vector_t *vec, unsigned id)
+{
+    void *ptr = vector_slot(vec, id);
+
     return ((uintptr_t) ptr & 3) ? NULL : ptr;
 }
 
@@ -106,13 +117,8 @@ void *rdecl vector_lookup(vector_t *vec, unsigned id)
  */
 void *rdecl vector_lookup2(vector_t *vec, unsigned id)
 {
-    void **slots;
-    void *ptr;
+    void *ptr = vector_slot(vec, id);
 
-    if (!vec || id >= __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE))
-        return NULL;
-    slots = rcu_dereference(vec->vector);
-    ptr = __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
     return ((uintptr_t) ptr & 1) ? NULL : VECAND(ptr, ~3);
 }
 

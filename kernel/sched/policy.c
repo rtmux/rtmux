@@ -229,6 +229,10 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
         return ESRCH;
     prp_pinned = 1;
 
+    /* The thread is looked up again to pin it: the lookup above only fails an
+     * unknown tid before the copy-in, which runs with nothing pinned, and the
+     * process is pinned before the thread.
+     */
     if (kap->tid > 0) {
         if (kap->tid == (int32_t) (act->tid + 1) && prp == act->process) {
             thp = act;

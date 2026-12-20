@@ -82,10 +82,8 @@ const struct sigevent *clock_handler(void *dummy, int id)
     }
     systime_t *qtp = qtimeptr;
     unsigned my_cpu;
-    unsigned int my_inkernel;
     int hi_pri;
     unsigned reschedl;
-    unsigned preempt_prio;
     uint64_t elapsed_nsec;
 
     elapsed_nsec = qtp->nsec_inc;
@@ -98,8 +96,8 @@ const struct sigevent *clock_handler(void *dummy, int id)
     }
 
     /* What clock_catch_up advanced the clock by is billed with this tick: the
-     * thread that ran meanwhile is charged for it (rr_ticks, system time), but
-     * the clock is not advanced twice.
+     * thread that ran meanwhile is charged for it (rr_ticks), but the clock is
+     * not advanced twice.
      */
     uint64_t carried = 0;
 
@@ -120,10 +118,6 @@ const struct sigevent *clock_handler(void *dummy, int id)
     if (in_kernel_context())
         return NULL;
 
-#if defined(CONFIG_COUNT_CYCLES)
-    CONFIG_COUNT_CYCLES(qtp->timer_load, &cycles);
-#endif
-
     reschedl = 0;
     /* qtp->nsec already includes what clock_catch_up carried. */
     uint64_t ss_due = __atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED);
@@ -133,19 +127,9 @@ const struct sigevent *clock_handler(void *dummy, int id)
     }
 
     my_cpu = get_cpunum();
-    my_inkernel = get_inkernel();
 
-    if (scheduler_tick_hook) {
-        if (scheduler_tick_hook()) {
-            reschedl |= RESCHED_SCHEDULE;
-        }
-        hi_pri = NUM_PRI;
-    } else {
-        kdispatch_t *dpp0 = pcpu_array[my_cpu].pc_dispatch;
-        hi_pri = dpp0 ? DISPATCH_HIGHEST_PRI(dpp0) : 0;
-    }
-
-    preempt_prio = 0;
+    kdispatch_t *dpp0 = pcpu_array[my_cpu].pc_dispatch;
+    hi_pri = dpp0 ? DISPATCH_HIGHEST_PRI(dpp0) : 0;
 
     /* Each hart has its own timer and accounts only its own active thread.
      *
@@ -161,22 +145,6 @@ const struct sigevent *clock_handler(void *dummy, int id)
         if (act && act->state == STATE_RUNNING) {
             /* Owner-hart write; see sched_account_switch(). */
             sched_account_current();
-
-            if (kcall_op_clock_handler_hook) {
-                kcall_op_clock_handler_hook(act);
-            }
-
-            if ((my_inkernel & INKERNEL_NOW) &&
-                ((act->process->pid != ROOTTASK_PID) ||
-                 (act->tid >= num_processors))) {
-                /* Threads of one process tick on several harts: add atomically,
-                 * and release so that a reader which sees this system time also
-                 * sees the running_time billed above (resched_default's
-                 * RLIMIT_CPU stop reads them in that order).
-                 */
-                __atomic_fetch_add(&act->process->system_time, elapsed_nsec,
-                                   __ATOMIC_RELEASE);
-            }
 
             /* Charge the RR timeslice by the time that elapsed, not a flat tick
              * (dynamic-tick interrupts come sub-period). schedinfo is a union:
@@ -241,10 +209,6 @@ const struct sigevent *clock_handler(void *dummy, int id)
 
                 if (cpu_over ||
                     (reschedl & (RESCHED_SCHEDULE | RESCHED_THREAD))) {
-                    if ((my_inkernel & INKERNEL_NOW) &&
-                        (preempt_prio <= act->priority)) {
-                        preempt_prio = act->priority;
-                    }
                     atomic_fetch_or_explicit(&act->async_flags,
                                              RTMUX_ATF_TIMESLICE,
                                              memory_order_release);
@@ -258,27 +222,12 @@ const struct sigevent *clock_handler(void *dummy, int id)
         qtp->nsec += elapsed_nsec - carried;
         MEM_BARRIER_WR();
 
-        if (qtp->adjust.tick_count) {
-            qtp->nsec_tod_adjust += (unsigned long) qtp->adjust.tick_nsec_inc;
-            if (--qtp->adjust.tick_count == 0) {
-                qtp->adjust.tick_nsec_inc = 0;
-            }
-            MEM_BARRIER_WR();
-        }
-
         *nssptr = qtp->nsec;
 
-        /* Skip expiry while any CPU is in the kernel: block() and
-         * block_and_ready_default() arm a timeout BEFORE taking the scheduler
-         * lock, so firing it while the target is still mid-kcall on another CPU
-         * would ready() a thread that is concurrently blocking.
-         */
-        if (!(my_inkernel & INKERNEL_NOW)) {
-            timer_expiry(qtp);
+        timer_expiry(qtp);
 
-            /* Reprogram for the deadline timer_expiry() may have changed. */
-            (void) arch_timer_reload(qtp);
-        }
+        /* Reprogram for the deadline timer_expiry() may have changed. */
+        (void) arch_timer_reload(qtp);
 
 #if defined(CONFIG_INSTRUMENTATION)
         /* Dump the irq-off window stats every 1 s. The trap's own window is
@@ -336,10 +285,6 @@ const struct sigevent *clock_handler(void *dummy, int id)
         }
 #endif
     }
-
-    if (preempt_prio > 0) {
-        intrevent_preemption(preempt_prio + 1);
-    }
     return NULL;
 }
 
@@ -362,9 +307,9 @@ static void deadline_min(uint64_t *best,
 
 /* Earliest monotonic-ns deadline (arch_timer_now_ns base) idle must not sleep
  * past: the minimum over the timer wheel, the running RR slice, sporadic
- * replenishment, adjtime ticks, and the stall detector. Lock-free reads only,
- * so safe from idle and the clock ISR. All-ones means sleep indefinitely. owner
- * (diagnostic) receives the winning CLOCK_OWNER_* tag; cands, if set, is a
+ * replenishment, and the stall detector. Lock-free reads only, so safe from
+ * idle and the clock ISR. All-ones means sleep indefinitely. owner (diagnostic)
+ * receives the winning CLOCK_OWNER_* tag; cands, if set, is a
  * caller-initialized array indexed by CLOCK_OWNER_* that receives each
  * evaluated owner's candidate.
  */
@@ -386,13 +331,6 @@ uint64_t rdecl clock_next_deadline(systime_t *qtp,
         uint64_t ss_due = __atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED);
         if (ss_due != SS_REPL_NONE)
             deadline_min(&best, &who, ss_due, CLOCK_OWNER_SS, cands);
-
-        /* A converging adjtime needs a tick per nsec_inc. tick_count is read
-         * unlocked; a stale read costs at most one extra or deferred wake.
-         */
-        if (qtp->adjust.tick_count && qtp->nsec_inc)
-            deadline_min(&best, &who, now + qtp->nsec_inc, CLOCK_OWNER_TOD,
-                         cands);
 
         deadline_min(&best, &who, stall_next_deadline(), CLOCK_OWNER_STALL,
                      cands);
@@ -498,11 +436,6 @@ void rdecl clock_resolution(unsigned long nsec)
         qtp->nsec_inc = nsec;
         arch_timer_load(qtp);
 
-        INTR_LOCK(&clock_slock);
-        qtp->adjust.tick_count = 0;
-        qtp->adjust.tick_nsec_inc = 0;
-        INTR_UNLOCK(&clock_slock);
-
         /* Rounded below the settable minimum: lower it, so a saved period can
          * be restored.
          */
@@ -529,7 +462,6 @@ void kext_clock_start(void *data)
         interrupt_attach((unsigned) level, &clock_handler, 0,
                          RTMUX_INTR_FLAGS_PROCESS | RTMUX_INTR_FLAGS_NO_UNMASK);
     if (id >= 0) {
-        clock_isr = vector_lookup(&interrupt_vector, (unsigned) id);
         interrupt_level[level].mask_count = 0;
         SETKSTATUS(get_active_thread(get_cpunum()), 0);
         clock_resolution(*(unsigned long *) data);

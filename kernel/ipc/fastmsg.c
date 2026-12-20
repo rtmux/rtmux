@@ -2227,7 +2227,9 @@ static int sendv_body(thread_t *act,
             }
             atomic_or(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
 
-            /* kap is in the original address space: do not use it from here. */
+            /* The receiver's space is current: kap itself is a kernel copy, but
+             * its user pointers (smsg) no longer reach the sender's memory.
+             */
         }
 
 

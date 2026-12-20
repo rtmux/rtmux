@@ -300,6 +300,41 @@ struct _notification {
 #define RTMUX_TCTL_PTE_RANGE 17
 #define RTMUX_TCTL_RESERVED 0x80000000
 
+/* What a peer hart was doing when an RCU grace-period wait found it busy
+ * (kernel/sync/rcu.c), one counter each: the kernel's struct rcu_sched_busy,
+ * its thread-destroy totals and the rcu_busy_* fields below follow this list.
+ */
+#define RTMUX_RCU_BUSY_LIST(X) \
+    X(thread)                  \
+    X(msg)                     \
+    X(sys)                     \
+    X(channel)                 \
+    X(connect)                 \
+    X(interrupt)               \
+    X(sync)                    \
+    X(sched)                   \
+    X(time)                    \
+    X(idle)                    \
+    X(dispatch)                \
+    X(timer)                   \
+    X(fault)                   \
+    X(priv)                    \
+    X(heartbeat)               \
+    X(priv_system)             \
+    X(priv_vm)                 \
+    X(priv_ipc)                \
+    X(priv_process)            \
+    X(priv_thread)             \
+    X(priv_pa)                 \
+    X(priv_pa_alloc)           \
+    X(priv_pa_free)            \
+    X(priv_pa_zero)            \
+    X(priv_pa_info)            \
+    X(priv_pa_xlat)            \
+    X(priv_pa_pq)              \
+    X(unstamped)               \
+    X(other)
+
 struct _thread_destroy_stats {
     uint32_t reset;
     uint32_t reserved;
@@ -325,35 +360,9 @@ struct _thread_destroy_stats {
     uint64_t rcu_skipped_ns;
     uint64_t rcu_busy_peer_sum;
     uint64_t rcu_busy_peer_max;
-    uint64_t rcu_busy_thread;
-    uint64_t rcu_busy_msg;
-    uint64_t rcu_busy_sys;
-    uint64_t rcu_busy_channel;
-    uint64_t rcu_busy_connect;
-    uint64_t rcu_busy_interrupt;
-    uint64_t rcu_busy_sync;
-    uint64_t rcu_busy_sched;
-    uint64_t rcu_busy_time;
-    uint64_t rcu_busy_idle;
-    uint64_t rcu_busy_dispatch;
-    uint64_t rcu_busy_timer;
-    uint64_t rcu_busy_fault;
-    uint64_t rcu_busy_priv;
-    uint64_t rcu_busy_heartbeat;
-    uint64_t rcu_busy_priv_system;
-    uint64_t rcu_busy_priv_vm;
-    uint64_t rcu_busy_priv_ipc;
-    uint64_t rcu_busy_priv_process;
-    uint64_t rcu_busy_priv_thread;
-    uint64_t rcu_busy_priv_pa;
-    uint64_t rcu_busy_priv_pa_alloc;
-    uint64_t rcu_busy_priv_pa_free;
-    uint64_t rcu_busy_priv_pa_zero;
-    uint64_t rcu_busy_priv_pa_info;
-    uint64_t rcu_busy_priv_pa_xlat;
-    uint64_t rcu_busy_priv_pa_pq;
-    uint64_t rcu_busy_unstamped;
-    uint64_t rcu_busy_other;
+#define RTMUX_RCU_BUSY_STAT(n) uint64_t rcu_busy_##n;
+    RTMUX_RCU_BUSY_LIST(RTMUX_RCU_BUSY_STAT)
+#undef RTMUX_RCU_BUSY_STAT
     uint64_t destroy_claim_active;
     uint64_t destroy_claim_reserved;
     uint64_t destroy_join_wake;

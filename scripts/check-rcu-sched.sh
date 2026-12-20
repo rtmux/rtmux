@@ -330,6 +330,73 @@ if ! grep -q 'thread_destroy_stats_snapshot(&tds' kernel/sched/thread.c; then
     exit 1
 fi
 
+# The busy-peer categories are one list, RTMUX_RCU_BUSY_LIST in
+# <sys/rtmux-core.h>; the destroy-stats fields and the kernel's totals expand
+# it. rcu_busy_code FILE prints FILE's code with comments removed, continued
+# lines joined and blanks squeezed, so a match is on code, not on a comment.
+rcu_busy_code()
+{
+    awk '
+    {
+        line = $0
+        out = ""
+        while (line != "") {
+            if (incomment) {
+                i = index(line, "*/")
+                if (!i)
+                    break
+                line = substr(line, i + 2)
+                incomment = 0
+            } else {
+                i = index(line, "/*")
+                if (!i) {
+                    out = out line
+                    break
+                }
+                out = out substr(line, 1, i - 1)
+                line = substr(line, i + 2)
+                incomment = 1
+            }
+        }
+        if (out ~ /\\[ \t]*$/) {
+            sub(/\\[ \t]*$/, "", out)
+            acc = acc out " "
+            next
+        }
+        acc = acc out
+        gsub(/[ \t]+/, " ", acc)
+        sub(/^ /, "", acc)
+        sub(/ $/, "", acc)
+        if (acc != "")
+            print acc
+        acc = ""
+    }' "$1"
+}
+
+# rcu_busy_listed FILE LINE...: every RTMUX_RCU_BUSY_LIST category is in the
+# list, and FILE's code has each LINE whole: the X-macro body that names the
+# per-category field, and the list's expansion with it.
+rcu_busy_listed()
+{
+    rbl_file=$1
+    shift
+    rbl_list=$(rcu_busy_code internal/include/sys/rtmux-core.h |
+        grep '^#define RTMUX_RCU_BUSY_LIST(X) ') || return 1
+    for rbl_name in thread msg sys channel connect interrupt sync sched time \
+        idle dispatch timer fault priv heartbeat priv_system priv_vm priv_ipc \
+        priv_process priv_thread priv_pa priv_pa_alloc priv_pa_free \
+        priv_pa_zero priv_pa_info priv_pa_xlat priv_pa_pq unstamped other; do
+        case " $rbl_list " in
+        *" X($rbl_name) "*) ;;
+        *) return 1 ;;
+        esac
+    done
+    rbl_code=$(rcu_busy_code "$rbl_file")
+    for rbl_line; do
+        printf '%s\n' "$rbl_code" | grep -qxF "$rbl_line" || return 1
+    done
+}
+
 if ! grep -q 'RTMUX_TCTL_THREAD_DESTROY_STATS' internal/include/sys/rtmux-core.h ||
    ! grep -q 'uint64_t pin_waited;' internal/include/sys/rtmux-core.h ||
    ! grep -q 'uint64_t pin_skipped;' internal/include/sys/rtmux-core.h ||
@@ -338,30 +405,9 @@ if ! grep -q 'RTMUX_TCTL_THREAD_DESTROY_STATS' internal/include/sys/rtmux-core.h
    ! grep -q 'uint64_t object_free_cache_ns;' internal/include/sys/rtmux-core.h ||
    ! grep -q 'uint64_t object_free_cache_clear_ns;' internal/include/sys/rtmux-core.h ||
    ! grep -q 'uint64_t object_free_cache_link_ns;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_idle;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_sys;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_channel;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_connect;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_interrupt;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_sync;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_dispatch;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_timer;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_fault;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_heartbeat;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_system;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_vm;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_ipc;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_process;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_thread;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa_alloc;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa_free;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa_zero;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa_info;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa_xlat;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_priv_pa_pq;' internal/include/sys/rtmux-core.h ||
-   ! grep -q 'uint64_t rcu_busy_unstamped;' internal/include/sys/rtmux-core.h ||
+   ! rcu_busy_listed internal/include/sys/rtmux-core.h \
+    '#define RTMUX_RCU_BUSY_STAT(n) uint64_t rcu_busy_##n;' \
+    'RTMUX_RCU_BUSY_LIST(RTMUX_RCU_BUSY_STAT)' ||
    ! grep -q 'uint64_t destroy_claim_active;' internal/include/sys/rtmux-core.h ||
    ! grep -q 'uint64_t destroy_claim_reserved;' internal/include/sys/rtmux-core.h ||
    ! grep -q 'uint64_t destroy_join_wake;' internal/include/sys/rtmux-core.h ||
@@ -388,30 +434,16 @@ if ! grep -q 'RTMUX_TCTL_THREAD_DESTROY_STATS' internal/include/sys/rtmux-core.h
     kernel/thread/lifecycle.c ||
    ! grep -q 'thread_destroy_object_free_cache_link_ns' \
     kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_idle' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_sys' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_channel' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_connect' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_interrupt' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_sync' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_dispatch' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_timer' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_fault' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_heartbeat' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_system' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_vm' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_ipc' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_process' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_thread' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa_alloc' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa_free' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa_zero' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa_info' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa_xlat' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_priv_pa_pq' kernel/thread/lifecycle.c ||
-   ! grep -q 'thread_destroy_rcu_busy_unstamped' kernel/thread/lifecycle.c ||
+   ! rcu_busy_listed kernel/thread/lifecycle.c \
+    '#define TD_BUSY_DECL(n) static volatile unsigned long thread_destroy_rcu_busy_##n;' \
+    'RTMUX_RCU_BUSY_LIST(TD_BUSY_DECL)' \
+    '#define TD_SNAP_BUSY(n) TD_SNAP(rcu_busy_##n);' \
+    'RTMUX_RCU_BUSY_LIST(TD_SNAP_BUSY)' \
+    '#define TD_ADD_BUSY(n) TD_ADD(rcu_busy_##n, busy->n);' \
+    'RTMUX_RCU_BUSY_LIST(TD_ADD_BUSY)' ||
+   ! rcu_busy_listed kernel/include/rcu.h \
+    '#define RCU_BUSY_FIELD(n) unsigned n;' \
+    'RTMUX_RCU_BUSY_LIST(RCU_BUSY_FIELD)' ||
    ! grep -q 'thread_destroy_claim_active' kernel/thread/lifecycle.c ||
    ! grep -q 'thread_destroy_claim_reserved' kernel/thread/lifecycle.c ||
    ! grep -q 'thread_destroy_join_wake' kernel/thread/lifecycle.c ||
@@ -1621,11 +1653,9 @@ kernel/ext/process.c:        rcu_sched_synchronize();
 kernel/ext/process.c:    rcu_sched_synchronize();
 kernel/ipc/channel.c:        rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
-kernel/ipc/channel.c:    rcu_sched_synchronize();
 kernel/ipc/connect.c:    rcu_sched_synchronize();
 kernel/ipc/connect.c:        rcu_sched_synchronize();
 kernel/sched/dispatch.c:    rcu_sched_synchronize();
-kernel/thread/lifecycle.c:            rcu_sched_synchronize();
 kernel/thread/lifecycle.c:        (void) rcu_sched_synchronize_detail(&stats_busy);
 kernel/thread/lifecycle.c:            rcu_sched_synchronize();'
 if [ "$rcu_wait_callers" != "$rcu_wait_callers_expected" ]; then
@@ -1782,33 +1812,43 @@ if ! awk '
     exit 1
 fi
 
+# The finer phases of the allocator and heartbeat calls are the PHASE column of
+# RTMUX_PRIV_CALL_LIST; every other call runs under its CAP.
+if ! awk '
+    /X\(HEARTBEAT, SYSTEM, HEARTBEAT,/ { n++ }
+    /X\(PA_ALLOC_GIVEN, PA, PA_ALLOC,/ { n++ }
+    /X\(PA_ALLOC_FULL, PA, PA_ALLOC,/ { n++ }
+    /X\(PA_FREE, PA, PA_FREE,/ { n++ }
+    /X\(PA_FREE_INFO, PA, PA_FREE,/ { n++ }
+    /X\(PA_FREE_PADDR, PA, PA_FREE,/ { n++ }
+    /X\(PA_FREE_LIST, PA, PA_FREE,/ { n++ }
+    /X\(KPAGE_ZERO, PA, PA_ZERO,/ { n++ }
+    /X\(PA_INIT, PA, PA_INFO,/ { n++ }
+    /X\(PA_START_BACKGROUND, PA, PA_INFO,/ { n++ }
+    /X\(PA_SYSRAM_OVERLAP, PA, PA_INFO,/ { n++ }
+    /X\(PA_GET_SIZES, PA, PA_INFO,/ { n++ }
+    /X\(PA_QUANTUM_TO_PADDR, PA, PA_XLAT,/ { n++ }
+    /X\(PA_PADDR_TO_QUANTUM, PA, PA_XLAT,/ { n++ }
+    /X\(PA_PQ_OP, PA, PA_PQ,/ { n++ }
+    /X\(PROCESS_CREATE, PROCESS, PROCESS,/ { n++ }
+    END { exit !(n == 16) }
+' kernel/include/private/priv-calls.h; then
+    echo "RCU-sched: private calls must name their allocator and heartbeat phases" >&2
+    exit 1
+fi
+
 if ! awk '
     /int priv_call_phase\(unsigned id\)/ { in_phase = 1; saw_phase_fn = NR }
-    in_phase && /__KSYS_PRIV_HEARTBEAT/ { saw_heartbeat_case = NR }
-    in_phase && /IN_KCALL_PHASE_HEARTBEAT/ { saw_heartbeat_stamp = NR }
-    in_phase && /__KSYS_PRIV_PA_ALLOC_GIVEN/ { saw_pa_alloc_case = NR }
-    in_phase && /__KSYS_PRIV_PA_ALLOC_FULL/ { saw_pa_alloc_full_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PA_ALLOC/ { saw_pa_alloc_stamp = NR }
-    in_phase && /__KSYS_PRIV_PA_FREE/ { saw_pa_free_case = NR }
-    in_phase && /__KSYS_PRIV_PA_FREE_INFO/ { saw_pa_free_info_case = NR }
-    in_phase && /__KSYS_PRIV_PA_FREE_PADDR/ { saw_pa_free_paddr_case = NR }
-    in_phase && /__KSYS_PRIV_PA_FREE_LIST/ { saw_pa_free_list_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PA_FREE/ { saw_pa_free_stamp = NR }
-    in_phase && /__KSYS_PRIV_KPAGE_ZERO/ { saw_pa_zero_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PA_ZERO/ { saw_pa_zero_stamp = NR }
-    in_phase && /__KSYS_PRIV_PA_INIT/ { saw_pa_init_case = NR }
-    in_phase && /__KSYS_PRIV_PA_START_BACKGROUND/ { saw_pa_start_case = NR }
-    in_phase && /__KSYS_PRIV_PA_SYSRAM_OVERLAP/ { saw_pa_sysram_case = NR }
-    in_phase && /__KSYS_PRIV_PA_GET_SIZES/ { saw_pa_sizes_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PA_INFO/ { saw_pa_info_stamp = NR }
-    in_phase && /__KSYS_PRIV_PA_QUANTUM_TO_PADDR/ { saw_pa_q2p_case = NR }
-    in_phase && /__KSYS_PRIV_PA_PADDR_TO_QUANTUM/ { saw_pa_p2q_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PA_XLAT/ { saw_pa_xlat_stamp = NR }
-    in_phase && /__KSYS_PRIV_PA_PQ_OP/ { saw_pa_pq_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PA_PQ/ { saw_pa_pq_stamp = NR }
+    in_phase && /PRIV_PHASE_HEARTBEAT IN_KCALL_PHASE_HEARTBEAT$/ { saw_heartbeat = NR }
+    in_phase && /PRIV_PHASE_PA_ALLOC IN_KCALL_PHASE_PRIV_PA_ALLOC$/ { saw_pa_alloc = NR }
+    in_phase && /PRIV_PHASE_PA_FREE IN_KCALL_PHASE_PRIV_PA_FREE$/ { saw_pa_free = NR }
+    in_phase && /PRIV_PHASE_PA_ZERO IN_KCALL_PHASE_PRIV_PA_ZERO$/ { saw_pa_zero = NR }
+    in_phase && /PRIV_PHASE_PA_INFO IN_KCALL_PHASE_PRIV_PA_INFO$/ { saw_pa_info = NR }
+    in_phase && /PRIV_PHASE_PA_XLAT IN_KCALL_PHASE_PRIV_PA_XLAT$/ { saw_pa_xlat = NR }
+    in_phase && /PRIV_PHASE_PA_PQ IN_KCALL_PHASE_PRIV_PA_PQ$/ { saw_pa_pq = NR }
+    in_phase && /PRIV_PHASE_PROCESS IN_KCALL_PHASE_PRIV_PROCESS$/ { saw_process = NR }
+    in_phase && /return PRIV_PHASE_##phase;/ { saw_phase_row = NR }
     in_phase && /RTMUX_PRIV_CALL_LIST\(PRIV_PHASE_ROW\)/ { saw_priv_list = NR }
-    in_phase && /PRIV_PHASE_PROCESS/ { saw_process_case = NR }
-    in_phase && /IN_KCALL_PHASE_PRIV_PROCESS/ { saw_process_stamp = NR }
     in_phase && /^}/ { in_phase = 0 }
     /act->syscall = \(int32_t\) num;/ { saw_thread = NR }
     /if \(num == __KSYS_PRIV\) {/ && saw_thread { in_priv_branch = 1 }
@@ -1826,24 +1866,10 @@ if ! awk '
     }
     /pcpu_array\[get_cpunum\(\)\]\.pc_syscall, \(int\) num/ { saw_pcpu = NR }
     END {
-        exit !(saw_phase_fn && saw_heartbeat_case && saw_heartbeat_stamp &&
-               saw_pa_alloc_case && saw_pa_alloc_full_case &&
-               saw_pa_alloc_stamp &&
-               saw_pa_free_case && saw_pa_free_info_case &&
-               saw_pa_free_paddr_case && saw_pa_free_list_case &&
-               saw_pa_free_stamp &&
-               saw_pa_zero_case && saw_pa_zero_stamp &&
-               saw_pa_init_case && saw_pa_start_case && saw_pa_sysram_case &&
-               saw_pa_sizes_case && saw_pa_info_stamp &&
-               saw_pa_q2p_case && saw_pa_p2q_case && saw_pa_xlat_stamp &&
-               saw_pa_pq_case && saw_pa_pq_stamp && saw_priv_list &&
-               saw_pa_alloc_stamp < saw_priv_list &&
-               saw_pa_free_stamp < saw_priv_list &&
-               saw_pa_zero_stamp < saw_priv_list &&
-               saw_pa_info_stamp < saw_priv_list &&
-               saw_pa_xlat_stamp < saw_priv_list &&
-               saw_pa_pq_stamp < saw_priv_list &&
-               saw_process_case && saw_process_stamp && saw_thread &&
+        exit !(saw_phase_fn && saw_heartbeat && saw_pa_alloc && saw_pa_free &&
+               saw_pa_zero && saw_pa_info && saw_pa_xlat && saw_pa_pq &&
+               saw_process && saw_phase_row && saw_priv_list &&
+               saw_phase_row < saw_priv_list && saw_thread &&
                saw_priv_store && saw_phase_call && saw_priv_store_release &&
                saw_pcpu && saw_phase_fn < saw_thread &&
                saw_thread < saw_priv_store && saw_priv_store < saw_phase_call &&

@@ -80,7 +80,7 @@ typedef struct qtime_entry {
     unsigned long nsec_inc;
     unsigned long boot_time; /* UTC seconds when machine booted */
 
-    struct _clockadjust adjust;
+    struct _clockadjust adjust; /* unused, kept for the qtime layout */
     unsigned long timer_rate; /* times 10^timer_scale */
     long timer_scale;
     unsigned long timer_load;

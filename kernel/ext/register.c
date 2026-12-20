@@ -10,6 +10,7 @@
  */
 
 #include <core/globals.h>
+#include <private/priv-args.h>
 
 extern void **roottask_stack_cache;
 extern size_t roottask_stack_size;
@@ -25,11 +26,6 @@ void kext_register_proc_hooks(void *data)
     }
     SETKSTATUS(act, EOK);
 }
-
-struct kcall_args_register_pool_stack {
-    void *vaddr;
-    size_t size;
-};
 
 /* Push a roottask-owned stack page onto roottask_stack_cache. satp is
  * roottask's and SUM is on, so linking through the page's first word is legal

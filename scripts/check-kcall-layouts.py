@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 #
-# Roottask and the kernel each define the argument structs of the private
-# kernel calls (syscall_priv): roottask fills one in and the kernel reads it.
-# Most are copied by hand on both sides, so a field one side moves is read
-# wrong by the other with no warning (kext_thread_ctl_call's commands
-# arrived as other commands). This gate takes every struct that both trees
-# define under one name and compares the two layouts in the debug info of the
-# built kernel and roottask:
+# Roottask fills in the argument structs of the private kernel calls
+# (syscall_priv) and the kernel reads them. Most are defined once, in
+# kernel/include/private/priv-args.h, which both sides include; a few are
+# still written on each side, where a field one side moves is read wrong by
+# the other with no warning (kext_thread_ctl_call's commands arrived as other
+# commands). A shared definition can still come out laid out differently if
+# the two builds define a type it names differently. This gate takes every
+# struct both trees define under one name, and every struct of priv-args.h,
+# and compares the two layouts in the debug info of the built kernel and
+# roottask:
 #   - the same size and the same top-level field names, in order;
 #   - every scalar roottask writes, as (member path, bit offset, bit size), is
 #     one the kernel reads (a member of a kernel KARGSLOT union counts; bit
@@ -42,6 +45,8 @@ SLOT_RE = re.compile(r"\._slot\d+$")  # KARGSLOT padding members
 # under one name (struct fault_info: kernel/include/objects.h), so the text
 # search below does not find it in servers/roottask.
 SHARED = {"fault_info"}
+# The private-call argument blocks both sides include.
+PRIV_ARGS = ROOT / "kernel/include/private/priv-args.h"
 
 
 def fail(msg):
@@ -150,6 +155,7 @@ def main():
         fail("--kernel and --roottask are required")
 
     names = (defined(["servers/roottask"]) & defined(["kernel", "arch"])) | SHARED
+    names |= set(STRUCT_RE.findall(PRIV_ARGS.read_text()))
     k, rt = dump(args.gdb, [args.kernel, args.roottask], names)
 
     errs, absent, checked = [], [], 0

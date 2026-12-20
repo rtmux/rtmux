@@ -22,6 +22,7 @@
 #include "externs.h"
 #include "as.h"
 #include "root-process.h"
+#include <private/priv-args.h>
 
 /* Body declarations — defined under kernel/ext/, addresses resolved against the
  * kernel symbol table.
@@ -38,10 +39,6 @@ int process_bind(pid_t pid)
     return (int) (syscall_priv(__KSYS_PRIV_PROCESS_BIND, &pid));
 }
 
-struct reparent_args {
-    pid_t pid;
-};
-
 /* process_reparent — reparent a process to pid 1 ("stay resident"). Parameters:
  *   pid : the process, generation included
  * Return value: EOK, or ESRCH when the process is gone, is being destroyed, or
@@ -54,12 +51,6 @@ int process_reparent(pid_t pid)
 
     return rc < 0 ? -rc : rc;
 }
-
-struct kext_destroy_args {
-    process_t *prp;
-    int id;
-    int result;
-};
 
 /* teardown_call — run a teardown kernel extension until it stops asking for a
  * retry. It returns EAGAIN while a thread of the process is held by a
@@ -137,19 +128,6 @@ int process_connect_detach(process_t *prp, int coid)
     syscall_priv(__KSYS_PRIV_CONNECT_DETACH, &args);
     return args.result;
 }
-
-struct kcall_args_process_create {
-    pid_t parent_pid;
-    void *lcp;
-    int exec;
-
-    /* Mirrors kernel/ext/process.c::kcall_args_process_create. The kernel
-     * writes adp_out and pid_out before SETKSTATUS so the roottask side never
-     * has to deref the freshly-created kernel-half process_t.
-     */
-    struct mm_as *adp_out;
-    pid_t pid_out;
-};
 
 /* process_create — create a new process under a given parent.
  *
@@ -343,12 +321,6 @@ int process_destroy_call(pid_t pid)
     return rc;
 }
 
-struct kcall_args_process_startup {
-    pid_t pid;
-    int start;
-    uint64_t priv_caps;
-};
-
 /* process_startup: fetch (and optionally start) a process's loader context
  * during the spawn handshake. Parameters:
  *   pid       : target process pid
@@ -368,16 +340,6 @@ void *process_startup(pid_t pid, int start, uint64_t priv_caps)
     data.priv_caps = priv_caps;
     return (void *) syscall_priv(__KSYS_PRIV_PROCESS_STARTUP, &data);
 }
-
-/* Mirrors kernel/ext/process.c::kcall_args_process_exec. */
-struct kcall_args_process_exec {
-    unsigned op;
-    pid_t ppid;
-    int lrcvid;
-    int crcvid;
-    pid_t shell_pid;
-    uint64_t priv_caps;
-};
 
 /* process_exec — one step of the image swap of an exec (see
  * kernel/ext/process.c). Parameters:
@@ -432,11 +394,6 @@ int process_exec(unsigned op,
  * Return value: EOK on success, -1 on failure (errno set; EAGAIN means
  *   a remote hart still holds the as — retry).
  */
-struct kcall_args_process_shutdown {
-    process_t *prp;
-    int exec;
-};
-
 int process_shutdown(process_t *prp, int exec)
 {
     struct kcall_args_process_shutdown data;

@@ -74,7 +74,6 @@ found_it:
     or->first_ref = mm;
     /* Walk-gen is in root_proc(pid)->map.walk_gen now. */
     {
-        extern void memref_walk_restart(struct mm_map_head * mh);
         struct mm_map_head *mh = (mm->obj_ref && mm->obj_ref->pid)
                                      ? &(root_proc(mm->obj_ref->pid))->map
                                      : NULL;

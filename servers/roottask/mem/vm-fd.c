@@ -291,7 +291,6 @@ uint64_t vm_fd_stat_ticket(void)
 }
 
 #define MMAPFD_CLOSE_WAIT 0x80000000
-#define MMAPFD_CLOSELOCK_MASK 0x7fffffff
 
 #define MMAPFD_STALES_HIGHWATER 50
 

@@ -577,6 +577,27 @@ static void check_tracked_race(void)
     CHECK(!lost);
 }
 
+/* A frame at or past 2^56 aliases a low one in its PTE, so cpu_pte_manipulate
+ * refuses a MAP whose frames pte_pa_range_ok rejects: one past the limit, one
+ * straddling it, or a size that wrapped.
+ */
+static void check_pa_range(void)
+{
+    const uint64_t lim = PTE_PA_LIMIT;
+
+    CHECK(lim == 1ULL << 56);
+    CHECK(PA2PTE(lim + 0x10000000) == PA2PTE(0x10000000)); /* the alias */
+    CHECK(pte_pa_range_ok(0x80000000, PGSIZE));
+    CHECK(pte_pa_range_ok(lim - PGSIZE, PGSIZE));
+    CHECK(pte_pa_range_ok(0, lim));
+    CHECK(!pte_pa_range_ok(lim, PGSIZE));
+    CHECK(!pte_pa_range_ok(lim + 0x10000000, PGSIZE));
+    CHECK(!pte_pa_range_ok(lim - PGSIZE, 2 * PGSIZE));
+    CHECK(!pte_pa_range_ok(UINT64_MAX - PGSIZE + 1, PGSIZE));
+    CHECK(!pte_pa_range_ok(PGSIZE, UINT64_MAX - PGSIZE + 1));
+    CHECK(!pte_pa_range_ok(0x80000000, 0));
+}
+
 int main(void)
 {
     check_map_ok();
@@ -592,6 +613,7 @@ int main(void)
     check_tracked();
     check_peek();
     check_tracked_race();
+    check_pa_range();
     puts("sv39-manip: PASS");
     return 0;
 }

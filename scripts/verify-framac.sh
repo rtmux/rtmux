@@ -93,8 +93,8 @@ link_stage() {
     # drop-conflicting-unused is a warning by default and Frama-C exits 0 on
     # it, so a cross-TU signature conflict passes unless it is escalated.
     # typing:incompatible-types-call is NOT escalated: kernel/core/sys.c's
-    # MK_KSYSTABLE dispatch table casts deliberately, so it would fire on
-    # correct code.  Those warnings are surfaced below instead.
+    # dispatch table casts deliberately, so it would fire on correct code.
+    # Those warnings are surfaced below instead.
     if ! xargs "$FC" -kernel-warn-key linker:drop-conflicting-unused=error \
             <"$tmp/list" >"$tmp/link" 2>&1; then
         echo "verify: whole-program load failed:" >&2

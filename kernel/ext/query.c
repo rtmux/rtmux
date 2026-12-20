@@ -17,19 +17,9 @@
 #include "as.h"
 #include <load-stats.h>
 #include <string.h>
+#include <private/priv-args.h>
 
 extern int cpu_pte_manipulate(struct mm_pte_manipulate *data);
-
-struct kcall_args_query_object {
-    unsigned type;
-    unsigned index1;
-    int subtype;
-    unsigned index2;
-    unsigned *next;
-    void *objbuf;
-    size_t objsize;
-    unsigned restarts;
-};
 
 #define MAX_RESTARTS 10
 
@@ -385,13 +375,6 @@ void kext_proc_cap_mint(void *data)
 /* Report whether any thread is blocked in msg_receive on channel (pid, chid);
  * ESRCH if there is no such channel.
  */
-struct kcall_args_chan_has_recv {
-    pid_t pid;
-    int chid;
-    int *out;
-    int ret;
-};
-
 void kext_channel_has_receivers(void *data)
 {
     struct kcall_args_chan_has_recv *kap = data;
@@ -430,11 +413,6 @@ void kext_channel_has_receivers(void *data)
 /* Record channel chid as the process's system notification channel, where the
  * kernel delivers process-control notifications.
  */
-struct kcall_args_proc_register_syschan {
-    pid_t pid;
-    int chid;
-};
-
 void kext_proc_register_syschan(void *data)
 {
     struct kcall_args_proc_register_syschan *kap = data;
@@ -467,12 +445,6 @@ void kext_proc_register_syschan(void *data)
  * the signal. The channel is left for the caller to destroy. One instance per
  * signal survives, with the sender of the last one queued.
  */
-struct kcall_args_proc_syschan_detach {
-    pid_t pid;
-    pid_t sender;  /* out: sender of the last queued signal, 0 if none */
-    uint64_t sigs; /* out: bit n is set when signal n was queued */
-};
-
 void kext_proc_syschan_detach(void *data)
 {
     struct kcall_args_proc_syschan_detach *kap = data;
@@ -516,13 +488,6 @@ void kext_proc_syschan_detach(void *data)
 /* Fill out_pids with parent_pid's children. A pid carries its generation, so a
  * stale one fails the caller's next per-child lookup.
  */
-struct kcall_args_proc_list_children {
-    pid_t parent_pid;
-    pid_t *out_pids;
-    size_t max_pids;
-    size_t *out_count;
-};
-
 void kext_proc_list_children(void *data)
 {
     struct kcall_args_proc_list_children *kap = data;
@@ -547,15 +512,6 @@ void kext_proc_list_children(void *data)
 /* Apply proc_wait_check's side effects: update prp->flags, add the child's cpu
  * times to the parent, and say whether to send PROC_CODE_TERM.
  */
-struct kcall_args_proc_wait_finalize {
-    pid_t child_pid;
-    pid_t parent_pid;
-    int match;     /* in: WEXITED / WUNTRACED / RTMUX_WTRAPPED / WCONTINUED */
-    int ret_match; /* out: possibly downgraded to WNOWAIT */
-    int send_term_notification; /* out: 1 if caller should notify term */
-    unsigned terming_priority;  /* out: priority of that notification */
-};
-
 void kext_proc_wait_finalize(void *data)
 {
     struct kcall_args_proc_wait_finalize *kap = data;
@@ -622,14 +578,6 @@ void kext_proc_wait_finalize(void *data)
 /* Set WAITINFO | NOZOMBIE on a process. Roottask stamps siginfo itself; the
  * field names avoid si_*, which <sys/siginfo.h> defines as macros.
  */
-struct kcall_args_proc_nozombie_mark {
-    pid_t pid;
-    int signo;
-    int code;
-    pid_t si_proc_pid;
-    int status;
-};
-
 void kext_proc_nozombie_mark(void *data)
 {
     struct kcall_args_proc_nozombie_mark *kap = data;
@@ -654,11 +602,6 @@ void kext_proc_nozombie_mark(void *data)
 /* Stamp prp at the start of process exit: TERMING | DESTROYALL | WAITINFO,
  * boundary_addr clamped to VM_KERN_SPACE_BOUNDARY.
  */
-struct kcall_args_proc_exit_mark {
-    pid_t pid;
-    int exit_status;
-};
-
 void kext_proc_exit_mark(void *data)
 {
     struct kcall_args_proc_exit_mark *kap = data;
@@ -692,11 +635,6 @@ void kext_proc_clear_lcp(void *data)
 }
 
 /* Return the full pid (with generation) at process_vector[index]. */
-struct kcall_args_proc_index_to_pid {
-    unsigned index;
-    pid_t pid_out;
-};
-
 void kext_proc_index_to_pid(void *data)
 {
     struct kcall_args_proc_index_to_pid *kap = data;
@@ -709,11 +647,6 @@ void kext_proc_index_to_pid(void *data)
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);
 }
-
-struct kcall_args_proc_set_ocb_list {
-    pid_t pid;
-    void *head;
-};
 
 void kext_proc_set_ocb_list(void *data)
 {
@@ -743,10 +676,6 @@ void kext_proc_clear_pls(void *data)
     SETKSTATUS(act, EOK);
 }
 
-struct kcall_args_proc_exit_finalize {
-    pid_t pid;
-};
-
 void kext_proc_exit_finalize(void *data)
 {
     struct kcall_args_proc_exit_finalize *kap = data;
@@ -766,13 +695,6 @@ void kext_proc_exit_finalize(void *data)
 /* Update prp->flags, clear mask first. A bit outside the PRIV set/clear masks
  * fails with EINVAL before the pid is looked up.
  */
-struct kcall_args_proc_flags_op {
-    pid_t pid;
-    uint32_t flags_set;
-    uint32_t flags_clear;
-    uint32_t flags_after; /* out: new value of prp->flags */
-};
-
 void kext_proc_flags_op(void *data)
 {
     struct kcall_args_proc_flags_op *kap = data;
@@ -802,23 +724,18 @@ void kext_proc_flags_op(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* prp's system time, given its running_time as run. Once RLIMIT_CPU has fired,
- * the user time recorded then is final: anything billed after is the kernel's
- * work for the kill (docs/rt-budgets.md, "RLIMIT_CPU stop").
+/* prp's system time, given its running_time as run. Only the kernel's work for
+ * an RLIMIT_CPU kill is system time: once the limit has fired, the user time
+ * recorded then is final and anything billed after is the kill
+ * (docs/rt-budgets.md, "RLIMIT_CPU stop").
  */
 uint64_t process_system_time(const process_t *prp, uint64_t run)
 {
-    uint64_t sys = prp->system_time;
     uint64_t utime = __atomic_load_n(&prp->cpu_limit_utime, __ATOMIC_RELAXED);
 
-    /* system_time is read after run, so a bill landing in between could put it
-     * past run; user time (run less this) must not wrap.
-     */
-    if (sys > run)
-        sys = run;
-    if (utime-- != 0 && run > utime && run - utime > sys)
-        sys = run - utime;
-    return sys;
+    if (utime-- != 0 && run > utime)
+        return run - utime;
+    return 0;
 }
 
 /* RLIMIT_CPU seconds to the max_cpu_time nanoseconds the tick enforces.
@@ -940,14 +857,6 @@ static int root_map_all(address_t *adp,
 /* Map paddr into roottask's address space directly, bypassing the libc mmap
  * round trip that self-deadlocks on roottask bootstrap paths.
  */
-struct kcall_args_root_mmap_phys_user {
-    paddr_t paddr;
-    size_t size;
-    int prot;
-    uintptr_t vaddr; /* in/out: 0 = let kernel pick; else fixed */
-    int ret;
-};
-
 void kext_root_mmap_phys_user(void *data)
 {
     struct kcall_args_root_mmap_phys_user *kap = data;
@@ -1021,13 +930,6 @@ void kext_root_mmap_phys_user(void *data)
  * before roottask has receivers, when libc mmap(MAP_ANON) would message
  * roottask itself and deadlock.
  */
-struct kcall_args_root_mmap_anon_user {
-    size_t size;
-    int prot;
-    uintptr_t vaddr; /* out: chosen vaddr */
-    int ret;
-};
-
 void kext_root_mmap_anon_user(void *data)
 {
     struct kcall_args_root_mmap_anon_user *kap = data;
