@@ -19,11 +19,14 @@
 
 struct sync_data {
     off64_t off;
-    struct mm_map *mm;
-    pid_t caller;    /* of msync(): its exit stops the write-back; else 0 */
-    int error;       /* the first page's that did not reach the file */
-    bool lagging;    /* the size is not the file's: stores past it are kept */
-    uint64_t end_ns; /* the call's waits end by this time (mm_sync), or 0 */
+    path_object_t *obp;
+    struct mm_map *mm; /* the mapping written back, or NULL for none */
+    pid_t caller;      /* of msync(): its exit stops the write-back; else 0 */
+    int error;         /* the first page's that did not reach the file */
+    bool lagging;      /* the size is not the file's: stores past it are kept */
+    uint64_t end_ns;   /* the call's waits end by this time (mm_sync), or 0 */
+    bool bounded;      /* a write begun is given up at end_ns too */
+    bool timed_out;    /* a write was not begun, or given up, at end_ns */
 };
 
 /* The pages and bytes of the object one window of dirty bits stands for. */
@@ -1330,8 +1333,9 @@ enum { PAST_SIZE = -1 };
  */
 static int write_page(const struct sync_data *data, const void *buff)
 {
-    path_object_t *obp = data->mm->obj_ref->obp;
+    path_object_t *obp = data->obp;
     off64_t len = obp->mem.mm.size - data->off;
+    uint64_t now;
     size_t ask;
     ssize_t got;
 
@@ -1348,11 +1352,15 @@ static int write_page(const struct sync_data *data, const void *buff)
 
     /* Past the limit no write is begun, but one begun is waited for: given up,
      * its server could still take it after a later write of the page, whose
-     * bytes it would then put back.
+     * bytes it would then put back. Only the cleaner's tries give one up
+     * (mm_fd_write_retry), and make no other write of the object after it.
      */
-    if (data->end_ns && root_now_ns() >= data->end_ns)
+    now = data->end_ns ? root_now_ns() : 0;
+    if (data->end_ns && now >= data->end_ns)
         return ETIMEDOUT;
-    got = pwrite(obp->fdmem.fd, buff, ask, data->off);
+    got = data->bounded ? proc_pwrite_wait(obp->fdmem.fd, buff, ask, data->off,
+                                           data->end_ns - now)
+                        : pwrite(obp->fdmem.fd, buff, ask, data->off);
     if (got < 0)
         return errno;
     if (got > (ssize_t) ask)
@@ -1387,7 +1395,7 @@ static int pmem_off(path_object_t *obp,
                     void *d)
 {
     struct sync_data *data = d;
-    struct mm_map *mm;
+    struct mm_map *mm = data->mm;
     uintptr_t vaddr;
     int r;
     unsigned i;
@@ -1400,19 +1408,20 @@ static int pmem_off(path_object_t *obp,
             continue;
         if (data->caller && root_proc_exit_begun(data->caller))
             return ESRCH; /* the exit's unmap writes the rest */
-        mm = data->mm;
-        vaddr = mm->start + (uintptr_t) (off - mm->offset);
+        vaddr = mm ? mm->start + (uintptr_t) (off - mm->offset) : 0;
         data->off = off;
 
         /* We can't use 'vaddr' directly to write out the page because we can't
          * guarantee that the page table is properly set up (consider a second
          * process does a msync() for the object followed by a third touching
-         * the memory).
+         * the memory). With no mapping (mm_fd_write_retry) there is none to
+         * name: RISC-V's pte_temp_map uses the kernel's direct map of the page,
+         * and reads neither.
          */
         r = msync_fails(PGRP_MSYNC_FAIL_MAP)
                 ? ENOMEM
-                : pte_temp_map(mm->obj_ref->adp, vaddr, pq, mm, QUANTUM_SIZE,
-                               do_write, data);
+                : pte_temp_map(mm ? mm->obj_ref->adp : NULL, vaddr, pq, mm,
+                               QUANTUM_SIZE, do_write, data);
         if (r == PAST_SIZE) {
             /* The file has no bytes there: a store past its end is dropped,
              * with whatever else the page holds, unless the size is behind and
@@ -1433,6 +1442,8 @@ static int pmem_off(path_object_t *obp,
         if (r != EOK) {
             if (data->error == EOK)
                 data->error = r;
+            if (r == ETIMEDOUT)
+                data->timed_out = true;
             continue;
         }
 
@@ -1520,7 +1531,7 @@ static int sync_mapping(path_object_t *obp,
                         bool discard,
                         uint64_t end_ns)
 {
-    struct sync_data data;
+    struct sync_data data = {.obp = obp};
     bool writes = flags & (MS_SYNC | MS_ASYNC);
     off64_t end;
     int r;
@@ -1589,7 +1600,8 @@ static int sync_mapping(path_object_t *obp,
  * and writes the pages at once. The call then returns the error, and its caller
  * takes what is left with mm_unmap_stored, which keeps the stores of the time
  * since in the pages' modified flag, for a later write-back while the object
- * lives.
+ * lives: a later mapping's, or the cleaner's once no mapping is left
+ * (mm_fd_write_retry).
  */
 int mm_sync_unmapping(path_object_t *obp, struct mm_map *mm)
 {
@@ -1615,8 +1627,11 @@ int mm_sync_unmapping(path_object_t *obp, struct mm_map *mm)
     r = sync_mapping(obp, mm, MS_ASYNC, 0, false, 0);
     if (collect_err != EOK)
         r = collect_err;
-    if (r != EOK)
-        obp->mem.mm.flags |= MM_FDMEM_WRITE_FAILED;
+    if (r != EOK) {
+        /* A failure of its own: the cleaner's tries count from none again. */
+        obp->mem.mm.flags =
+            (obp->mem.mm.flags & ~MM_FDMEM_TRIES_MASK) | MM_FDMEM_WRITE_FAILED;
+    }
     return r;
 }
 
@@ -1707,6 +1722,91 @@ int mm_unmap_stored(path_object_t *obp, struct mm_map *mm)
     if (!map_end(mm, &end))
         return EOVERFLOW;
     return collect(obp, mm, mm->offset, end, COLLECT_UNMAP_LAST);
+}
+
+
+_Static_assert(MM_FD_WRITE_TRIES <=
+                   (MM_FDMEM_TRIES_MASK >> MM_FDMEM_TRIES_SHIFT),
+               "the cleaner's tries fit their field of the flags");
+
+/* The cleaner's tries at the pages since MM_FDMEM_WRITE_FAILED was set. */
+static unsigned write_tries(const path_object_t *obp)
+{
+    return (obp->mem.mm.flags & MM_FDMEM_TRIES_MASK) >> MM_FDMEM_TRIES_SHIFT;
+}
+
+/* Whether the mapped-file cleaner is to try the write-back of obp, which no
+ * mapping has, again before it frees it (mm_fd_write_retry). Read by the
+ * cleaner and by fdmem_done with no reference to obp left.
+ */
+bool mm_fd_write_due(const path_object_t *obp)
+{
+    return (obp->mem.mm.flags & MM_FDMEM_WRITE_FAILED) &&
+           write_tries(obp) < MM_FD_WRITE_TRIES;
+}
+
+/* The policy for the pages a write-back could not write when their file's last
+ * mapping went (mm_sync_unmapping, at munmap or exit): the object, with no
+ * mapping left, keeps them modified for MM_FD_WRITE_TRIES more write-backs,
+ * which the mapped-file cleaner makes MM_FD_RETRY_S to MM_FD_RETRY_S + 1
+ * seconds apart, and this is one of them. A try writes every modified page of
+ * the object below the size it asks the file's server for, as munmap's
+ * write-back does; once none is left the object goes as any other. A try that
+ * cannot ask the size writes nothing. Its stat and growth, and the start of
+ * each write, have MM_SIZE_WAIT_MAX_NS in all, and a write is given up at that
+ * time too: the cleaner serves every file, and a server must not hold it. As a
+ * write given up may still land, a try that times out is the last. After the
+ * last failed try, or at once when the cleaner is forced (memory is low, or
+ * more unmapped files wait than MMAPFD_STALES_HIGHWATER), the pages are
+ * discarded, and the loss is logged (mm_fd_log_discard). A mapping of the file
+ * made meanwhile takes the object back with its pages, and its own write-backs
+ * write them; no try is made while it lasts. Called with obp unlocked and
+ * referenced.
+ */
+void mm_fd_write_retry(path_object_t *obp)
+{
+    struct sync_data data = {
+        .obp = obp,
+        .end_ns = root_now_ns() + MM_SIZE_WAIT_MAX_NS,
+        .bounded = true,
+    };
+    int unsized = EOK;
+    int r = EOK;
+    bool timed_out = false;
+    unsigned tries;
+
+    memobj_lock(obp);
+    if (!mm_fd_write_due(obp) || obp->mem.mm.refs) {
+        memobj_unlock(obp);
+        return;
+    }
+    if (memobj_pmem_walk(MPW_SYSRAM, obp, 0, INT64_MAX, find_modified, NULL) ==
+        EBUSY) {
+        int size_err = writeback_size(obp, 0, data.end_ns, &unsized);
+
+        r = unsized;
+        timed_out = unsized == ETIMEDOUT || size_err == ETIMEDOUT;
+        if (r == EOK) {
+            data.lagging = size_err != EOK;
+            r = memobj_pmem_walk(MPW_SYSRAM, obp, 0, INT64_MAX, pmem_off,
+                                 &data);
+            if (r == EOK)
+                r = data.error;
+            if (r == EOK)
+                r = size_err;
+            timed_out = timed_out || data.timed_out || r == ETIMEDOUT;
+        }
+        if (r == EOK && memobj_pmem_walk(MPW_SYSRAM, obp, 0, INT64_MAX,
+                                         find_modified, NULL) == EBUSY)
+            r = EAGAIN; /* a size that lags kept a page modified */
+    }
+    /* A timeout anywhere in the try, whatever error came first, ends them. */
+    tries = r == EOK ? 0 : timed_out ? MM_FD_WRITE_TRIES : write_tries(obp) + 1;
+    obp->mem.mm.flags &= ~MM_FDMEM_TRIES_MASK;
+    obp->mem.mm.flags |= tries << MM_FDMEM_TRIES_SHIFT;
+    if (r == EOK)
+        obp->mem.mm.flags &= ~(unsigned) MM_FDMEM_WRITE_FAILED;
+    memobj_unlock(obp);
 }
 
 

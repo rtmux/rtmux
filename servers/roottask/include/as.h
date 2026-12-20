@@ -330,6 +330,16 @@ extern int mm_sync_unmapping(path_object_t *, struct mm_map *);
 extern void grow_pending(path_object_t *, uint64_t);
 extern int mm_unmap_stored(path_object_t *, struct mm_map *);
 extern void mm_fd_log_discard(path_object_t *);
+
+/* A file whose last mapping went with pages its write-back could not write
+ * keeps them for this many more write-backs, made by the mapped-file cleaner
+ * MM_FD_RETRY_S to MM_FD_RETRY_S + 1 seconds apart (mm_fd_write_retry), before
+ * they are discarded.
+ */
+#define MM_FD_WRITE_TRIES 3
+#define MM_FD_RETRY_S 1
+extern bool mm_fd_write_due(const path_object_t *);
+extern void mm_fd_write_retry(path_object_t *);
 struct stat;
 extern int mm_fd_take_stat(path_object_t *,
                            struct stat *,

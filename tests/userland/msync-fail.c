@@ -19,7 +19,10 @@
  * dirty mapping gets no write past its new end; a store made while its page's
  * write is in flight is written by the next msync; a flush that fails fails
  * MS_SYNC after the write; and a store after an msync, also one that failed,
- * is taken and written (K186).
+ * is taken and written (K186). A page the write-back of the file's last
+ * mapping could not write is written by roottask's mapped-file cleaner once
+ * the server takes writes again, and dropped after a bounded number of tries
+ * when it never does (mm_fd_write_retry).
  */
 
 #include <errno.h>
@@ -48,6 +51,13 @@
 #define MF_WAIT_MS 20000
 #define MF_HOLD_MS 5000 /* the most a held write waits to be let go */
 #define MF_PAGES 2      /* the file holds at most this many pages */
+
+/* The cleaner's tries at the pages a last mapping left (MM_FD_WRITE_TRIES in
+ * roottask), and the most they take, a second or two apart, until the object
+ * goes.
+ */
+#define MF_TRIES 3
+#define MF_FREE_MS 15000
 
 enum { MF_WRITE_OK, MF_WRITE_EIO, MF_WRITE_SHORT };
 
@@ -484,6 +494,128 @@ static void mf_failed_flush(struct mf_ctl *ctl, int fd)
     (void) munmap((void *) p, MF_PAGE);
 }
 
+/* Wait, for ms milliseconds at most, until *count is at most want. */
+static bool mf_wait_down(atomic_int *count, int want, int ms)
+{
+    for (int i = 0; atomic_load(count) > want && i < ms; ++i)
+        sleep_ms(1);
+    return atomic_load(count) <= want;
+}
+
+/* The bytes a scenario stores in a page: none of them 'A', the file's own. */
+static void mf_pattern(unsigned char *buf, size_t len, int seed)
+{
+    for (size_t i = 0; i < len; ++i)
+        buf[i] = (unsigned char) ('a' + (int) ((i * 7 + (size_t) seed) % 26));
+}
+
+/* Whether the file's first len bytes are want's, read from its server. */
+static bool mf_file_has(int fd, const unsigned char *want, size_t len)
+{
+    unsigned char got[MF_PAGE];
+
+    return len <= sizeof got && pread(fd, got, len, 0) == (ssize_t) len &&
+           !memcmp(got, want, len);
+}
+
+/* The last mapping of the file goes while its server fails the write: munmap
+ * succeeds and the server has stored nothing. Once the server takes writes
+ * again, the cleaner's next try writes the page byte for byte and the object
+ * goes, its connection closed. Without closed, the first try fails too, and
+ * the fd stays open; with it, the fd was closed before the munmap, so nothing
+ * refers to the file when the write-back fails.
+ */
+static void mf_last_mapping(struct mf_ctl *ctl, int *fdp, bool closed)
+{
+    const char *name = closed
+                           ? "a closed file's unwritten page is written once its server recovers"
+                           : "a last mapping's unwritten page is written once its server recovers";
+    unsigned char want[MF_PAGE];
+    volatile unsigned char *p;
+    int rc, calls, stored;
+    bool ok;
+    char why[128] = "earlier objects were kept, or the mapping failed";
+
+    mf_pattern(want, sizeof want, closed ? 3 : 1);
+    if (!mf_wait_down(&ctl->mapocbs, 0, MF_FREE_MS) || (p = mf_map(*fdp)) == MAP_FAILED) {
+        test_fail(name, why);
+        return;
+    }
+    memcpy((void *) p, want, sizeof want);
+    if (closed) {
+        (void) close(*fdp);
+        *fdp = -1;
+    }
+    atomic_store(&ctl->mode, MF_WRITE_EIO);
+    calls = atomic_load(&ctl->calls);
+    stored = atomic_load(&ctl->stored);
+    rc = munmap((void *) p, MF_PAGE);
+    ok = rc == 0 && atomic_load(&ctl->calls) > calls && atomic_load(&ctl->stored) == stored;
+    snprintf(why, sizeof why, "munmap %d, %d writes, %d stored", rc,
+             atomic_load(&ctl->calls) - calls, atomic_load(&ctl->stored) - stored);
+    if (ok && !closed) {
+        calls = atomic_load(&ctl->calls);
+        ok = test_wait_flag(&ctl->calls, calls + 1, MF_FREE_MS);
+        if (!ok)
+            snprintf(why, sizeof why, "no write-back was tried after the munmap");
+    }
+    atomic_store(&ctl->mode, MF_WRITE_OK);
+    if (ok && !(ok = test_wait_flag(&ctl->stored, stored + 1, MF_FREE_MS)))
+        snprintf(why, sizeof why, "the page was not written once the server recovered");
+    if (ok && !(ok = mf_wait_down(&ctl->mapocbs, 0, MF_FREE_MS)))
+        snprintf(why, sizeof why, "the written object was kept");
+    if (ok && *fdp == -1)
+        *fdp = open(MF_FILE, O_RDWR);
+    if (ok && !(ok = *fdp != -1 && mf_file_has(*fdp, want, sizeof want)))
+        snprintf(why, sizeof why, "the file's bytes are not the page's");
+    check(ok, name, why);
+}
+
+/* A server that never takes the write of a last mapping: the cleaner tries
+ * MF_TRIES times more, then drops the page, logs its loss and frees the
+ * object, and no write comes after.
+ */
+static void mf_never_written(struct mf_ctl *ctl, int fd)
+{
+    const char *name = "an unwritten page its server never takes goes after 3 tries";
+    struct timespec now = {0};
+    volatile unsigned char *p;
+    int rc, ino, calls, stored, tried = -1;
+    char want[80], why[128] = "earlier objects were kept, or the mapping failed";
+    char *log;
+    bool ok, logged;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    ino = 0x10000 + (int) (now.tv_nsec & 0xffffff); /* the log keeps earlier runs */
+    atomic_store(&ctl->ino, ino);
+    snprintf(want, sizeof want, "unwritten page(s) of dev 0x4b87 ino %d from offset 0 ", ino);
+    if (!mf_wait_down(&ctl->mapocbs, 0, MF_FREE_MS) || (p = mf_map(fd)) == MAP_FAILED) {
+        test_fail(name, why);
+        atomic_store(&ctl->ino, 0);
+        return;
+    }
+    p[0] = 'P';
+    atomic_store(&ctl->mode, MF_WRITE_EIO);
+    calls = atomic_load(&ctl->calls);
+    stored = atomic_load(&ctl->stored);
+    rc = munmap((void *) p, MF_PAGE);
+    ok = rc == 0 && mf_wait_down(&ctl->mapocbs, 0, MF_FREE_MS);
+    if (ok) {
+        tried = atomic_load(&ctl->calls) - calls;
+        sleep_ms(2500); /* longer than a try's wait */
+    }
+    log = eh_read_log();
+    logged = log && strstr(log, want);
+    free(log);
+    snprintf(why, sizeof why, "munmap %d, %d writes until the object went, %d after, logged %d",
+             rc, tried, atomic_load(&ctl->calls) - calls - tried, logged);
+    check(ok && tried == 1 + MF_TRIES && atomic_load(&ctl->calls) - calls == tried &&
+              atomic_load(&ctl->stored) == stored && logged,
+          name, why);
+    atomic_store(&ctl->mode, MF_WRITE_OK);
+    atomic_store(&ctl->ino, 0);
+}
+
 void test_msync_failed_write(void)
 {
     struct mf_ctl *ctl;
@@ -542,6 +674,11 @@ void test_msync_failed_write(void)
     mf_truncated(ctl, fd);
     mf_held_write(ctl, fd);
     mf_failed_flush(ctl, fd);
+    mf_last_mapping(ctl, &fd, false);
+    if (fd != -1)
+        mf_last_mapping(ctl, &fd, true);
+    if (fd != -1)
+        mf_never_written(ctl, fd);
 
 out:
     atomic_store(&ctl->mode, MF_WRITE_OK);

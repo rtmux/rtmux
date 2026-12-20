@@ -205,10 +205,18 @@ int contained_object_ok(pid_t pid, const path_object_t *obp);
 /* mmap'd file flags */
 #define MM_FDMEM_STICKY 0x00000001
 
-/* A mapping went with a write-back that failed: modified pages the object still
- * has when it is freed are lost (mm_fd_log_discard). Under the object lock.
+/* A mapping went with a write-back that failed: the mapped-file cleaner tries
+ * the write-back of an unmapped object again (mm_fd_write_retry), and modified
+ * pages the object still has when it is freed are lost (mm_fd_log_discard).
+ * Under the object lock.
  */
 #define MM_FDMEM_WRITE_FAILED 0x00000002
+
+/* The cleaner's tries at those pages since the flag was set, at most
+ * MM_FD_WRITE_TRIES: a field of flags, so that the object keeps its size.
+ */
+#define MM_FDMEM_TRIES_SHIFT 2
+#define MM_FDMEM_TRIES_MASK (0x3U << MM_FDMEM_TRIES_SHIFT)
 
 /* Anonymous, typed memory flags reuse POSIX_TYPED_MEM_* bits */
 #define MM_ANMEM_TYPED_MASK 0x0000000f

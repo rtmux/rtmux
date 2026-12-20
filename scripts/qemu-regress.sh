@@ -4050,6 +4050,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync of a truncated file writes only below its end[[:space:]]*$' \
             "^  PASS  msync writes a store made while its page's write was held[[:space:]]*\$" \
             '^  PASS  msync reports a failed flush after writing the page[[:space:]]*$' \
+            "^  PASS  a last mapping's unwritten page is written once its server recovers[[:space:]]*\$" \
+            "^  PASS  a closed file's unwritten page is written once its server recovers[[:space:]]*\$" \
+            '^  PASS  an unwritten page its server never takes goes after 3 tries[[:space:]]*$' \
             '^  PASS  msync keeps a page it could not map[[:space:]]*$' \
             '^  PASS  msync keeps a page whose write failed[[:space:]]*$' \
             '^  PASS  msync keeps a page whose write stopped short[[:space:]]*$' \

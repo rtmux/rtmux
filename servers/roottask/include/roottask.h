@@ -129,6 +129,11 @@ ssize_t proc_read_wait_ex(int fd,
 struct stat;
 int proc_fstat_wait(int fd, struct stat *sbuf, uint64_t wait_ns);
 int proc_fdatasync_wait(int fd, uint64_t wait_ns);
+ssize_t proc_pwrite_wait(int fd,
+                         const void *buff,
+                         size_t nbytes,
+                         off64_t off,
+                         uint64_t wait_ns);
 ssize_t proc_readv(int fd,
                    const iov_t *iov,
                    int niov,

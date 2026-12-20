@@ -1884,6 +1884,13 @@ void sticky_range_store(void)
     atomic_store(&sr_range_ctl->stored, 1);
 }
 
+/* Have the file refuse every write from here on (EROFS), as one not stored. */
+void sticky_range_refuse_writes(void)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->stored, 0);
+}
+
 /* The writes the file has taken, and the byte past the furthest one. */
 void sticky_range_written(int *writes, int *end)
 {

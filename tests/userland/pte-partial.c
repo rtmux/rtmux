@@ -63,6 +63,7 @@ extern void sticky_range_stop(void);
 extern void sticky_range_size(size_t bytes);
 extern void sticky_range_version(int version);
 extern void sticky_range_store(void);
+extern void sticky_range_refuse_writes(void);
 extern void sticky_range_written(int *writes, int *end);
 extern void sticky_range_claim(int extra);
 extern void sticky_range_mtime(int mtime);
@@ -4101,9 +4102,10 @@ static bool ptp_log_has(const char *want)
     return found;
 }
 
-/* An object freed with a page whose write failed at munmap says so. The log
- * line is rate limited (eight in ten seconds), and no test before this one
- * leaves a modified page behind.
+/* An object freed with a page whose write failed at munmap says so: the file
+ * refuses every write, so the cleaner's tries at it fail too, and after the
+ * last one the page is discarded. The log line is rate limited (eight in ten
+ * seconds), and no test before this one leaves a modified page behind.
  */
 static void ptp_discard_logged(void)
 {
@@ -4131,14 +4133,14 @@ static void ptp_discard_logged(void)
         goto out;
     }
     f.map[2 * PTP_PAGE] = 'g';
-    if (inject_run("fail-msync", "write", NULL) != 0 ||
-        munmap(f.map, MSF_LEN) != 0) {
+    sticky_range_refuse_writes();
+    if (munmap(f.map, MSF_LEN) != 0) {
         test_fail(name, why);
         goto out;
     }
     f.map = MAP_FAILED;
-    /* The cleaner frees an unmapped file's object within seconds. */
-    for (int i = 0; !found && i < 500; ++i) {
+    /* The cleaner's tries, a second and more apart, take a few seconds. */
+    for (int i = 0; !found && i < 1000; ++i) {
         found = ptp_log_has(want);
         if (!found)
             (void) nanosleep(&(struct timespec) {.tv_nsec = 20000000}, NULL);
