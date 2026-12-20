@@ -16042,6 +16042,7 @@ void test_vfs(void)
     test_fdmem_precheck_stats();
     test_mmap_ident_fallback();
     test_mmap_reply_foreign_coid();
+    test_msync_store_after_async();
     test_loader_fd_calls();
     test_sys_log_read();
     test_sysfs_open_stress();
