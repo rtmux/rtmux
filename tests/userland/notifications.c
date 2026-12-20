@@ -1927,22 +1927,6 @@ static int flood_run(const char *mode, int chid)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
-/* Receive every queued notification; returns how many, and the first value. */
-static int flood_drain(int chid, int *first)
-{
-    struct _notification n;
-    int got = 0;
-
-    for (;;) {
-        test_receive_within(500000000ULL);
-        if (msg_receive_notification(chid, &n, sizeof n, NULL) != 0)
-            break;
-        if (got++ == 0)
-            *first = n.value.sival_int;
-    }
-    return got;
-}
-
 /* Another process may send only codes in the user range: the negative ones
  * are the kernel's (unblock, signal, ...) and the channel owner's, and a code
  * past the range would wrap into them in the 8 bits a notification keeps. The
@@ -2028,7 +2012,7 @@ static void test_notification_foreign_cap(void)
     test_receive_within(500000000ULL);
     rc = msg_receive_notification(chid, &n, sizeof n, NULL);
     one = flood_run("one", chid);
-    got = flood_drain(chid, &first);
+    got = test_drain_notifications(chid, 500000000ULL, &first);
     snprintf(detail, sizeof detail,
              "fill exit %d, owner send %d, receive rc %d value %d, one exit %d, "
              "then %d queued (want %d) first %d",

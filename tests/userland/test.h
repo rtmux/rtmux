@@ -178,6 +178,12 @@ bool test_kill_reap_ms(pid_t pid, int *status, int ms);
  * look): true once all came, false on a timeout, end of file or an error.
  */
 bool test_read_full(int fd, void *buf, size_t len, int timeout_ms);
+/* Receive every notification queued on chid, each receive given timeout_ns;
+ * one a caught signal interrupts is retried. Returns how many came, the first
+ * one's value in *first unless first is NULL; errno says what ended it,
+ * ETIMEDOUT once the channel stayed empty.
+ */
+int test_drain_notifications(int chid, uint64_t timeout_ns, int *first);
 /* Milliseconds since start (CLOCK_MONOTONIC). */
 long ms_since(const struct timespec *start);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where

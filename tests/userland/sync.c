@@ -1379,6 +1379,84 @@ static void join_pi_worker(pthread_t tid)
     }
 }
 
+/* A PI owner that exits holding the mutex after its last contender timed out
+ * leaves an idle turnstile only its exit can free. Each round uses a mutex at a
+ * new address, so a turnstile left behind is not reused, and is never
+ * destroyed, which would free it; kheap.used_bytes must not grow over rounds.
+ */
+enum { TS_IDLE_ROUNDS = 128, TS_IDLE_WAIT_MS = 3000 };
+static pthread_mutex_t ts_idle_mutexes[2 * TS_IDLE_ROUNDS];
+
+struct ts_idle_owner {
+    pthread_mutex_t *mutex;
+    atomic_int stage; /* 1 owner holds it, 2 owner may exit, 3 lock failed */
+};
+
+static void *ts_idle_owner_run(void *arg)
+{
+    struct ts_idle_owner *o = arg;
+    int stage = 0;
+
+    if (pthread_mutex_lock(o->mutex) != EOK) {
+        atomic_store(&o->stage, 3);
+        return (void *) 1;
+    }
+    /* The controller may have given up (stage 2) before the lock returned. */
+    if (!atomic_compare_exchange_strong(&o->stage, &stage, 1))
+        return NULL;
+    while (atomic_load(&o->stage) != 2)
+        sleep_ms(1);
+    return NULL; /* still holding the mutex */
+}
+
+static bool ts_idle_round(pthread_mutex_t *mutex)
+{
+    struct ts_idle_owner o = {.mutex = mutex};
+    struct timespec abs;
+    pthread_t th;
+    int rc, stage = 0;
+
+    if (init_pi_mutex(mutex) != EOK ||
+        pthread_create(&th, NULL, ts_idle_owner_run, &o) != EOK)
+        return false;
+    for (int t = 0; t < TS_IDLE_WAIT_MS && atomic_load(&o.stage) == 0; t++)
+        sleep_ms(1);
+    /* An owner not holding it in time is told to exit (0 -> 2); 3 failed. */
+    if (atomic_compare_exchange_strong(&o.stage, &stage, 2) || stage != 1) {
+        (void) pthread_join(th, NULL);
+        return false;
+    }
+    clock_gettime(CLOCK_REALTIME, &abs);
+    abs.tv_nsec += 1000000;
+    if (abs.tv_nsec >= 1000000000L) {
+        abs.tv_sec++;
+        abs.tv_nsec -= 1000000000L;
+    }
+    rc = pthread_mutex_timedlock(mutex, &abs);
+    atomic_store(&o.stage, 2);
+    return pthread_join(th, NULL) == EOK && rc == ETIMEDOUT;
+}
+
+static void test_pi_owner_exit_frees_idle_turnstile(void)
+{
+    long before, after;
+    int bad = 0;
+    char detail[96];
+
+    for (int i = 0; i < TS_IDLE_ROUNDS; i++)
+        bad += !ts_idle_round(&ts_idle_mutexes[i]);
+    before = kstats_value("kheap.used_bytes");
+    for (int i = TS_IDLE_ROUNDS; i < 2 * TS_IDLE_ROUNDS; i++)
+        bad += !ts_idle_round(&ts_idle_mutexes[i]);
+    after = kstats_value("kheap.used_bytes");
+    snprintf(detail, sizeof detail, "failed rounds=%d kheap %ld -> %ld", bad,
+             before, after);
+    /* A turnstile is near 100 bytes: a leak grows the heap ~12 KiB. */
+    check(bad == 0 && before >= 0 && after >= 0 &&
+              after - before < TS_IDLE_ROUNDS * 32,
+          "PI owner exit frees its idle turnstile", detail);
+}
+
 static void test_pi_contender_timeout_does_not_match_reused_tid(void)
 {
     pthread_mutex_t mutex;
@@ -5402,6 +5480,227 @@ static void test_robust_held_limit(void)
         (void) pthread_mutex_destroy(&m[i]);
 }
 
+/* At the 64-hold bound a holder may still relock a recursive robust mutex it
+ * holds: that relock takes no new hold.
+ */
+static void test_robust_held_limit_recursive(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutex_t m[64];
+    int n = 0, rc = -1, depth = 0;
+    char detail[64];
+
+    if (pthread_mutexattr_init(&attr) != EOK ||
+        pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) != EOK ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != EOK ||
+        pthread_mutex_init(&m[0], &attr) != EOK) {
+        test_fail("robust held limit recursive prerequisite", "init failed");
+        return;
+    }
+    (void) pthread_mutexattr_destroy(&attr);
+    for (int i = 1; i < 64; i++) {
+        if (robust_mutex_init(&m[i], PTHREAD_PRIO_NONE,
+                              PTHREAD_PROCESS_PRIVATE) != EOK) {
+            test_fail("robust held limit recursive prerequisite", "init failed");
+            return;
+        }
+    }
+    while (n < 64 && pthread_mutex_lock(&m[n]) == EOK)
+        n++;
+    if (n == 64) {
+        rc = pthread_mutex_lock(&m[0]);
+        depth = rc == EOK ? 2 : 1;
+    }
+    snprintf(detail, sizeof detail, "held=%d relock=%d", n, rc);
+    check(n == 64 && rc == EOK,
+          "recursive robust relock at the hold bound succeeds", detail);
+    while (depth-- > 1)
+        (void) pthread_mutex_unlock(&m[0]);
+    for (int i = 0; i < n; i++)
+        (void) pthread_mutex_unlock(&m[i]);
+    for (int i = 0; i < 64; i++)
+        (void) pthread_mutex_destroy(&m[i]);
+}
+
+struct robust_flip {
+    pthread_mutex_t *mutex;
+    unsigned long id;
+    atomic_bool stop;
+};
+
+/* Flip the word between the locker's id and free, as a stray store could. */
+static void *robust_flip_word(void *arg)
+{
+    struct robust_flip *f = arg;
+
+    while (!atomic_load(&f->stop)) {
+        __atomic_store_n(&f->mutex->owner, f->id, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&f->mutex->owner, RTMUX_SYNC_MUTEX_FREE,
+                         __ATOMIC_SEQ_CST);
+        /* On one hart the locker must get the CPU back when it blocks. */
+        (void) sched_yield();
+    }
+    return NULL;
+}
+
+/* At the 64-hold bound the kernel lets a lock through only as the holder's
+ * relock, which takes no record. A word that names the caller and then turns
+ * free under it must not become a hold without a record: every lock of the
+ * non-recursive mutex is EAGAIN, EDEADLK or, when the word looked held by
+ * someone else, ETIMEDOUT, never EOK. Each lock is timed, so a lock that blocks
+ * on the flipped word cannot hang the suite.
+ */
+static void test_robust_held_limit_word_race(void)
+{
+    enum { ROUNDS = 2000 };
+    pthread_mutex_t m[65], probe;
+    struct robust_flip f = {.mutex = &m[64]};
+    pthread_t flipper;
+    int n = 0, taken = 0, other = 0;
+    char detail[64];
+
+    for (int i = 0; i < 65; i++) {
+        if (robust_mutex_init(&m[i], PTHREAD_PRIO_NONE,
+                              PTHREAD_PROCESS_PRIVATE) != EOK) {
+            test_fail("robust held limit word race prerequisite", "init failed");
+            return;
+        }
+    }
+    if (pthread_mutex_init(&probe, NULL) != EOK ||
+        pthread_mutex_lock(&probe) != EOK) {
+        test_fail("robust held limit word race prerequisite", "probe mutex");
+        return;
+    }
+    f.id = probe.owner & RTMUX_SYNC_OWNER_MASK;
+    (void) pthread_mutex_unlock(&probe);
+    (void) pthread_mutex_destroy(&probe);
+
+    while (n < 64 && pthread_mutex_lock(&m[n]) == EOK)
+        n++;
+    if (n == 64 && pthread_create(&flipper, NULL, robust_flip_word, &f) == EOK) {
+        for (int i = 0; i < ROUNDS; i++) {
+            struct timespec until;
+            int rc;
+
+            (void) clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 20000000L;
+            if (until.tv_nsec >= 1000000000L) {
+                until.tv_sec++;
+                until.tv_nsec -= 1000000000L;
+            }
+            rc = pthread_mutex_timedlock(&m[64], &until);
+            if (rc == EOK || rc == EOWNERDEAD)
+                taken++;
+            else if (rc != EAGAIN && rc != EDEADLK && rc != ETIMEDOUT)
+                other++;
+        }
+        atomic_store(&f.stop, true);
+        (void) pthread_join(flipper, NULL);
+        snprintf(detail, sizeof detail, "taken=%d other=%d", taken, other);
+        check(taken == 0 && other == 0,
+              "robust lock at the hold bound never takes a changing word",
+              detail);
+    } else {
+        test_fail("robust held limit word race prerequisite", "hold or thread");
+    }
+    for (int i = 0; i < n; i++)
+        (void) pthread_mutex_unlock(&m[i]);
+    for (int i = 0; i < 64; i++)
+        (void) pthread_mutex_destroy(&m[i]);
+}
+
+/* A count bit no mutex flag uses, for the relock race below. */
+#define ROBUST_SPARE_COUNT_BIT 0x01000000L
+
+struct robust_count_flip {
+    pthread_mutex_t *mutex;
+    atomic_bool stop;
+    unsigned long flips;
+};
+
+/* Toggle a spare count bit with an atomic xor while the holder relocks. */
+static void *robust_flip_count(void *arg)
+{
+    struct robust_count_flip *f = arg;
+
+    while (!atomic_load(&f->stop)) {
+        __atomic_fetch_xor(&f->mutex->count, ROBUST_SPARE_COUNT_BIT,
+                           __ATOMIC_SEQ_CST);
+        f->flips++;
+        (void) sched_yield();
+    }
+    return NULL;
+}
+
+/* The kernel's relock at the hold bound updates count with one compare-and-swap
+ * of the value it checked: a count moved under it is EAGAIN and left alone. An
+ * atomic toggle of a spare bit racing the relocks is then never lost, and the
+ * depth counts exactly the relocks that returned EOK. The relocks go straight
+ * to the kernel: pthread_mutex_lock recurses in user space with a plain
+ * increment, which only the holder ever makes, so it is not what this tests.
+ */
+static void test_robust_held_limit_relock_count_race(void)
+{
+    enum { ROUNDS = 2000 };
+    pthread_mutexattr_t attr;
+    pthread_mutex_t m[64];
+    struct robust_count_flip f = {.mutex = &m[0]};
+    pthread_t flipper;
+    int n = 0, ok = 0, other = 0;
+    char detail[96];
+
+    if (pthread_mutexattr_init(&attr) != EOK ||
+        pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) != EOK ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != EOK ||
+        pthread_mutex_init(&m[0], &attr) != EOK) {
+        test_fail("robust relock count race prerequisite", "init failed");
+        return;
+    }
+    (void) pthread_mutexattr_destroy(&attr);
+    for (int i = 1; i < 64; i++) {
+        if (robust_mutex_init(&m[i], PTHREAD_PRIO_NONE,
+                              PTHREAD_PROCESS_PRIVATE) != EOK) {
+            test_fail("robust relock count race prerequisite", "init failed");
+            return;
+        }
+    }
+    while (n < 64 && pthread_mutex_lock(&m[n]) == EOK)
+        n++;
+    if (n == 64 && pthread_create(&flipper, NULL, robust_flip_count, &f) == EOK) {
+        for (int i = 0; i < ROUNDS; i++) {
+            int rc = sync_mutex_lock_r((sync_t *) &m[0]);
+
+            if (rc == EOK)
+                ok++;
+            else if (rc != -EAGAIN)
+                other++;
+        }
+        atomic_store(&f.stop, true);
+        (void) pthread_join(flipper, NULL);
+
+        unsigned long count = (unsigned long) __atomic_load_n(&m[0].count,
+                                                              __ATOMIC_SEQ_CST);
+        unsigned long depth = count & RTMUX_SYNC_COUNTMASK;
+        bool bit = (count & ROBUST_SPARE_COUNT_BIT) != 0;
+
+        snprintf(detail, sizeof detail, "ok=%d other=%d depth=%lu flips=%lu bit=%d",
+                 ok, other, depth, f.flips, (int) bit);
+        check(other == 0 && depth == (unsigned long) ok + 1 &&
+                  bit == ((f.flips & 1) != 0),
+              "robust relock at the hold bound never loses a count update",
+              detail);
+        __atomic_fetch_and(&m[0].count, ~ROBUST_SPARE_COUNT_BIT, __ATOMIC_SEQ_CST);
+        while (ok-- > 0)
+            (void) pthread_mutex_unlock(&m[0]);
+    } else {
+        test_fail("robust relock count race prerequisite", "hold or thread");
+    }
+    for (int i = 0; i < n; i++)
+        (void) pthread_mutex_unlock(&m[i]);
+    for (int i = 0; i < 64; i++)
+        (void) pthread_mutex_destroy(&m[i]);
+}
+
 
 /* --sync-path-cost: time three kernel paths that the sync and scheduler
  * efficiency work changes, for a before/after comparison of two kernels under
@@ -5511,6 +5810,9 @@ void test_mutex_owner_death(void)
     test_robust_condvar_handoff();
     test_robust_condvar_inconsistent();
     test_robust_held_limit();
+    test_robust_held_limit_recursive();
+    test_robust_held_limit_word_race();
+    test_robust_held_limit_relock_count_race();
     test_robust_owner_process_death();
     test_robust_handoff_owner_death();
     test_nonrobust_owner_thread_death();
@@ -5553,6 +5855,7 @@ void test_sync(void)
     test_pi_two_mutex_cycle_detects_deadlock();
     test_pi_large_pid();
     test_pi_contender_timeout_does_not_match_reused_tid();
+    test_pi_owner_exit_frees_idle_turnstile();
     test_condvar_hash_collision_wait_unblocks();
     test_condvar_wait_pi_mutex_handoff();
     test_condvar_wait_loan_drop_with_ready_thread();

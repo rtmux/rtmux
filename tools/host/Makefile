@@ -344,6 +344,10 @@ interrupt-owner-test_DEPS = ../../kernel/irq/owner.c
 interrupt-owner-test_FLAGS = $(HOST_CFLAGS) -std=c11
 interrupt-owner-test_LIBS = -pthread
 
+HOST_TESTS += tod-deadline-test
+tod-deadline-test_DEPS = ../../kernel/time/tod-deadline.h
+tod-deadline-test_FLAGS = $(HOST_CFLAGS) -std=c11
+
 HOST_TESTS += load-stats-test
 load-stats-test_DEPS = ../../kernel/ext/load-stats.c
 load-stats-test_FLAGS = $(HOST_CFLAGS) -std=c11

@@ -922,6 +922,16 @@ void xfer_handler_check_exit(void);
         }                                                          \
     }
 
+/* now + rel, pinned at UINT64_MAX: a huge relative time must not wrap into a
+ * deadline in the past. One add and one compare on the hot path.
+ */
+static inline uint64_t timer_rel_deadline(uint64_t now, uint64_t rel)
+{
+    uint64_t sum;
+
+    return __builtin_add_overflow(now, rel, &sum) ? UINT64_MAX : sum;
+}
+
 /* Pril list manipulation (unordered) */
 #define LINKPRIL_REM(_object) LINK2_REM((LINK3_NODE *) (_object))
 

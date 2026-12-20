@@ -3243,17 +3243,8 @@ static int flag_notification(uint32_t bits)
  */
 static bool flag_notification_drain(void)
 {
-    struct _notification pulse;
-    uint64_t ns = 1000000;
-    int rc;
-
-    do {
-        if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
-                            NULL) < 0)
-            return false;
-        rc = msg_receive(flag_fx.chid, &pulse, sizeof pulse, NULL);
-    } while (rc == 0 || (rc == -1 && errno == EINTR));
-    return rc == -1 && errno == ETIMEDOUT;
+    (void) test_drain_notifications(flag_fx.chid, 1000000, NULL);
+    return errno == ETIMEDOUT;
 }
 
 static int flag_thread_create(uint32_t bits)

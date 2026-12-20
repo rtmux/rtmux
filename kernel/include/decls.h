@@ -143,7 +143,7 @@ void rdecl timer_snapshot(ktimer_t *tip,
                           struct _itimer *left);
 void rdecl timer_next(uint64_t *nexttime);
 void rdecl timer_next_deadline(uint64_t *nexttime);
-void rdecl timer_deadline_invalidate(void);
+void rdecl timer_deadline_refresh(void);
 
 /* Composite next-deadline owner tags, reported by clock_next_deadline() for
  * diagnostics only.

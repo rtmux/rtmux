@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/rtmux-core.h>
 #include <sys/states.h>
 #include <sys/wait.h>
 
@@ -119,6 +120,27 @@ bool test_read_full(int fd, void *buf, size_t len, int timeout_ms)
         done += (size_t) n;
     }
     return true;
+}
+
+int test_drain_notifications(int chid, uint64_t timeout_ns, int *first)
+{
+    struct _notification n;
+    int got = 0;
+
+    for (;;) {
+        uint64_t ns = timeout_ns;
+
+        if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
+                            NULL) == -1)
+            return got;
+        if (msg_receive_notification(chid, &n, sizeof n, NULL) != 0) {
+            if (errno == EINTR)
+                continue;
+            return got;
+        }
+        if (got++ == 0 && first)
+            *first = n.value.sival_int;
+    }
 }
 
 int test_proc_open(pid_t pid)
