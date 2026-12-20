@@ -532,6 +532,8 @@ int capgate_child_record(const char *pid_arg,
                          const char *chid_arg,
                          const char *gchid_arg,
                          const char *mode);
+int capgate_child_global_destroy(const char *chid_arg);
+int capgate_child_global_leak(void);
 int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
 int capgate_child_keydata(void);

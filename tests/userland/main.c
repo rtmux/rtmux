@@ -2887,9 +2887,12 @@ static const struct mode modes[] = {
     /* Child fixtures for test_capgate: a fresh process holding no gating cap
      * must be refused a name-only connect to a gated global channel; a holder
      * of a delegated gating cap checks it is revoked when the parent destroys
-     * the channel.
+     * the channel; a second process must be refused the destroy of another's
+     * global channel, and a creator's exit must reap the ones it left.
      */
     CHILD1("--connect-gated", capgate_child_connect),
+    CHILD1("--global-destroy-child", capgate_child_global_destroy),
+    CHILD0("--global-leak-child", capgate_child_global_leak),
     CHILD3("--capgate-holder", capgate_child_holder),
     CHILDV("--capgate-record", 6, 6, mode_capgate_record),
     CHILDV("--dup-attack", 2, 0, capgate_child_dup_attack),

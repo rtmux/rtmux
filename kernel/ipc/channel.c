@@ -122,6 +122,7 @@ retry_add:
     if (kap->flags & RTMUX_FLG_CHF_GLOBAL) {
         if (chp->reply_queue)
             crash();
+        ((global_channel_t *) chp)->creator = act->process->pid;
     }
 
     if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
@@ -358,6 +359,63 @@ static void global_chancons_release(global_channel_t *gchp)
     } while (cop);
 }
 
+/* A global channel has no owning process (chp->process is NULL): its creator
+ * may destroy it, and so may an IPC administrator. A loading child holds every
+ * cap transiently, so that window is excluded as for RTMUX_FLG_CHF_NET_MSG.
+ */
+static inline __attribute__((always_inline)) bool global_channel_may_destroy(
+    const process_t *prp,
+    const channel_t *chp)
+{
+    if (((const global_channel_t *) chp)->creator == prp->pid)
+        return true;
+    return !(prp->flags & RTMUX_FLG_PROC_LOADING) &&
+           (prp->priv_caps & RTMUX_PRIV_CAP_IPC);
+}
+
+/* Whether the exit of prp may destroy the global channel in slot i, under
+ * global_channel_slock: prp created it, and no destroy kcall has claimed it, or
+ * the claim is this thread's (a restarted sweep) or prp's own. prp's exit runs
+ * once it has no threads left, so a destroy prp began cannot be resumed by its
+ * caller; one another process began is left to that destroyer.
+ */
+static inline bool global_channel_reapable(const process_t *prp,
+                                           const channel_t *chp,
+                                           vector_t *vec,
+                                           unsigned i,
+                                           const thread_t *act)
+{
+    const global_channel_t *gcp = (const global_channel_t *) chp;
+
+    return gcp->creator == prp->pid &&
+           (((uintptr_t) VEC(vec, i) & 2) == 0 || chp->destroyer == act ||
+            gcp->destroyer_pid == prp->pid);
+}
+
+/* Free a global channel's spare buffer and the messages queued on its
+ * reply_queue. Shared by both destroy paths.
+ */
+static inline __attribute__((always_inline)) void global_channel_free_msgs(
+    channel_t *chp)
+{
+    struct global_msg_entry *global_msg;
+    global_channel_t *global_channel = (global_channel_t *) chp;
+
+    if (global_channel->free) {
+        _sfree(global_channel->free,
+               global_channel->buffer_size + sizeof(*global_msg));
+    }
+
+    kspinlock_lock(&chp->lock);
+    while ((global_msg = (struct global_msg_entry *) chp->reply_queue)) {
+        chp->reply_queue = (void *) global_msg->next;
+        kspinlock_unlock(&chp->lock);
+        _sfree(global_msg, global_channel->buffer_size + sizeof(*global_msg));
+        kspinlock_lock(&chp->lock);
+    }
+    kspinlock_unlock(&chp->lock);
+}
+
 /* Shared by both destroy paths. The kcall destroyer resumes by thread identity;
  * bulk teardown (after exec or exit) resumes abandoned slots.
  */
@@ -439,10 +497,15 @@ static inline __attribute__((always_inline)) int channel_retire(
     if (!chp)
         return EINVAL;
 
-    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+    /* A global channel was allocated uncharged (object_alloc(NULL, ...)), so it
+     * is freed uncharged: charging it to the destroyer drifted its limit.
+     */
+    if (chp->flags & RTMUX_FLG_CHF_GLOBAL) {
         souls = &global_channel_souls;
-    else
+        prp = NULL;
+    } else {
         souls = &channel_souls;
+    }
 
     global_channel_revoke_gates(chp);
     rcu_sched_synchronize();
@@ -473,6 +536,20 @@ int _channel_destroy(process_t *prp, int chid_arg)
     if (!chp || chp->type != TYPE_CHANNEL) {
         kspinlock_unlock(chvec_lock);
         return EINVAL;
+    }
+
+    /* Teardown destroys only the global channels prp created. Checked under
+     * chvec_lock, since global_channels_reap's scan has dropped it; a claim
+     * taken over becomes this thread's, so a restart resumes it.
+     */
+    if (chvec == &global_channel_vector) {
+        thread_t *act = get_active_thread(get_cpunum());
+
+        if (!global_channel_reapable(prp, chp, chvec, chid, act)) {
+            kspinlock_unlock(chvec_lock);
+            return EINVAL;
+        }
+        chp->destroyer = act;
     }
 
     if (chp->flags & RTMUX_FLG_CHF_NET_MSG) {
@@ -582,10 +659,43 @@ send_done:
         for (i = 0; i < prp->chancons.nentries; ++i)
             chancon_release(prp, chp, i, prp->terming_priority);
     } else {
+        global_channel_free_msgs(chp);
         global_chancons_release((global_channel_t *) chp);
     }
 
     return channel_retire(prp, chp, chvec, chvec_lock, chid);
+}
+
+/* Process exit: destroy the global channels prp created. The scan drops
+ * global_channel_slock before each destroy, and _channel_destroy re-checks the
+ * creator under it. EAGAIN or EBUSY from a destroy is returned so the caller
+ * restarts the sweep.
+ */
+int global_channels_reap(process_t *prp)
+{
+    thread_t *act = get_active_thread(get_cpunum());
+
+    for (unsigned i = 0;; ++i) {
+        channel_t *chp;
+        bool mine;
+        int rc;
+
+        kspinlock_lock(&global_channel_slock);
+        if (i >= global_channel_vector.nentries) {
+            kspinlock_unlock(&global_channel_slock);
+            return EOK;
+        }
+        chp = vector_lookup2(&global_channel_vector, i);
+        mine =
+            chp && chp->type == TYPE_CHANNEL &&
+            global_channel_reapable(prp, chp, &global_channel_vector, i, act);
+        kspinlock_unlock(&global_channel_slock);
+        if (!mine)
+            continue;
+        rc = _channel_destroy(prp, (int) (i | RTMUX_GLOBAL_CHANNEL));
+        if (rc == EAGAIN || rc == EBUSY)
+            return rc;
+    }
 }
 
 /* channel_destroy kcall: wakes every queued thread with ESRCH. Restartable. */
@@ -624,12 +734,22 @@ int kdecl ksys_channel_destroy(thread_t *act,
      * that set the flag may resume via KCALL_RESTART; a concurrent destroy of
      * the same chid must not drain the queues underneath it.
      */
-    if (((uintptr_t) VEC(chvec, chid) & 2) != 0) {
+    if (__builtin_expect(((uintptr_t) VEC(chvec, chid) & 2) != 0, 0)) {
         if (chp->destroyer != act) {
             kspinlock_unlock(chvec_lock);
             return EINVAL;
         }
     } else {
+        /* A local channel is always prp's own; a global one has no process and
+         * is the caller's only if it created it.
+         */
+        if (__builtin_expect(chp->process != prp, 0)) {
+            if (!global_channel_may_destroy(prp, chp)) {
+                kspinlock_unlock(chvec_lock);
+                return EPERM;
+            }
+            ((global_channel_t *) chp)->destroyer_pid = prp->pid;
+        }
         chp->destroyer = act; /* claim on the first, unflagged pass */
     }
 
@@ -755,27 +875,8 @@ int kdecl ksys_channel_destroy(thread_t *act,
             KSYS_PREEMPT(act, ENOERROR);
         }
     } else {
-        if (chp->flags & RTMUX_FLG_CHF_GLOBAL) {
-            struct global_msg_entry *global_msg;
-            global_channel_t *global_channel = (global_channel_t *) chp;
-
-            if (global_channel->free) {
-                _sfree(global_channel->free,
-                       global_channel->buffer_size + sizeof(*global_msg));
-            }
-
-            /* Global messages are queued on reply_queue. */
-            kspinlock_lock(&chp->lock);
-            while (
-                (global_msg = (struct global_msg_entry *) chp->reply_queue)) {
-                chp->reply_queue = (void *) global_msg->next;
-                kspinlock_unlock(&chp->lock);
-                _sfree(global_msg,
-                       global_channel->buffer_size + sizeof(*global_msg));
-                kspinlock_lock(&chp->lock);
-            }
-            kspinlock_unlock(&chp->lock);
-        }
+        /* Global messages are queued on reply_queue. */
+        global_channel_free_msgs(chp);
     }
 
     if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {

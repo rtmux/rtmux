@@ -1640,6 +1640,100 @@ static void test_capgate_holder_and_stranger(void)
     (void) channel_destroy(chid);
 }
 
+/* A global channel belongs to its creator: syscall_testing
+ * --global-destroy-child <chid> is a second process, holding no
+ * RTMUX_PRIV_CAP_IPC, that tries to destroy the parent's channel. Exit 0 iff
+ * the destroy is refused with EPERM.
+ */
+int capgate_child_global_destroy(const char *chid_arg)
+{
+    int chid = (int) strtol(chid_arg, NULL, 0);
+
+    errno = 0;
+    if (channel_destroy(chid) == -1 && errno == EPERM)
+        return EXIT_SUCCESS;
+    return EXIT_FAILURE;
+}
+
+/* syscall_testing --global-leak-child: create global channels, one of them
+ * gated, and exit without destroying them, for the parent to see them reaped.
+ */
+int capgate_child_global_leak(void)
+{
+    uint64_t cap = 0;
+
+    if (channel_create(RTMUX_FLG_CHF_GLOBAL) == -1 ||
+        channel_create_cap(0, &cap) == -1)
+        return EXIT_FAILURE;
+    return EXIT_SUCCESS;
+}
+
+static int capgate_spawn_wait(char *const argv[])
+{
+    pid_t pid;
+    int status;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0)
+        return -1;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+/* A second process may not destroy a global channel it did not create, and the
+ * refused destroy leaves the channel whole: the creator still connects to it
+ * and destroys it.
+ */
+static void test_global_channel_foreign_destroy(void)
+{
+    char chid_str[24];
+    char *argv[] = {"syscall_testing", "--global-destroy-child", chid_str, NULL};
+    int chid, coid, rc;
+
+    chid = channel_create(RTMUX_FLG_CHF_GLOBAL);
+    if (chid == -1) {
+        test_fail("global channel foreign destroy", strerror(errno));
+        return;
+    }
+    snprintf(chid_str, sizeof chid_str, "%d", chid);
+    rc = capgate_spawn_wait(argv);
+    check(rc == EXIT_SUCCESS,
+          "a non-creator destroy of a global channel fails with EPERM",
+          "the second process destroyed it or got another error");
+
+    coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    check(coid != -1, "the global channel survives a refused destroy",
+          strerror(errno));
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    errno = 0;
+    rc = channel_destroy(chid);
+    check(rc == 0, "the creator destroys its global channel", strerror(errno));
+}
+
+/* A creator's global channels do not outlive it: its exit destroys them, so
+ * the global channel pool returns to where it was before the child ran.
+ */
+static void test_global_channel_exit_reap(void)
+{
+    static const char *const key = "soul.global_channel.used";
+    char *argv[] = {"syscall_testing", "--global-leak-child", NULL};
+    char detail[128];
+    long before = -1, after = -1;
+    int rc, settled;
+
+    if (kstats_quiet(-1, &key, &before, 1) != 0) {
+        test_fail("global channels reaped at creator exit", "no kstats sample");
+        return;
+    }
+    rc = capgate_spawn_wait(argv);
+    settled = kstats_wait(-1, key, before, 0, &after);
+    snprintf(detail, sizeof detail, "child exit %d; %s %ld before, %ld after", rc,
+             key, before, after);
+    check(rc == EXIT_SUCCESS && settled == 0 && after == before,
+          "global channels are reaped when their creator exits", detail);
+}
+
 static void capgate_thread_stub(union sigval v)
 {
     (void) v;
@@ -4223,6 +4317,8 @@ void test_capgate(void)
     test_capgate_holder_and_stranger();
     test_capgate_delegated_revoked();
     test_capgate_holder_record();
+    test_global_channel_foreign_destroy();
+    test_global_channel_exit_reap();
     test_capgate_cross_process_thread_denied();
     test_proc_cap_spawn();
     test_native_reply_opt_in();

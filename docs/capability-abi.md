@@ -222,7 +222,7 @@ or cross-object variants must use a held capability or fail closed.
 | `__KSYS_MSG_RECEIVENOTIFICATIONV` | held channel | Receives notifications only on a caller-held channel. |
 | `__KSYS_MSG_VERIFY_EVENT` | live event target | Verifies caller-supplied event metadata; grants no new authority. |
 | `__KSYS_CHANNEL_CREATE` | caller-owned channel | Creates only a caller-owned channel; gated globals mint a caller-held gate cap. |
-| `__KSYS_CHANNEL_DESTROY` | caller-owned channel | Destroys only the caller-owned channel and revokes gate caps before free. |
+| `__KSYS_CHANNEL_DESTROY` | caller-owned channel | Destroys only the caller-owned channel and revokes gate caps before free. A global channel is owned by the process that created it (`global_channel_t.creator`): a destroy from any other process needs `RTMUX_PRIV_CAP_IPC` (`EPERM` otherwise), and the creator's exit destroys the global channels it left. |
 | `__KSYS_CHANNEL_SPARE0` | closed slot | Reserved; returns `ENOSYS` and grants no authority. |
 | `__KSYS_CHANNEL_SPARE1` | closed slot | Reserved; returns `ENOSYS` and grants no authority. |
 | `__KSYS_CONNECT_ATTACH` | endpoint or object gate | Attaches only to public endpoints or gated endpoints authorized by a held cap. |
