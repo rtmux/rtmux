@@ -1,27 +1,25 @@
 /*
- * Shared serial I/O service handlers and line discipline.
+ * Shared part of the user-space serial drivers: the /dev/ser1 I/O service and
+ * its terminal line discipline, the raw RX ring, the interrupt service thread
+ * and the start of the service. The driver keeps the UART: its MMIO delegation
+ * and mapping, set-up, RX drain and TX (see serial.h).
  *
- * The including driver must provide:
- *   static void tx_byte(uint8_t c);
- *   static int rxbuf_get(void);
- *   static void tx_drain(void);   // block until the transmitter is idle
- *   static int tx_break(void);    // assert a line break; EOK or an errno
- *
- * Include exactly once per driver translation unit. The file-scope static state
- * below assumes one dispatch thread: ser_read, ser_notify and
- * rx_notification_handler run serially through the same dispatcher.
+ * The file-scope static state assumes one dispatch thread: ser_read, ser_notify
+ * and rx_notification_handler run serially through the same dispatcher. The IST
+ * is the only producer of the raw RX ring and the dispatch thread its only
+ * consumer.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#ifndef RTMUX_DEVC_COMMON_SERIAL_SERVICE_H
-#define RTMUX_DEVC_COMMON_SERIAL_SERVICE_H
-
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -29,6 +27,7 @@
 #include <sys/ioserv.h>
 #include <sys/ioserv-tty.h>
 #include <sys/dispatch.h>
+#include <sys/priority-bands.h>
 #include <sys/rtmux-core.h>
 #include <sys/procmsg.h>
 #include <signal.h>
@@ -36,7 +35,45 @@
 #include <sys/ioserv-ldisc.h>
 #include <devctl/common.h>
 #include <devctl/tty.h>
-#include "../include/io-oflag.h"
+#include <sys/ioserv-devctl.h>
+#include "serial.h"
+
+/* Notification code used by the IST to notify the dispatch thread. */
+#define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
+
+#define RTMUX_SERIAL_RXBUF_SIZE 256
+
+/* The raw RX ring: the IST writes bytes with rxbuf_put(); the dispatch thread
+ * consumes them through rxbuf_get() before the line discipline cooks them.
+ */
+static uint8_t rxbuf[RTMUX_SERIAL_RXBUF_SIZE];
+static volatile unsigned rx_head;
+static volatile unsigned rx_tail;
+
+static int rxbuf_get(void)
+{
+    uint8_t c;
+
+    if (rx_head == rx_tail)
+        return -1;
+    c = rxbuf[rx_tail % RTMUX_SERIAL_RXBUF_SIZE];
+    rx_tail++;
+    return c;
+}
+
+void rxbuf_put(uint8_t c)
+{
+    unsigned next = rx_head + 1;
+
+    if ((next - rx_tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
+        rxbuf[rx_head % RTMUX_SERIAL_RXBUF_SIZE] = c;
+        rx_head = next;
+    }
+}
+
+static const char *serial_name; /* the driver's, for its messages */
+static int uart_vector;         /* the UART's interrupt vector */
+static int notification_coid;   /* the connection the IST notifies through */
 
 static struct termios ser_termios;
 static pid_t ser_pgrp;
@@ -151,8 +188,36 @@ static int ser_signal_char(int c)
 
     /* roottask unbinds a session that ends. A failure here may only mean that
      * it has not finished binding this one, so the claim stays.
+     *
+     * kext_signal_deliver picks the priority the group is signalled at, but
+     * roottask handles this request at the priority it is sent at. The
+     * character can be drained while this thread serves a client's request at
+     * that client's priority, the foreground job's own write among them, and a
+     * roottask thread at the job's priority never runs while a job spins at it,
+     * so the signal would not even be posted. Send at the interrupt thread's
+     * priority, as the interrupt path does.
+     *
+     * Only the base is raised, and only when the thread runs below that
+     * priority now (sched_curpriority, its effective priority). A SchedSet
+     * keeps a client's request loan (thread_end_notification_loan in
+     * kernel/include/thread-prio.h ends only a notification's), so restoring
+     * the base cannot leave a request below its client. It does end a
+     * notification loan, and the RX notification (rx_notification_handler)
+     * lends RTMUX_PRIO_DEVICE_IST: there the thread already runs at that
+     * priority, and setting the base would end the loan and finish the RX work
+     * at the base once restored.
      */
-    (void) ser_jobctl(_PROC_JOBCTL_SIGFG, ser_sid, sig, NULL);
+    {
+        struct sched_param own, ist = {.sched_priority = RTMUX_PRIO_DEVICE_IST};
+        int policy = __sched_get(0, 0, &own);
+        int raised = policy != -1 &&
+                     own.sched_curpriority < RTMUX_PRIO_DEVICE_IST &&
+                     __sched_set(0, 0, SCHED_RR, &ist) != -1;
+
+        (void) ser_jobctl(_PROC_JOBCTL_SIGFG, ser_sid, sig, NULL);
+        if (raised)
+            (void) __sched_set(0, 0, policy, &own);
+    }
     return 1;
 }
 
@@ -462,19 +527,9 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     int err;
 
     /* What changes the line, or its input, is the holder's. */
-    switch (msg->i.devctl_cmd) {
-    case DEVCTL_TTY_SET_ATTR:
-    case DEVCTL_TTY_SET_ATTR_DRAIN:
-    case DEVCTL_TTY_SET_ATTR_FLUSH:
-    case DEVCTL_TTY_FLUSH:
-    case DEVCTL_TTY_FLOW:
-    case DEVCTL_TTY_SENDBREAK:
-        if ((err = ser_access(ctp, ocb, EPERM)) != 0)
-            return err;
-        break;
-    default:
-        break;
-    }
+    if (ioserv_tty_holder_cmd(msg->i.devctl_cmd) &&
+        (err = ser_access(ctp, ocb, EPERM)) != 0)
+        return err;
 
     switch (msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
@@ -492,13 +547,7 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     case DEVCTL_TTY_SET_ATTR:
     case DEVCTL_TTY_SET_ATTR_DRAIN:
     case DEVCTL_TTY_SET_ATTR_FLUSH:
-        /* Reject a short payload before consuming it as termios state: check
-         * both the caller's claimed nbytes and the bytes actually received
-         * (ctp->size), so a forged short message cannot make us read stale
-         * dispatch-buffer bytes.
-         */
-        if (msg->i.nbytes < (int32_t) sizeof(struct termios) ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof(struct termios))
+        if (!ioserv_devctl_sent(ctp, msg, sizeof(struct termios)))
             return EINVAL;
         int flush = msg->i.devctl_cmd == DEVCTL_TTY_SET_ATTR_FLUSH;
         if (flush)
@@ -530,8 +579,7 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     case DEVCTL_TTY_SET_PGRP: {
         pid_t pgrp;
 
-        if (msg->i.nbytes < (int32_t) sizeof(pid_t) ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof(pid_t))
+        if (!ioserv_devctl_sent(ctp, msg, sizeof(pid_t)))
             return EINVAL;
 
         /* Roottask checks that this is the caller's controlling terminal and
@@ -550,26 +598,19 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
          */
         if (ctp->info.pid != ROOTTASK_PID)
             return EPERM;
-        if (msg->i.nbytes < (int32_t) sizeof(pid_t) ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof(pid_t) ||
-            *(pid_t *) data < 0)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof(pid_t)) || *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
         ser_sid = ser_pgrp = *(pid_t *) data;
         break;
     case DEVCTL_TTY_SET_OWNER:
         if (ctp->info.pid != ROOTTASK_PID)
             return EPERM; /* only roottask says who holds the line */
-        if (msg->i.nbytes < (int32_t) sizeof data->owner ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof data->owner)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof data->owner))
             return EINVAL;
         ser_set_owner(&data->owner);
         break;
     case DEVCTL_TTY_FLUSH:
-        /* nbytes is caller-supplied; reject a short payload (by claim and by
-         * received extent) before reading the queue selector.
-         */
-        if (msg->i.nbytes < (int32_t) sizeof data->qsel ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof data->qsel)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof data->qsel))
             return EINVAL;
         if (data->qsel == TCIFLUSH || data->qsel == TCIOFLUSH)
             serial_flush_input();
@@ -583,8 +624,7 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     case DEVCTL_TTY_SENDBREAK:
         return tx_break();
     case DEVCTL_TTY_FLOW:
-        if (msg->i.nbytes < (int32_t) sizeof data->flow ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof data->flow)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof data->flow))
             return EINVAL;
         switch (data->flow) {
         case TCIOFF:
@@ -607,11 +647,7 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         return ENOSYS;
     }
 
-    if (nbytes) {
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + nbytes);
-    }
-    return EOK;
+    return nbytes ? ioserv_devctl_reply(ctp, msg, data, nbytes) : EOK;
 }
 
 /* Conditions in want satisfied now. Input means a read would return a byte at
@@ -798,4 +834,117 @@ static const ioserv_connect_ops_t ser_connect_funcs = {
     .open = ser_open,
 };
 
-#endif
+/* Write "<driver>: what" to the debug console. */
+static void serial_log(const char *what)
+{
+    dbgprintf("%s: %s\n", serial_name, what);
+}
+
+/* The interrupt service thread: drain the RX FIFO into the receive buffer and
+ * wake the dispatch thread, once before the first unmask and again after every
+ * interrupt. It returns, leaving /dev/ser1 with no RX, when it cannot be given
+ * its priority, I/O privilege or the UART's interrupt.
+ */
+static void *serial_ist(void *arg)
+{
+    struct sched_param sp = {.sched_priority = RTMUX_PRIO_DEVICE_IST};
+    int iid;
+
+    (void) arg;
+    if (__sched_set(0, 0, SCHED_RR, &sp) == -1) {
+        dbgprintf("serial: cannot set interrupt thread priority\n");
+        return NULL;
+    }
+
+    /* The IST needs I/O privilege for interrupt_attach_thread/interrupt_wait.
+     */
+    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
+        serial_log("thread_ctl IO failed");
+        return NULL;
+    }
+
+    iid = interrupt_attach_thread(uart_vector, 0);
+    if (iid == -1) {
+        serial_log("interrupt_attach_thread failed");
+        return NULL;
+    }
+
+    /* Drain once before first unmask; UART state and notification channel are
+     * initialized before the interrupt source can fire.
+     */
+    if (uart_drain_rx())
+        msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
+                              NOTIFICATION_CODE_RX, 0);
+    __interrupt_unmask(uart_vector, iid);
+
+    for (;;) {
+        interrupt_wait(0, NULL);
+        (void) uart_drain_rx();
+        msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
+                              NOTIFICATION_CODE_RX, 0);
+        __interrupt_unmask(uart_vector, iid);
+    }
+
+    return NULL;
+}
+
+int serial_serve(const char *name, int vector)
+{
+    dispatch_t *dpp;
+    dispatch_context_t *dctp;
+    pthread_t ist_tid;
+    int ser_id;
+
+    serial_name = name;
+    uart_vector = vector;
+    serial_termios_init();
+
+    dpp = dispatch_create();
+    if (!dpp) {
+        serial_log("dispatch_create failed");
+        return 1;
+    }
+
+    ser_id = ioserv_attach(dpp, NULL, "/dev/ser1", _FTYPE_ANY, 0,
+                           &ser_connect_funcs, &ser_io_funcs, NULL);
+    if (ser_id == -1 || ioserv_devino(ser_id, &ser_devno, &ser_inode) == -1) {
+        serial_log("ioserv_attach failed");
+        return 1;
+    }
+
+    /* The side-channel connection the IST notifies through. */
+    notification_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+    if (notification_coid == -1) {
+        serial_log("message_connect failed");
+        return 1;
+    }
+
+    if (ser_create_read_timer() != 0) {
+        serial_log("read timer create failed");
+        return 1;
+    }
+
+    notification_attach(dpp, 0, NOTIFICATION_CODE_RX, rx_notification_handler,
+                        NULL);
+
+    if (pthread_create(&ist_tid, NULL, serial_ist, NULL) != 0) {
+        serial_log("pthread_create failed");
+        return 1;
+    }
+
+    /* Before the detach, so that the parent still sees this failure. */
+    dctp = dispatch_context_alloc(dpp);
+    if (!dctp) {
+        serial_log("dispatch_context_alloc failed");
+        return 1;
+    }
+
+    /* Detach from parent after initialization is complete. */
+    rtmux_detach(EXIT_SUCCESS);
+
+    for (;;) {
+        dctp = dispatch_block(dctp);
+        if (dctp)
+            dispatch_handler(dctp);
+    }
+}

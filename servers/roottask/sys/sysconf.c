@@ -59,9 +59,9 @@ static const long roottask_sysconf_table[] = {
     _CONF_VALUE_NUM | _SC_SAVED_IDS, 1, _CONF_VALUE_NUM | _SC_NZERO, 20,
     _CONF_VALUE_NUM | _SC_RTSIG_MAX, (SIGRTMAX - SIGRTMIN) + 1,
 
-    /* PID_MASK and VECTOR_MAX live in kernel/core/macros.h (kernel-internal).
-     * Hardcoded here with the same values to avoid pulling macros.h into
-     * roottask. Stay in lockstep if kernel ever changes them.
+    /* PID_MASK and VECTOR_MAX live in kernel/include/core/macros.h. Hardcoded
+     * here with the same values to avoid pulling macros.h into roottask. Stay
+     * in lockstep if kernel ever changes them.
      */
     _CONF_VALUE_MIN | _SC_CHILD_MAX, 0xfff - 2, /* PID_MASK - 2 */
     _CONF_VALUE_MAX | _SC_THREAD_STACK_MIN, PTHREAD_STACK_MIN,

@@ -54,12 +54,12 @@ int io_read(ioserv_context_t *ctp, io_read_t *msg, struct slog_ocb *ocb)
         return IOSERV_NOREPLY;
     }
 
-    /* Calculate the number of ints we can transfer. To keep the clients life
-     * easy we never return a partial event.
+    /* Calculate the number of ints we can transfer: whole events only, as many
+     * as fit the client's n ints.
      */
     for (cnt = 0, ptrend = ptr; ptrend != trp->put;) {
         i = (unsigned) _SLOG_GETCOUNT(*ptrend) + _SLOG_HDRINTS;
-        if (i + cnt >= n)
+        if (i + cnt > n)
             break;
 
         cnt += i;

@@ -1511,16 +1511,19 @@ void kext_signal_deliver(void *arg)
     channel_t *chp;
     int status;
 
-    /* Terminal-generated signals carry the dispatcher's receive priority
-     * through to the process. Ordinary signals leave the receiver at base.
+    /* A terminal-generated signal (no sender, SIGINT, SIGQUIT or SIGTSTP) is
+     * delivered at the interrupt thread's priority, capped below the privileged
+     * band. The tty driver's request may arrive at any priority, a client's it
+     * was serving when the character was drained among them, and a signal at
+     * the foreground job's priority never preempts a job that spins at it.
+     * Ordinary signals leave the receiver at base.
      */
     unsigned prio = RTMUX_PRIO_SERVER;
     if (!spid && (kap->signo == SIGINT || kap->signo == SIGQUIT ||
                   kap->signo == SIGTSTP)) {
         unsigned limit = min(kopt.priv_prio - 1U, RTMUX_PRIO_DEVICE_IST);
         if (limit)
-            prio = min((unsigned) act->priority, limit) |
-                   _NOTIFICATION_PRIO_SIGNAL;
+            prio = limit | _NOTIFICATION_PRIO_SIGNAL;
     }
 
     if (!(prp = kext_pin_pid(act, kap->pid)))

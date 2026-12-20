@@ -213,7 +213,7 @@ $(BUILD_BASE)/pci-args-test: $(TEST_DIR)/test-pci-args.c ../../servers/pci/args.
 # IPC calls stubbed (the host libc has no ssp/string.h, so fortify is off).
 SERIAL_DIR = ../../userland/dev-serial-common
 NOTIFY_LIST = ../../lib/libc/ioserv/notify-list.c ../../lib/libc/ioserv/tty-ldisc.c
-$(BUILD_BASE)/serial-reply-test: $(TEST_DIR)/test-serial-reply.c $(SERIAL_DIR)/serial-service.h \
+$(BUILD_BASE)/serial-reply-test: $(TEST_DIR)/test-serial-reply.c $(SERIAL_DIR)/serial.c \
                                  $(NOTIFY_LIST) ../../internal/include/sys/ioserv-tty.h \
                                  ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
 	@mkdir -p $(@D)

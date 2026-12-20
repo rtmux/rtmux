@@ -187,6 +187,19 @@ typedef struct _ioserv_ops {
 _Static_assert(offsetof(ioserv_ops_t, read) == sizeof(void *),
                "ioserv_ops_t flags must fit in the padding after nfuncs");
 
+/* The sync handler of a service with nothing to flush (read-only, or RAM with
+ * no slower durable tier): fsync() and fdatasync() are complete at once.
+ */
+static inline int ioserv_sync_nothing(ioserv_context_t *ctp,
+                                      io_sync_t *msg,
+                                      IOSERV_OCB_T *ocb)
+{
+    (void) ctp;
+    (void) msg;
+    (void) ocb;
+    return 0;
+}
+
 #define IOSERV_NOREPLY \
     ((int) (~0u ^       \
             (~0u >>     \

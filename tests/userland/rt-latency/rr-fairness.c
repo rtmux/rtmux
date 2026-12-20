@@ -29,6 +29,8 @@
 #include <time.h>
 #include <sys/rtmux-core.h>
 
+#include "probe-util.h"
+
 #define WORK_MS 500  /* fair-share measurement window */
 #define RR_PRIO 20   /* both RR workers share this priority */
 #define HI_PRIO 40   /* preemptor priority (FIFO) */
@@ -42,30 +44,6 @@
 
 static atomic_int stop_workers;
 static atomic_int hi_ran;
-
-static int pin_to_cpu(unsigned cpu)
-{
-    unsigned size = 1U;
-    size_t bytes =
-        sizeof(struct _thread_runmask) + 2U * size * sizeof(unsigned);
-    struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
-    unsigned *inherit;
-    unsigned mask = 0;
-    int rc;
-
-    if (!m)
-        return -1;
-    RMSK_SET(cpu, &mask);
-    m->size = size;
-    runmask = (unsigned *) (m + 1);
-    inherit = runmask + size;
-    runmask[0] = mask;
-    inherit[0] = mask;
-    rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
-    free(m);
-    return rc;
-}
 
 static int set_prio(int policy, int priority)
 {
@@ -98,20 +76,6 @@ static void *hi_worker(void *arg)
         return NULL;
     atomic_store_explicit(&hi_ran, 1, memory_order_release);
     return NULL;
-}
-
-static int sleep_ms(unsigned ms)
-{
-    struct timespec ts = {
-        .tv_sec = ms / 1000U,
-        .tv_nsec = (long) (ms % 1000U) * 1000000L,
-    };
-
-    while (nanosleep(&ts, &ts) != 0) {
-        if (errno != EINTR)
-            return -1;
-    }
-    return 0;
 }
 
 int main(void)

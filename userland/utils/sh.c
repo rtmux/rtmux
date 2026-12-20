@@ -3797,6 +3797,7 @@ static int run_external(struct sh *sh,
                         const char *label,
                         int close_fd)
 {
+    const int stdio_fd[3] = {in_fd, out_fd, err_fd};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_t *actions_p = NULL;
     posix_spawnattr_t attr;
@@ -3814,33 +3815,16 @@ static int run_external(struct sh *sh,
      * so the child's own opens take the lowest free numbers as in any shell.
      */
     for (int k = 0; k < 3; k++) {
-        int fd = k == 0 ? in_fd : k == 1 ? out_fd : err_fd;
-
-        if (fd == SH_FD_CLOSED &&
+        if (stdio_fd[k] == SH_FD_CLOSED &&
             (err = posix_spawn_file_actions_addclose(&actions, k)) != EOK)
             goto fail;
     }
-    if (in_fd >= 0 && in_fd != STDIN_FILENO) {
-        err = posix_spawn_file_actions_adddup2(&actions, in_fd, STDIN_FILENO);
-        if (err != EOK)
-            goto fail;
-        err = posix_spawn_file_actions_addclose(&actions, in_fd);
-        if (err != EOK)
-            goto fail;
-    }
-    if (out_fd >= 0 && out_fd != STDOUT_FILENO) {
-        err = posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
-        if (err != EOK)
-            goto fail;
-        err = posix_spawn_file_actions_addclose(&actions, out_fd);
-        if (err != EOK)
-            goto fail;
-    }
-    if (err_fd >= 0 && err_fd != STDERR_FILENO) {
-        err = posix_spawn_file_actions_adddup2(&actions, err_fd, STDERR_FILENO);
-        if (err != EOK)
-            goto fail;
-        err = posix_spawn_file_actions_addclose(&actions, err_fd);
+    for (int k = 0; k < 3; k++) {
+        if (stdio_fd[k] < 0 || stdio_fd[k] == k)
+            continue;
+        err = posix_spawn_file_actions_adddup2(&actions, stdio_fd[k], k);
+        if (err == EOK)
+            err = posix_spawn_file_actions_addclose(&actions, stdio_fd[k]);
         if (err != EOK)
             goto fail;
     }
@@ -3945,18 +3929,14 @@ static int builtin_exec(char **argv, int in_fd, int out_fd, int err_fd)
     int err;
 
     if (!argv[1]) {
-        if (in_fd == SH_FD_CLOSED)
-            close(STDIN_FILENO);
-        if (out_fd == SH_FD_CLOSED)
-            close(STDOUT_FILENO);
-        if (err_fd == SH_FD_CLOSED)
-            close(STDERR_FILENO);
-        if (in_fd >= 0 && in_fd != STDIN_FILENO)
-            dup2(in_fd, STDIN_FILENO);
-        if (out_fd >= 0 && out_fd != STDOUT_FILENO)
-            dup2(out_fd, STDOUT_FILENO);
-        if (err_fd >= 0 && err_fd != STDERR_FILENO)
-            dup2(err_fd, STDERR_FILENO);
+        const int want[3] = {in_fd, out_fd, err_fd};
+
+        for (int k = 0; k < 3; k++)
+            if (want[k] == SH_FD_CLOSED)
+                close(k);
+        for (int k = 0; k < 3; k++)
+            if (want[k] >= 0 && want[k] != k)
+                dup2(want[k], k);
         return 0;
     }
     if (sh_redir_apply(in_fd, out_fd, err_fd, saved) != 0) {
@@ -5055,6 +5035,21 @@ static const char *heredoc_body_line(const char *bl, bool strip)
     return bl;
 }
 
+/* The index of the line that ends the here-document opened at line i, or to
+ * when no line before to does.
+ */
+static int heredoc_end(const struct sh_script *sc,
+                       int i,
+                       int to,
+                       const char *delim,
+                       bool strip)
+{
+    for (int j = i + 1; j < to; j++)
+        if (!strcmp(heredoc_body_line(sc->line[j], strip), delim))
+            return j;
+    return to;
+}
+
 /* Keep here-document body lines intact during continuation processing. */
 static int heredoc_skip(struct sh_script *sc, int i, int to, char *line)
 {
@@ -5062,14 +5057,13 @@ static int heredoc_skip(struct sh_script *sc, int i, int to, char *line)
     bool strip;
     bool quoted;
     char *hh = sh_heredoc_find(line);
+    int end;
 
     if (!hh)
         return i;
     sh_heredoc_delim(hh, delim, sizeof(delim), &strip, &quoted);
-    for (int j = i + 1; j < to; j++)
-        if (!strcmp(heredoc_body_line(sc->line[j], strip), delim))
-            return j;
-    return to - 1;
+    end = heredoc_end(sc, i, to, delim, strip);
+    return end < to ? end : to - 1;
 }
 
 /* Whether line goes on on the next one: it ends in an unquoted &&, || or |
@@ -5581,6 +5575,7 @@ static int run_heredoc(struct sh *sh,
     size_t bcap = 0;
     size_t n;
     int i;
+    int end;
     int pfd[2];
     int rc;
 
@@ -5607,11 +5602,10 @@ static int run_heredoc(struct sh *sh,
     }
 
     /* Gather body lines up to one equal to the delimiter, bounded by `to`. */
-    for (i = *ip + 1; i < to; i++) {
+    end = heredoc_end(sc, *ip, to, delim, strip);
+    for (i = *ip + 1; i < end; i++) {
         const char *bl = heredoc_body_line(sc->line[i], strip);
 
-        if (!strcmp(bl, delim))
-            break;
         if (append_str(&body, &blen, &bcap, bl) != 0 ||
             append_char(&body, &blen, &bcap, '\n') != 0) {
             free(body);
@@ -5619,7 +5613,7 @@ static int run_heredoc(struct sh *sh,
             return 2;
         }
     }
-    if (i >= to)
+    if (end >= to)
         fprintf(stderr,
                 "sh: warning: here-document delimited by end-of-file "
                 "(wanted `%s')\n",
@@ -5630,7 +5624,7 @@ static int run_heredoc(struct sh *sh,
         free(cmd);
         return 2;
     }
-    *ip = i < to ? i : to - 1;
+    *ip = end < to ? end : to - 1;
     if (!quoted) {
         char *ex = expand_string(sh, body);
 
@@ -5652,7 +5646,7 @@ static int run_heredoc(struct sh *sh,
         fprintf(stderr, "sh: here-document: %s\n", strerror(errno));
         free(body);
         free(cmd);
-        *ip = i < to ? i : to - 1;
+        *ip = end < to ? end : to - 1;
         return 1;
     }
 

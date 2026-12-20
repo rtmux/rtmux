@@ -102,7 +102,6 @@ MEM_OBJECTS = \
 	mem/$(ARCH)/pte-temp-map.o \
 	mem/pa.o \
 	mem/as/debuginfo.o \
-	mem/as/dup.o \
 	mem/as/madvise.o \
 	mem/as/mapinfo.o \
 	mem/as/mcreate.o \

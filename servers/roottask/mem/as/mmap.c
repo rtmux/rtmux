@@ -926,12 +926,6 @@ int as_mmap(pid_t pid,
 #endif
     }
 
-    /* RUSH3: We can get more sophisticated and only zero the temp mapping
-     * RUSH3: area size if the [vaddr, mm->end) range is overlapping with RUSH3:
-     * it.
-     */
-    tmp->tmap_size = 0;
-
     anmem_off = ~(off64_t) 0;
     if (!obp) {
         obp = anmem_obp;

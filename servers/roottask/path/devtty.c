@@ -41,15 +41,8 @@ static int tty_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
 
 static int tty_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
-    memset(&msg->o, 0x00, sizeof msg->o);
-    msg->o.st_ino = PINO_TTY;
-    msg->o.st_size = 0;
-    msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime = time(0);
-    msg->o.st_mode = 0666 | S_IFCHR;
-    msg->o.st_nlink = 1;
-    msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | path_devno;
-    msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | tty_devno;
-    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+    (void) ocb;
+    return devnull_stat_fill(ctp, msg, PINO_TTY, tty_devno);
 }
 
 static const ioserv_ops_t tty_io_funcs = {

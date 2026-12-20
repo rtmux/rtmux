@@ -64,6 +64,7 @@
 
 #include "../outcome.h"
 #include "rtc-probe.h"
+#include "probe-util.h"
 
 extern struct syspage_entry *_syspage_ptr;
 
@@ -115,18 +116,6 @@ static uint64_t stall_budget = STALL_BUDGET_NS;
 #define OP_STOP 0xEE
 
 static atomic_int setup_failed; /* any worker could not raise policy or pin */
-
-/* Read the shared mtime counter (rdtime), exposed to U-mode via scounteren. It
- * advances on every hart independently of the boot CPU's software clock, so it
- * is a robust time base for a watchdog that must survive that clock stalling.
- */
-static inline uint64_t read_time(void)
-{
-    uint64_t t;
-
-    __asm__ volatile("rdtime %0" : "=r"(t));
-    return t;
-}
 
 /* The delegated goldfish-rtc (rtc-probe.h); its base is NULL without one. The
  * irq source needs its alarm, and the host audit its beacons.
@@ -266,18 +255,6 @@ static int judge_latency(const char *label,
     return 0;
 }
 
-/* Counter delta to nanoseconds without a 128-bit divide (freestanding userland
- * has no __udivti3): whole seconds plus remainder keeps every multiply in
- * range.
- */
-static uint64_t ticks_to_ns(uint64_t ticks, uint64_t rate)
-{
-    if (rate == 0)
-        return ticks;
-    return (ticks / rate) * 1000000000ULL +
-           (ticks % rate) * 1000000000ULL / rate;
-}
-
 /* Nanoseconds to counter ticks, same split to stay in range. */
 static uint64_t ticks_from_ns(uint64_t ns, uint64_t rate)
 {
@@ -285,47 +262,9 @@ static uint64_t ticks_from_ns(uint64_t ns, uint64_t rate)
            (ns % 1000000000ULL) * rate / 1000000000ULL;
 }
 
-static uint64_t cycles_per_sec(void)
-{
-    if (_syspage_ptr && _syspage_ptr->qtime.entry_off)
-        return SYSPAGE_ENTRY(qtime)->cycles_per_sec;
-    return 0;
-}
-
 static uint64_t ts_ns(const struct timespec *t)
 {
     return (uint64_t) t->tv_sec * 1000000000ULL + (uint64_t) t->tv_nsec;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a, bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
-}
-
-static int pin_to_cpu(unsigned cpu)
-{
-    unsigned size = 1U;
-    size_t bytes =
-        sizeof(struct _thread_runmask) + 2U * size * sizeof(unsigned);
-    struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
-    unsigned *inherit;
-    unsigned mask = 0;
-    int rc;
-
-    if (!m)
-        return -1;
-    RMSK_SET(cpu, &mask);
-    m->size = size;
-    runmask = (unsigned *) (m + 1);
-    inherit = runmask + size;
-    runmask[0] = mask;
-    inherit[0] = mask;
-    rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
-    free(m);
-    return rc;
 }
 
 /* Raise policy before pinning: pinning at the inherited priority onto the busy
@@ -340,20 +279,6 @@ static int prio_then_pin(int policy, int priority, unsigned cpu)
     if (__sched_set(0, 0, policy, &sp) == -1 || pin_to_cpu(cpu) == -1) {
         atomic_store_explicit(&setup_failed, 1, memory_order_release);
         return -1;
-    }
-    return 0;
-}
-
-static int sleep_ms(unsigned ms)
-{
-    struct timespec ts = {
-        .tv_sec = ms / 1000U,
-        .tv_nsec = (long) (ms % 1000U) * 1000000L,
-    };
-
-    while (nanosleep(&ts, &ts) != 0) {
-        if (errno != EINTR)
-            return -1;
     }
     return 0;
 }

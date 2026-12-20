@@ -90,60 +90,8 @@ static int zero_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 
 static int zero_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
-    memset(&msg->o, 0x00, sizeof msg->o);
-    msg->o.st_ino = PINO_ZERO;
-    msg->o.st_size = 0;
-    msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime = time(0);
-    msg->o.st_mode = 0666 | S_IFCHR;
-    msg->o.st_nlink = 1;
-    msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | path_devno;
-    msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | zero_devno;
-    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
-}
-
-
-static int zero_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
-{
-    union {
-        int oflag;
-        int mountflag;
-    } *data = (void *) (msg + 1);
-    unsigned ioflag = (unsigned) (uintptr_t) ocb;
-    unsigned nbytes = 0;
-
-    switch ((unsigned) msg->i.devctl_cmd) {
-    case DEVCTL_GET_FLAGS:
-        data->oflag = (int) (ioflag & ~(unsigned) O_ACCMODE) |
-                      (int) ((ioflag - 1) & (unsigned) O_ACCMODE);
-        nbytes = (unsigned) sizeof data->oflag;
-        break;
-
-    case DEVCTL_SET_FLAGS:
-        break;
-
-    default:
-        return ENOSYS;
-    }
-
-    if (nbytes) {
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + nbytes);
-    }
-    return EOK;
-}
-
-static int zero_openfd(ioserv_context_t *ctp, io_openfd_t *msg, void *ocb)
-{
-    uintptr_t source = (uintptr_t) ocb;
-    uintptr_t requested = msg->i.ioflag;
-
-    if (msg->i.xtype != _IO_OPENFD_NONE)
-        return ENOSYS;
-    if ((requested & _IO_FLAG_MASK & ~source) != 0)
-        return EACCES;
-    if (ioserv_open_bind(ctp, (void *) requested, 0) == -1)
-        return errno;
-    return EOK;
+    (void) ocb;
+    return devnull_stat_fill(ctp, msg, PINO_ZERO, zero_devno);
 }
 
 static const ioserv_ops_t zero_io_funcs = {
@@ -151,28 +99,9 @@ static const ioserv_ops_t zero_io_funcs = {
     .read = zero_read,
     .write = zero_write,
     .stat = zero_stat,
-    .devctl = zero_devctl,
+    .devctl = devnull_devctl,
     .notify = devnull_notify,
-    .openfd = zero_openfd,
-};
-
-
-static int zero_open(ioserv_context_t *ctp,
-                     io_open_t *msg,
-                     void *extra,
-                     void *reserved)
-{
-    if (ioserv_open_bind(ctp, (void *) (uintptr_t) msg->connect.ioflag, 0) ==
-        -1) {
-        return errno;
-    }
-    return EOK;
-}
-
-
-static const ioserv_connect_ops_t zero_connect_funcs = {
-    .nfuncs = IOSERV_CONNECT_NFUNCS,
-    .open = zero_open,
+    .openfd = devnull_openfd,
 };
 
 
@@ -212,7 +141,7 @@ int devzero_check(const ioserv_ops_t *funcs,
 void devzero_init(void)
 {
     /* allocate zero directory entry */
-    ioserv_attach(dpp, NULL, "/dev/zero", 0, 0, &zero_connect_funcs,
+    ioserv_attach(dpp, NULL, "/dev/zero", 0, 0, &devnull_connect_funcs,
                   &zero_io_funcs, 0);
     hwres_proc_devno("dev", &zero_devno, -1, 0);
 }

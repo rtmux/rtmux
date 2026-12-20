@@ -35,6 +35,7 @@
 #include <sys/syspage.h>
 
 #include "../outcome.h"
+#include "probe-util.h"
 
 extern struct syspage_entry *_syspage_ptr;
 
@@ -52,64 +53,6 @@ extern struct syspage_entry *_syspage_ptr;
 #define DEFAULT_BATCH 128
 
 static uint64_t samples[ITERS];
-
-static inline uint64_t read_time(void)
-{
-    uint64_t t;
-
-    __asm__ volatile("rdtime %0" : "=r"(t));
-    return t;
-}
-
-/* Counter delta to nanoseconds without a 128-bit divide (freestanding userland
- * has no __udivti3): whole seconds plus remainder keeps every multiply in
- * range.
- */
-static uint64_t ticks_to_ns(uint64_t ticks, uint64_t rate)
-{
-    if (rate == 0)
-        return ticks;
-    return (ticks / rate) * 1000000000ULL +
-           (ticks % rate) * 1000000000ULL / rate;
-}
-
-static uint64_t cycles_per_sec(void)
-{
-    if (_syspage_ptr && _syspage_ptr->qtime.entry_off)
-        return SYSPAGE_ENTRY(qtime)->cycles_per_sec;
-    return 0;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a, bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
-}
-
-static int pin_to_cpu(unsigned cpu)
-{
-    unsigned size = 1U;
-    size_t bytes =
-        sizeof(struct _thread_runmask) + 2U * size * sizeof(unsigned);
-    struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
-    unsigned *inherit;
-    unsigned mask = 0;
-    int rc;
-
-    if (!m)
-        return -1;
-    RMSK_SET(cpu, &mask);
-    m->size = size;
-    runmask = (unsigned *) (m + 1);
-    inherit = runmask + size;
-    runmask[0] = mask;
-    inherit[0] = mask;
-    rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
-    free(m);
-    return rc;
-}
 
 static unsigned ilog2_u64(uint64_t v)
 {

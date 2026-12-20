@@ -20,7 +20,7 @@
 /* Forward decls. node_t and vector_t are defined in kernel/include/objects.h
  * (roottask pulls that header in for the kernel-half process_t shape). struct
  * procfs_waiting / struct wait_entry are roottask-internal; declared in
- * path/procfs_priv.h and include/process.h respectively.
+ * path/procfs.h and proc/private.h respectively.
  */
 struct node_entry;   /* node_t */
 struct vector_entry; /* vector_t */
@@ -55,10 +55,9 @@ enum root_cleanup {
  * shared the kernel address space. None of these fields are read or written by
  * the kernel; they are entirely roottask-internal state about the process.
  *
- * With heap PTE_U=0 (see feedback_heap_pte_u_zero.md), U-mode roottask cannot
- * dereference a kernel-allocated process_t at all. Moving these fields into a
- * roottask-owned, roottask-VA struct removes one whole class of cross-boundary
- * deref.
+ * With the kernel heap mapped PTE_U=0, U-mode roottask cannot dereference a
+ * kernel-allocated process_t at all. Moving these fields into a roottask-owned,
+ * roottask-VA struct removes one whole class of cross-boundary deref.
  *
  * Storage: a fixed-size array "root_process[]" of ROOT_PROCESS_MAX entries in
  * roottask's BSS, indexed by PINDEX(pid) = (pid & 0xfff). This matches the
@@ -155,8 +154,6 @@ typedef struct root_process_entry {
      */
     rtmux_cap_table_t mem_caps;
     rtmux_cap_slot_t *mem_cap_slots;
-    uintptr_t tmap_base;
-    size_t tmap_size;
 
     /* Cached pointer to the kernel-allocated address_t for this process. The
      * kernel sets this via __KSYS_PRIV_PROCESS_GET_ADP after mcreate; U-mode
@@ -247,8 +244,8 @@ typedef struct root_process_entry {
     char *debug_name;
 } root_process_t;
 
-/* 4096 = PID_MASK+1, matching kernel/core/macros.h's PINDEX(). Bumping this
- * requires a coordinated bump of PID_MASK on the kernel side.
+/* 4096 = PID_MASK+1, matching kernel/include/core/macros.h's PINDEX(). Bumping
+ * this requires a coordinated bump of PID_MASK on the kernel side.
  */
 #define ROOT_PROCESS_MAX 4096
 #define ROOT_PINDEX(pid) ((unsigned) (pid) & 0xfff)

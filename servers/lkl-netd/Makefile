@@ -18,20 +18,5 @@ include ../../mk/lkl-server.mk
 
 CPPFLAGS += -I../include
 
-# After lkl-server.mk: it defines LKL_SERVER_OBJS, which OBJS expands.
-$(eval $(call dep-include,$(OBJS)))
-
 $(OBJDIR)/%.o: %.c $(LKL_RTMUX_LIB)
 	$(lkl-cc)
-
-$(PROG): $(OBJS) $(CRT0_O) $(LIBC_SO) $(LKL_RTMUX_LIB)
-	@mkdir -p $(@D)
-	$(msg) LD $@
-	$(Q)$(CC) -fuse-ld=lld -Wl,-melf64lriscv -nostdlib -o $@ \
-	    -Wl,--dynamic-linker=/lib/ld.so.1 \
-	    $(CRT0_O) $(OBJS) $(LKL_RTMUX_LIB) $(LIBC_SO)
-
-clean:
-	$(Q)rm -rf $(BUILD_BASE)
-
-.PHONY: all clean

@@ -426,26 +426,11 @@ static int capfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *handle)
     if (msg->i.devctl_cmd == DEVCTL_GET_MOUNT_FLAGS) {
         int flags = _MOUNT_READONLY | _MOUNT_NOEXEC;
 
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(flags);
-        memcpy(&msg->o + 1, &flags, sizeof(flags));
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(flags));
+        return ioserv_devctl_reply(ctp, msg, &flags, sizeof flags);
     }
     return ENOSYS;
 }
 
-static int capfs_sync(ioserv_context_t *ctp, io_sync_t *msg, void *ocb)
-{
-    (void) ctp;
-    (void) msg;
-    (void) ocb;
-
-    /* capfs is read-only and RAM-backed: nothing to flush, so the sync is
-     * trivially complete.
-     */
-    return EOK;
-}
 
 static int capfs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
@@ -472,7 +457,7 @@ static const ioserv_ops_t capfs_io_funcs = {
     .devctl = capfs_devctl,
     .fdinfo = capfs_fdinfo,
     .msg = capfs_native_msg,
-    .sync = capfs_sync,
+    .sync = ioserv_sync_nothing,
 };
 
 static const ioserv_connect_ops_t capfs_connect_funcs = {

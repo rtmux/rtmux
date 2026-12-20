@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/iomsg.h>
 #include <sys/ioserv.h>
+#include <sys/ioserv-devctl.h>
 #include <sys/types.h>
 #include <unistd.h>
 

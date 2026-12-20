@@ -24,27 +24,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sched.h>
-#include <sys/priority-bands.h>
-#include <termios.h>
 #include <sys/mman.h>
 #include <sys/rtmux-core.h>
-#include <sys/iomsg.h>
-#include <sys/ioserv.h>
 #include <sys/virtio-mmio-msg.h>
 #include <arch/plic-vector.h>
-#include <devctl/common.h>
-#include <devctl/tty.h>
+
+#include "../dev-serial-common/serial.h"
 
 #define DBGPRINT_LITERAL(s) dbgprint((s), sizeof(s) - 1)
-#define SERIAL_NAME "dev-serial-sifive"
 
 /* SiFive UART register offsets (32-bit accesses) */
 #define SIFIVE_TXDATA 0x00
@@ -70,14 +60,8 @@
 
 #define IP_TXWM (1u << 0) /* TX count below watermark (FIFO drained) */
 
-/* Notification code used by the IST to notify the dispatch thread. */
-#define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
-
 /* Driver state */
 static volatile uint32_t *uart_base;
-static int uart_vector;
-
-static int notification_coid;
 
 /* UART register access (32-bit) */
 static inline uint32_t uart_rd(unsigned off)
@@ -89,8 +73,6 @@ static inline void uart_wr(unsigned off, uint32_t val)
 {
     uart_base[off / 4] = val;
 }
-
-#include "../dev-serial-common/serial-rxbuf.h"
 
 /* UART hardware init */
 static void uart_hw_init(unsigned baud, unsigned pclk_hz, int set_baud)
@@ -133,7 +115,7 @@ static void uart_hw_init(unsigned baud, unsigned pclk_hz, int set_baud)
     uart_wr(SIFIVE_IE, IE_RXWM);
 }
 
-static int uart_drain_rx(void)
+int uart_drain_rx(void)
 {
     int drained = 0;
 
@@ -147,20 +129,14 @@ static int uart_drain_rx(void)
     return drained;
 }
 
-/* Polled TX helper used by write() and echo processing. SiFive TX FIFO is 8
- * bytes deep. If full, wait on TXDATA_FULL.
+/* Polled TX used by write() and echo processing. The SiFive TX FIFO is 8 bytes
+ * deep; while it is full, wait on TXDATA_FULL.
  */
-static inline void uart_putc(uint8_t c)
+void tx_byte(uint8_t c)
 {
     while (uart_rd(SIFIVE_TXDATA) & TXDATA_FULL)
         ;
     uart_wr(SIFIVE_TXDATA, c);
-}
-
-/* TX helpers */
-static inline void tx_byte(uint8_t c)
-{
-    uart_putc(c);
 }
 
 /* Block until the TX FIFO has drained. TXCTRL's watermark is 1, so IP_TXWM
@@ -168,7 +144,7 @@ static inline void tx_byte(uint8_t c)
  * shift-register-empty bit, so the very last byte may still be shifting out;
  * this is the closest drain the hardware reports.
  */
-static void tx_drain(void)
+void tx_drain(void)
 {
     while (!(uart_rd(SIFIVE_IP) & IP_TXWM))
         ;
@@ -176,13 +152,10 @@ static void tx_drain(void)
 
 /* The SiFive UART has no break-control bit, so it cannot assert a line break.
  */
-static int tx_break(void)
+int tx_break(void)
 {
     return ENOSYS;
 }
-
-#include "../dev-serial-common/serial-service.h"
-#include "../dev-serial-common/serial-driver.h"
 
 static int serial_delegate_mmio(unsigned long *phys_addr, int *irq)
 {
@@ -248,8 +221,6 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    uart_vector = PLIC_VECTOR_BASE + irq;
-
     uart_base = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE,
                      MAP_PHYS | MAP_SHARED, NOFD, (off_t) phys_addr);
     if (uart_base == MAP_FAILED) {
@@ -265,5 +236,5 @@ int main(int argc, char *argv[])
      */
     uart_hw_init(baud, pclk_hz, set_baud && pclk_hz != 0);
 
-    return serial_serve();
+    return serial_serve("dev-serial-sifive", PLIC_VECTOR_BASE + irq);
 }

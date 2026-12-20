@@ -14,6 +14,7 @@
 #include <sys/poll.h>
 #include <termios.h>
 #include <sys/ioserv-tty.h>
+#include <sys/ioserv-devctl.h>
 #include <devctl/common.h>
 #include <devctl/tty.h>
 #include <sys/procmsg.h>
@@ -475,25 +476,15 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     /* What changes the terminal, or its input, is the holder's. The changes
      * made under text_mutex are checked again there.
      */
-    switch ((unsigned) msg->i.devctl_cmd) {
-    case DEVCTL_TTY_SET_ATTR:
-    case DEVCTL_TTY_SET_ATTR_DRAIN:
-    case DEVCTL_TTY_SET_ATTR_FLUSH:
-    case DEVCTL_TTY_FLUSH:
-    case DEVCTL_TTY_FLOW:
-    case DEVCTL_TTY_SENDBREAK:
+    if (ioserv_tty_holder_cmd(msg->i.devctl_cmd)) {
         euid = ioserv_tty_client_uid(ctp->info.scoid);
         if ((err = text_access(ocb, euid, EPERM)) != 0)
             return err;
-        break;
-    default:
-        break;
     }
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
-        data->oflag = (int) (ioflag & ~(unsigned) O_ACCMODE) |
-                      (int) ((ioflag - 1) & (unsigned) O_ACCMODE);
+        data->oflag = io_oflag(ioflag, ~0u);
         nbytes = sizeof data->oflag;
         break;
 
@@ -513,7 +504,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     case DEVCTL_TTY_SET_ATTR:
     case DEVCTL_TTY_SET_ATTR_DRAIN:
     case DEVCTL_TTY_SET_ATTR_FLUSH:
-        if (msg->i.nbytes < (int32_t) sizeof(struct termios))
+        if (!ioserv_devctl_sent(ctp, msg, sizeof(struct termios)))
             return EINVAL;
         root_mutex_lock(&text_mutex);
         if ((err = ioserv_tty_access(&text_owner, ocb, euid, EPERM)) != 0) {
@@ -546,7 +537,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     case DEVCTL_TTY_SET_PGRP: {
         pid_t pgrp;
 
-        if (msg->i.nbytes < (int32_t) sizeof(pid_t))
+        if (!ioserv_devctl_sent(ctp, msg, sizeof(pid_t)))
             return EINVAL;
 
         /* Roottask checks that this is the caller's controlling terminal and
@@ -566,7 +557,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
          */
         if (ctp->info.pid != ROOTTASK_PID)
             return EPERM; /* only roottask binds the terminal */
-        if (msg->i.nbytes < (int32_t) sizeof(pid_t) || *(pid_t *) data < 0)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof(pid_t)) || *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
         root_mutex_lock(&text_mutex);
         text_sid = text_pgrp = *(pid_t *) data;
@@ -576,7 +567,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     case DEVCTL_TTY_SET_OWNER:
         if (ctp->info.pid != ROOTTASK_PID)
             return EPERM; /* only roottask says who holds it */
-        if (msg->i.nbytes < (int32_t) sizeof data->owner)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof data->owner))
             return EINVAL;
         text_set_owner(&data->owner);
         break;
@@ -588,7 +579,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
          * so reject a payload too short to hold the queue selector rather than
          * reading past it.
          */
-        if (msg->i.nbytes < (int32_t) sizeof data->qsel)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof data->qsel))
             return EINVAL;
         if (data->qsel == TCIFLUSH || data->qsel == TCIOFLUSH) {
             root_mutex_lock(&text_mutex);
@@ -617,7 +608,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         break;
 
     case DEVCTL_TTY_FLOW:
-        if (msg->i.nbytes < (int32_t) sizeof data->flow)
+        if (!ioserv_devctl_sent(ctp, msg, sizeof data->flow))
             return EINVAL;
         switch (data->flow) {
         case TCIOFF: {
@@ -647,11 +638,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         return ENOSYS;
     }
 
-    if (nbytes) {
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + nbytes);
-    }
-    return EOK;
+    return nbytes ? ioserv_devctl_reply(ctp, msg, data, nbytes) : EOK;
 }
 
 /* _IO_NOTIFY for poll() and select(). Input is ready once a read would return a

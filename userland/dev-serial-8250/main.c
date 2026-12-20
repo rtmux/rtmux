@@ -13,28 +13,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sched.h>
-#include <sys/priority-bands.h>
-#include <termios.h>
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/rtmux-core.h>
-#include <sys/iomsg.h>
-#include <sys/ioserv.h>
 #include <sys/virtio-mmio-msg.h>
 #include <arch/plic-vector.h>
-#include <devctl/common.h>
-#include <devctl/tty.h>
+
+#include "../dev-serial-common/serial.h"
 
 #define DBGPRINT_LITERAL(s) dbgprint((s), sizeof(s) - 1)
-#define SERIAL_NAME "dev-serial-8250"
 
 /* 16550a register offsets */
 #define RHR 0 /* Receive Holding Register */
@@ -58,14 +48,8 @@
 #define LSR_TX_EMPTY (1 << 6) /* THR and shift register both empty */
 #define MSR 6                 /* Modem Status Register */
 
-/* Notification code used by the IST to notify the dispatch thread. */
-#define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
-
 /* Driver state */
 static volatile uint8_t *uart_base;
-static int uart_vector; /* PLIC_VECTOR_BASE + the UART's IRQ */
-
-static int notification_coid; /* connection for IST → main notifications */
 
 /* UART register access */
 static inline uint8_t uart_read(int reg)
@@ -77,8 +61,6 @@ static inline void uart_write(int reg, uint8_t val)
 {
     uart_base[reg] = val;
 }
-
-#include "../dev-serial-common/serial-rxbuf.h"
 
 /* UART hardware init */
 static void uart_hw_init(unsigned baud)
@@ -119,7 +101,7 @@ static void uart_hw_init(unsigned baud)
     (void) uart_read(MSR);
 }
 
-static int uart_drain_rx(void)
+int uart_drain_rx(void)
 {
     int drained = 0;
 
@@ -131,7 +113,7 @@ static int uart_drain_rx(void)
 }
 
 /* TX helpers */
-static inline void tx_byte(uint8_t c)
+void tx_byte(uint8_t c)
 {
     while (!(uart_read(LSR) & LSR_TX_IDLE))
         ;
@@ -141,7 +123,7 @@ static inline void tx_byte(uint8_t c)
 /* Block until the transmitter is fully idle (holding and shift registers both
  * empty), so tcdrain() only returns once the last byte is on the wire.
  */
-static void tx_drain(void)
+void tx_drain(void)
 {
     while (!(uart_read(LSR) & LSR_TX_EMPTY))
         ;
@@ -153,7 +135,7 @@ static void tx_drain(void)
  * release it. The single dispatch thread is blocked meanwhile, which is
  * inherent — the line is unusable during a break anyway.
  */
-static int tx_break(void)
+int tx_break(void)
 {
     struct timespec req = {.tv_sec = 0, .tv_nsec = 300 * 1000 * 1000};
     uint8_t lcr;
@@ -170,9 +152,6 @@ static int tx_break(void)
     uart_write(LCR, lcr);
     return EOK;
 }
-
-#include "../dev-serial-common/serial-service.h"
-#include "../dev-serial-common/serial-driver.h"
 
 static int serial_delegate_mmio(unsigned long *phys_addr, int *irq)
 {
@@ -235,8 +214,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    uart_vector = PLIC_VECTOR_BASE + irq;
-
     /* Map UART MMIO registers */
     uart_base = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE,
                      MAP_PHYS | MAP_SHARED, NOFD, (off_t) phys_addr);
@@ -249,5 +226,5 @@ int main(int argc, char *argv[])
     /* Initialize UART hardware */
     uart_hw_init(baud);
 
-    return serial_serve();
+    return serial_serve("dev-serial-8250", PLIC_VECTOR_BASE + irq);
 }

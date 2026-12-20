@@ -10,12 +10,6 @@
 #include "root-process.h"
 
 
-
-/* static soul_t or_souls INITSOUL(-1, struct mm_object_ref, 32, 8, ~0);
- * SMP_SPINVAR(static, ref_spin); static struct mm_object_ref *ref_free_list;
- */
-
-
 void memref_walk_restart(struct mm_map_head *mh)
 {
     atomic_add(&mh->walk_gen, 1);

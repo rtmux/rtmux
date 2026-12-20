@@ -20,16 +20,7 @@
 
 #include <stdint.h>
 
-/* The hooks the service expects from its driver, declared before the include. */
-static void tx_byte(uint8_t c);
-static int rxbuf_get(void);
-static void tx_drain(void);
-static int tx_break(void);
-
-#include <sys/priority-bands.h>
-static int notification_coid;
-#define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
-#include "serial-service.h"
+#include "serial.c"
 
 /* The caller's scheduling, and what it was while the read timer was created: an
  * event priority is held to its creator's.
@@ -78,22 +69,73 @@ int timer_settime(timer_t timer,
     return 0;
 }
 
-static int rx_next = -1;      /* byte rxbuf_get() hands out once, or -1 */
 static int reply_result;      /* what the stubbed msg_reply returns */
 static int reply_calls;
 static int reply_byte = -1;
 
-static void tx_byte(uint8_t c) { (void) c; }
-static void tx_drain(void) {}
-static int tx_break(void) { return EOK; }
+void tx_byte(uint8_t c) { (void) c; }
+void tx_drain(void) {}
+int tx_break(void) { return EOK; }
 
-static int rxbuf_get(void)
+/* The driver start-up (serial_serve and its interrupt thread) is not driven
+ * here; these only let it link.
+ */
+int uart_drain_rx(void) { return 0; }
+void dbgprintf(const char *fmt, ...) { (void) fmt; }
+int thread_ctl(int cmd, void *data) { (void) cmd, (void) data; return -1; }
+int interrupt_attach_thread(int intr, unsigned flags)
 {
-    int c = rx_next;
-
-    rx_next = -1;
-    return c;
+    (void) intr, (void) flags;
+    return -1;
 }
+int interrupt_wait(int flags, const uint64_t *timeout)
+{
+    (void) flags, (void) timeout;
+    return -1;
+}
+int __interrupt_unmask(int intr, int id) { (void) intr, (void) id; return -1; }
+int msg_send_notification(int coid, int priority, int code, int value)
+{
+    (void) coid, (void) priority, (void) code, (void) value;
+    return -1;
+}
+dispatch_t *dispatch_create(void) { return NULL; }
+dispatch_context_t *dispatch_context_alloc(dispatch_t *dpp)
+{
+    (void) dpp;
+    return NULL;
+}
+dispatch_context_t *dispatch_block(dispatch_context_t *ctp) { return ctp; }
+int dispatch_handler(dispatch_context_t *ctp) { (void) ctp; return -1; }
+int ioserv_attach(dispatch_t *dpp,
+                  ioserv_attr_t *attr,
+                  const char *path,
+                  enum _file_type file_type,
+                  unsigned flags,
+                  const ioserv_connect_ops_t *connect_ops,
+                  const ioserv_ops_t *io_ops,
+                  IOSERV_HANDLE_T *handle)
+{
+    (void) dpp, (void) attr, (void) path, (void) file_type, (void) flags;
+    (void) connect_ops, (void) io_ops, (void) handle;
+    return -1;
+}
+int ioserv_devino(int id, dev_t *pdevno, ino_t *pino)
+{
+    (void) id, (void) pdevno, (void) pino;
+    return -1;
+}
+int message_connect(dispatch_t *dpp, int flags) { (void) dpp, (void) flags; return -1; }
+int notification_attach(dispatch_t *dpp,
+                        int flags,
+                        int code,
+                        int (*func)(message_context_t *, int, unsigned, void *),
+                        void *handle)
+{
+    (void) dpp, (void) flags, (void) code, (void) func, (void) handle;
+    return -1;
+}
+int rtmux_detach(int status) { (void) status; return -1; }
 
 int msg_info(int rcvid, struct _msg_info *info)
 {
@@ -246,7 +288,7 @@ static void test_notify(void)
     assert(input_nodes(1) == 1);
 
     /* A byte wakes the poller once and disarms it. */
-    rx_next = 'p';
+    rxbuf_put('p');
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(deliver_calls == 1 && deliver_rcvid == 10);
     assert(input_nodes(1) == 0);
@@ -262,10 +304,10 @@ static void test_notify(void)
     ser_termios.c_lflag |= ICANON;
     assert(notify(12, 3, _NOTIFY_ACTION_CONDARM, _NOTIFY_COND_INPUT, &sat) ==
            EAGAIN);
-    rx_next = 'q';
+    rxbuf_put('q');
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(deliver_calls == 1 && input_nodes(1) == 1);
-    rx_next = '\n';
+    rxbuf_put('\n');
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(deliver_calls == 2 && deliver_rcvid == 12);
     ser_termios.c_lflag &= ~(tcflag_t) ICANON;
@@ -306,7 +348,7 @@ static void test_notify(void)
     assert(!ioserv_notify_armed(ser_notify_lists, IOSERV_NOTIFY_INPUT, 1));
     close_open(5);
     assert(input_nodes(0) == 0);
-    rx_next = 'r';
+    rxbuf_put('r');
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(deliver_calls == 2);
     serial_flush_input();
@@ -429,7 +471,7 @@ static void test_owner(void)
     client_uid = 1002;
     error_code = 0;
     reply_calls = 0;
-    rx_next = 's';
+    rxbuf_put('s');
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(pending_rcvid == -1 && error_code == EACCES && reply_calls == 0);
     assert(ser_input.head != ser_input.tail);
@@ -472,7 +514,7 @@ int main(void)
 
     /* Reply fails: the reader is gone, the byte survives for the next one. */
     park_reader();
-    rx_next = 'a';
+    rxbuf_put('a');
     reply_result = -1;
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(reply_calls == 1 && reply_byte == 'a');
@@ -489,7 +531,7 @@ int main(void)
 
     /* A later byte is not skipped or duplicated. */
     park_reader();
-    rx_next = 'b';
+    rxbuf_put('b');
     rx_notification_handler(NULL, 0, 0, NULL);
     assert(reply_calls == 3 && reply_byte == 'b');
     assert(ser_input.head == ser_input.tail);

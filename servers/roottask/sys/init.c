@@ -73,14 +73,12 @@ void roottask_conf_init(void)
 {
     _sysconf_list = (long *) &roottask_internal_table;
 
-    /* "os_version_string" defined in automatically created timestamp.c file,
-     * value determined by the RTMUX_VERSION macro in <rtmux-version.h>
+    /* os_version_string (sys/misc.c) is RTMUX_VERSION_STRING from
+     * <rtmux-version.h>.
      */
     roottask_confstr_seed(0, _CS_RELEASE, os_version_string);
 
-    /* "timestamp" defined in automatically created timestamp.c file, value
-     * determined by time of roottask link.
-     */
+    /* timestamp (sys/misc.c) is when that file was last compiled. */
     roottask_confstr_seed(0, _CS_VERSION, timestamp);
 
     roottask_confstr_seed(0, _CS_ARCHITECTURE, CPU_STRINGNAME);

@@ -586,13 +586,6 @@ static int mem_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
             mem_flock_purge(ctp->info.scoid, ctp->info.coid);
             mem_flock_release(obp, ctp->info.pid);
             mem_flock_wake(obp);
-
-            /* RUSH3: Should get rid of vm_tymem_close() and RUSH3: do
-             * everything it does in tymem_close()
-             */
-            if (obp->hdr.type == OBJECT_MEM_TYPED) {
-                vm_tymem_close(obp);
-            }
             path_object_done(obp);
         }
         mem_ocb_free(ocb);
@@ -691,16 +684,17 @@ static int mem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
-        data->oflag =
-            (ocb) ? (ocb->ioflag & ~O_ACCMODE) | ((ocb->ioflag - 1) & O_ACCMODE)
-                  : O_RDWR;
+        data->oflag = ocb ? io_oflag((unsigned) ocb->ioflag, ~0u) : O_RDWR;
         nbytes = sizeof data->oflag;
         break;
 
     case DEVCTL_SET_FLAGS:
         if (ocb) {
-            ocb->ioflag =
-                (ocb->ioflag & ~O_SETFLAG) | (data->oflag & O_SETFLAG);
+            int oflag, err;
+
+            if ((err = ioserv_devctl_int(ctp, msg, &oflag)) != EOK)
+                return err;
+            ocb->ioflag = (int) io_setflag((unsigned) ocb->ioflag, oflag);
         }
         break;
 
@@ -775,11 +769,7 @@ static int mem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         return object_devctl(ctp, msg, obp);
     }
 
-    if (nbytes) {
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + nbytes);
-    }
-    return EOK;
+    return nbytes ? ioserv_devctl_reply(ctp, msg, data, nbytes) : EOK;
 }
 
 
@@ -974,18 +964,6 @@ static int mem_chmod(ioserv_context_t *ctp, io_chmod_t *msg, void *vocb)
     return mem_change_attr(ctp, (ioserv_msg_t *) msg, vocb);
 }
 
-
-static int mem_sync(ioserv_context_t *ctp, io_sync_t *msg, void *vocb)
-{
-    (void) ctp;
-    (void) msg;
-    (void) vocb;
-
-    /* A RAM-backed memory object has no slower durable tier to flush to, so
-     * fsync()/fdatasync() are trivially complete.
-     */
-    return EOK;
-}
 
 
 /* POSIX advisory file locks (fcntl F_GETLK/F_SETLK/F_SETLKW).
@@ -1525,7 +1503,7 @@ static const ioserv_ops_t mem_io_funcs = {
     .utime = mem_utime,
     .space = mem_space,
     .fdinfo = mem_fdinfo,
-    .sync = mem_sync,
+    .sync = ioserv_sync_nothing,
 };
 
 
@@ -1706,7 +1684,7 @@ static const ioserv_ops_t tymem_io_funcs = {
     .chown = mem_chown,
     .utime = mem_utime,
     .fdinfo = tymem_fdinfo,
-    .sync = mem_sync,
+    .sync = ioserv_sync_nothing,
 };
 
 

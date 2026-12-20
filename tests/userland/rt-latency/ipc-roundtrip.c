@@ -43,6 +43,7 @@
 #include <sys/syspage.h>
 
 #include "../outcome.h"
+#include "probe-util.h"
 
 extern struct syspage_entry *_syspage_ptr;
 
@@ -81,42 +82,6 @@ static const struct payload_class classes[] = {
 };
 #define NUM_CLASSES (sizeof classes / sizeof classes[0])
 
-/* Read the time counter (rdtime), not rdcycle, for two reasons. First, on a
- * multi-hart run the measuring thread can migrate, and rdcycle is a per-hart
- * counter whose values across harts are unrelated, which would corrupt a delta
- * taken around a blocking call; the time counter is a single mtime source
- * shared by all harts. Second, the syspage cycles_per_sec used for the ns
- * conversion is the mtime rate on this target, which matches rdtime but not
- * rdcycle (rdcycle runs far faster here). A real board whose CPU cycle rate
- * differs from its timebase would need the timebase frequency here instead of
- * cycles_per_sec.
- */
-static inline uint64_t read_time(void)
-{
-    uint64_t t;
-
-    __asm__ volatile("rdtime %0" : "=r"(t));
-    return t;
-}
-
-/* Convert a counter delta to nanoseconds without a 128-bit divide (the
- * freestanding userland does not link libgcc's __udivti3). Splitting into whole
- * seconds plus remainder keeps every 64-bit multiply in range for any realistic
- * counter rate, so a long stalled sample cannot wrap the arithmetic.
- */
-static uint64_t ticks_to_ns(uint64_t ticks, uint64_t rate)
-{
-    return (ticks / rate) * 1000000000ULL +
-           (ticks % rate) * 1000000000ULL / rate;
-}
-
-static uint64_t cycles_per_sec(void)
-{
-    if (_syspage_ptr && _syspage_ptr->qtime.entry_off)
-        return SYSPAGE_ENTRY(qtime)->cycles_per_sec;
-    return 0;
-}
-
 static int raise_to_rt(int priority)
 {
     struct sched_param sp = {.sched_priority = priority};
@@ -127,14 +92,6 @@ static int raise_to_rt(int priority)
         return -1;
     }
     return 0;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a;
-    uint64_t bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
 }
 
 /* p99 index into a sorted [0, samples) array; samples > 0 is guaranteed by the

@@ -12,6 +12,7 @@
 #include <mqueue.h>
 #include <pwd.h>
 #include <devctl.h>
+#include <devctl/common.h>
 #include <devctl/proc.h>
 #include <fcntl.h>
 #include <semaphore.h>
@@ -43,6 +44,7 @@
 #include <sys/select.h>
 #include <sys/resource.h>
 #include <sys/rtmux-core.h>
+#include <sys/slog.h>
 #include <sys/statvfs.h>
 #include <sys/syspage.h>
 #include <sys/sysmsg.h>
@@ -2621,6 +2623,21 @@ static void test_posix_rename_shm(void)
     check(holds_text(a, "new bytes\n") && holds_text(b, "mine\n") &&
               holds_text(in, "inner\n"),
           "refused shm renames leave the objects", strerror(errno));
+
+    /* mv renames within a server: the object keeps its inode, not a copy. */
+    {
+        char *argv[] = {"mv", (char *) a, (char *) b, NULL};
+        struct stat before, after;
+        int status = -1;
+        pid_t pid;
+
+        check(stat(a, &before) == 0 &&
+                  posix_spawn(&pid, "/bin/mv", NULL, NULL, argv, NULL) == 0 &&
+                  test_waitpid(pid, &status) == pid && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == 0 && absent(a) && stat(b, &after) == 0 &&
+                  after.st_ino == before.st_ino && holds_text(b, "new bytes\n"),
+              "mv within /dev/shmem renames the object", strerror(errno));
+    }
     (void) unlink(a);
     (void) unlink(b);
     (void) unlink(in);
@@ -7137,6 +7154,57 @@ static void test_logger_native_messages(void)
     (void) close(fd);
 }
 
+/* A read whose buffer holds exactly the oldest event gets that event, not
+ * E2BIG.
+ */
+static void test_logger_exact_read(void)
+{
+    static int all[1024], one[1024];
+    int fd = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    int fd2 = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    ssize_t n = fd < 0 ? -1 : read(fd, all, sizeof all);
+    size_t bytes;
+
+    if (fd2 < 0 || n < (ssize_t) (_SLOG_HDRINTS * sizeof(int))) {
+        test_fail("logger exact read fixture", strerror(errno));
+    } else {
+        bytes = (_SLOG_HDRINTS + (size_t) _SLOG_GETCOUNT(all[0])) * sizeof(int);
+        errno = 0;
+        check(read(fd2, one, bytes) == (ssize_t) bytes && !memcmp(one, all, bytes),
+              "logger read of exactly one event", strerror(errno));
+    }
+    if (fd >= 0)
+        (void) close(fd);
+    if (fd2 >= 0)
+        (void) close(fd2);
+}
+
+/* sleep with more seconds than an unsigned holds keeps sleeping instead of
+ * returning at once. The child is first seen asleep, so a loaded host that
+ * starts it late cannot pass the case before it has even reached its sleep;
+ * 300 ms on, it must still be there.
+ */
+static void test_toolbox_sleep_long(void)
+{
+    char *argv[] = {"sleep", "4294967296", NULL};
+    struct timespec pause = {.tv_nsec = 300 * 1000 * 1000};
+    int status = 0;
+    bool asleep;
+    pid_t pid;
+
+    if (posix_spawn(&pid, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail("sleep past UINT_MAX seconds", strerror(errno));
+        return;
+    }
+    asleep = test_child_blocked(pid, STATE_NANOSLEEP, 3000);
+    (void) nanosleep(&pause, NULL);
+    check(asleep && waitpid(pid, &status, WNOHANG) == 0, "sleep past UINT_MAX seconds",
+          asleep ? "sleep 2^32 must not return at once"
+                 : "sleep 2^32 never blocked in nanosleep within 3 s");
+    (void) kill(pid, SIGKILL);
+    (void) test_waitpid(pid, &status);
+}
+
 static void test_namespace_version(void)
 {
     const char path[] = "/dev/name/local/rtmux-version-probe";
@@ -8931,6 +8999,71 @@ static void test_proc_fd_directory_shape(void)
     found = proc_fd_dir_has(fd);
     check(found == 1, "proc pid fd lists descriptor",
           "/proc/<pid>/fd must list live descriptor numbers");
+    (void) close(fd);
+}
+
+/* DEVCTL_SET_FLAGS (F_SETFL) without the oflag it claims is EINVAL in every
+ * service, rather than flags made of bytes an earlier message left behind
+ * (sys/ioserv-devctl.h ioserv_devctl_int); an open for no access reads back as
+ * O_RDONLY from every service, not O_ACCMODE.
+ */
+static void test_devctl_flags_contract(void)
+{
+    static const struct {
+        const char *path;
+        int oflag;
+    } files[] = {
+        {"/usr/conf/passwd", O_RDONLY},                      /* romfs */
+        {"/dev/shmem/rtmux-devctl-flags", O_RDWR | O_CREAT}, /* devmem */
+        {"/proc/self", O_RDONLY},                            /* procfs */
+    };
+    io_devctl_t hdr;
+    char what[96];
+    int fd, rc, before;
+
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        fd = open(files[i].path, files[i].oflag, 0600);
+        if (fd == -1) {
+            snprintf(what, sizeof what, "devctl flags open %s", files[i].path);
+            test_fail(what, strerror(errno));
+            continue;
+        }
+        before = fcntl(fd, F_GETFL);
+
+        /* No data, by the client's count. */
+        rc = devctl(fd, DEVCTL_SET_FLAGS, NULL, 0, NULL);
+        snprintf(what, sizeof what, "%s: F_SETFL with no oflag", files[i].path);
+        check(rc == EINVAL, what, "an empty DEVCTL_SET_FLAGS must be EINVAL");
+
+        /* An oflag claimed but not sent. */
+        memset(&hdr, 0, sizeof hdr);
+        hdr.i.type = _IO_DEVCTL;
+        hdr.i.combine_len = sizeof hdr.i;
+        hdr.i.devctl_cmd = DEVCTL_SET_FLAGS;
+        hdr.i.nbytes = (int32_t) sizeof(int);
+        errno = 0;
+        rc = (int) msg_send(fd, &hdr.i, sizeof hdr.i, NULL, 0);
+        snprintf(what, sizeof what, "%s: F_SETFL with a cut oflag",
+                 files[i].path);
+        check(rc == -1 && errno == EINVAL, what,
+              "a claimed oflag that was not sent must be EINVAL");
+        snprintf(what, sizeof what, "%s: F_SETFL refusal keeps the flags",
+                 files[i].path);
+        check(before != -1 && fcntl(fd, F_GETFL) == before, what,
+              "a refused DEVCTL_SET_FLAGS must not change the flags");
+        (void) close(fd);
+    }
+    (void) unlink("/dev/shmem/rtmux-devctl-flags");
+
+    fd = open("/dev/null", O_ACCMODE);
+    if (fd == -1) {
+        test_skip("/dev/null open for no access", strerror(errno));
+        return;
+    }
+    rc = fcntl(fd, F_GETFL);
+    snprintf(what, sizeof what, "F_GETFL %#x", rc);
+    check(rc != -1 && (rc & O_ACCMODE) == O_RDONLY,
+          "/dev/null open for no access reads back O_RDONLY", what);
     (void) close(fd);
 }
 
@@ -15860,6 +15993,8 @@ void test_vfs(void)
     test_connect_attach_cap_r_convention();
     test_endpoint_single_consumer();
     test_logger_native_messages();
+    test_logger_exact_read();
+    test_toolbox_sleep_long();
     test_namespace_version();
     test_namespace_open_race();
     test_namespace_open_entry_generation_race();
@@ -15888,6 +16023,7 @@ void test_vfs(void)
     test_namespace_sandbox_conformance();
     test_proc_fd_directory_shape();
     test_proc_fd_reopen();
+    test_devctl_flags_contract();
     test_proc_fd_closed_descriptor_hidden();
     test_spawn_cloexec_fd_not_inherited();
     test_proc_wait_handle_shape();

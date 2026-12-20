@@ -80,9 +80,10 @@ struct kcall_args_debug_process {
 
 /* kext_thread_ctl_call packs (prp, tid, cmd, data) — layout MUST match the
  * kernel-side definition (kernel/ext/debug.c's kcall_args_tctl_args): the (cmd,
- * data) pair is the nested kcall_args_thread_ctl of kernel/core/args.h, which
- * is 8-byte aligned, so it starts after the padding that follows tid. Flattened
- * here, cmd landed in that padding, and the kernel read tid as the command.
+ * data) pair is the nested kcall_args_thread_ctl of kernel/include/core/args.h,
+ * which is 8-byte aligned, so it starts after the padding that follows tid.
+ * Flattened here, cmd landed in that padding, and the kernel read tid as the
+ * command.
  */
 struct kcall_args_tctl_args {
     process_t *prp;
@@ -1052,7 +1053,6 @@ int ProcessCapMint(pid_t pid, uint32_t rights, rtmux_cap_t *cap)
     return data.ret;
 }
 
-/* Reboot / Shutdown (reboot.c) */
 /* system_reboot — reboot the machine. Does not return. Parameters:
  *   abnormal : non-zero for an abnormal (fault-induced) reboot
  */

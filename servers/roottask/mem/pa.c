@@ -161,26 +161,6 @@ void pa_free_paddr(paddr_t p, paddr_t s, paddr_t resv_size)
 }
 
 
-struct kcall_args_pa_free_list {
-    struct pa_quantum *qp;
-    paddr_t resv_size;
-};
-
-/* Free a linked list of quantum runs.
- *
- * Parameters:
- *   qp        : head of the pa_quantum list to free
- *   resv_size : reserved-pool size adjustment to apply
- */
-void pa_free_list(struct pa_quantum *qp, paddr_t resv_size)
-{
-    struct kcall_args_pa_free_list data;
-    data.qp = qp;
-    data.resv_size = resv_size;
-    syscall_priv(__KSYS_PRIV_PA_FREE_LIST, &data);
-}
-
-
 /* pa_alloc_fake / pa_free_fake — roottask-only. Allocate fake pa_quantum
  * structs (PAQ_BLK_FAKE) that wrap a paddr range without touching the sysram
  * pool. Used by mm_memobj for foreign-physical mappings and by vm_tymem for

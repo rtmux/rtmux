@@ -17,6 +17,8 @@
 #include <sys/dispatch.h>
 #include <sys/rtmux-core.h>
 
+#include "probe-util.h"
+
 #define DEFAULT_CLIENTS 4
 #define DEFAULT_ITERS 64
 #define DEFAULT_SAMPLES 5
@@ -205,14 +207,6 @@ static int fail(const char *what)
 {
     fprintf(stderr, "revoke-stress: %s: %s\n", what, strerror(errno));
     return EXIT_FAILURE;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a;
-    uint64_t bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
 }
 
 static void report(const char *name, uint64_t *samples, int n, int clients,

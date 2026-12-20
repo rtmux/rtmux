@@ -200,9 +200,6 @@ int pte_map(address_t *adp,
 }
 
 
-/* RUSH3: We're startlingly close to not needing pte_prot() anymore - just
- * RUSH3: two uses: dup.c & msync.c. Think about getting rid of it.
- */
 /* Change the protection of a virtual address range.
  *
  * Parameters:

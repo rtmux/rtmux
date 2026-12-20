@@ -8,6 +8,7 @@
  */
 
 #include "externs.h"
+#include <sys/ioserv-open.h>
 
 static int slog_open(ioserv_context_t *ctp,
                      io_open_t *msg,
@@ -257,9 +258,7 @@ static int slog_ocb_alloc(ioserv_context_t *ctp,
 
     if ((ocb = calloc(1, sizeof(*ocb)))) {
         ocb->dev = trp;
-        ocb->ioflag = ((io_open_t *) ctp->msg)->connect.ioflag &
-                      (~(unsigned) _IO_FLAG_MASK |
-                       ((io_open_t *) ctp->msg)->connect.access);
+        ocb->ioflag = ioserv_open_ioflag((io_open_t *) ctp->msg);
 
         /* Only keep a list of open for reads on /dev/slog. The trp->id contains
          * the id for /dev/slog.
@@ -295,11 +294,7 @@ static int slog_open_common(ioserv_context_t *ctp,
                             struct slogdev *trp,
                             const ioserv_ops_t *funcs)
 {
-    if (msg->connect.subtype != _IO_CONNECT_OPEN &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE_CLOSE)
-        return ENOSYS;
-    if (msg->connect.file_type != _FTYPE_ANY)
+    if (!ioserv_open_is_open(msg) || msg->connect.file_type != _FTYPE_ANY)
         return ENOSYS;
     if ((msg->connect.ioflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
         return EEXIST;

@@ -70,53 +70,64 @@ static int hwres_pack(void *header,
     return ret;
 }
 
+/* Send request subtype for pid about the count entries of list, each width
+ * bytes with its name pointer at name_off; a CLAIM reply overwrites list.
+ */
+static int hwres_send(unsigned subtype,
+                      pid_t pid,
+                      void *list,
+                      size_t width,
+                      size_t name_off,
+                      unsigned count)
+{
+    hwres_msg_t request = {
+        .i.type = HWRES_CMD,
+        .i.subtype = (uint16_t) subtype,
+        .i.pid = (uint32_t) pid,
+        .i.count = count,
+    };
+    int reply = subtype == HWRES_REQ_CLAIM;
+
+    return hwres_pack(&request, sizeof(request),
+                      offsetof(struct hwres_msg, nbytes), list, width, name_off,
+                      count, reply ? list : NULL, reply ? count * width : 0);
+}
+
 int hwres_create(hwres_range_t *list, unsigned count)
 {
     if (!list || !count) {
         errno = EINVAL;
         return -1;
     }
-
-    hwres_msg_t request = {
-        .i.type = HWRES_CMD,
-        .i.subtype = HWRES_REQ_CREATE,
-        .i.pid = 0,
-        .i.count = count,
-    };
-
     for (unsigned i = 0; i < count; i++) {
         if (!(list[i].flags & HWRES_FLAG_NAME))
             list[i].name = "";
     }
-
-    return hwres_pack(&request, sizeof(request),
-                      offsetof(struct hwres_msg, nbytes), list, sizeof(*list),
-                      offsetof(hwres_range_t, name), count, NULL, 0);
+    return hwres_send(HWRES_REQ_CREATE, 0, list, sizeof(*list),
+                      offsetof(hwres_range_t, name), count);
 }
 
-int hwres_claim_for_pid(hwres_claim_t *list, unsigned count, pid_t pid)
+/* A claim and a release carry the same entries. */
+static int hwres_claims_send(unsigned subtype,
+                             hwres_claim_t *list,
+                             unsigned count,
+                             pid_t pid)
 {
     if (!list || !count) {
         errno = EINVAL;
         return -1;
     }
-
-    hwres_msg_t request = {
-        .i.type = HWRES_CMD,
-        .i.subtype = HWRES_REQ_CLAIM,
-        .i.pid = (uint32_t) pid,
-        .i.count = count,
-    };
-
     for (unsigned i = 0; i < count; i++) {
         if (!(list[i].flags & HWRES_FLAG_NAME))
             list[i].name = "";
     }
+    return hwres_send(subtype, pid, list, sizeof(*list),
+                      offsetof(hwres_claim_t, name), count);
+}
 
-    return hwres_pack(&request, sizeof(request),
-                      offsetof(struct hwres_msg, nbytes), list, sizeof(*list),
-                      offsetof(hwres_claim_t, name), count, list,
-                      count * sizeof(*list));
+int hwres_claim_for_pid(hwres_claim_t *list, unsigned count, pid_t pid)
+{
+    return hwres_claims_send(HWRES_REQ_CLAIM, list, count, pid);
 }
 
 int hwres_claim(hwres_claim_t *list, unsigned count)
@@ -126,49 +137,12 @@ int hwres_claim(hwres_claim_t *list, unsigned count)
 
 int hwres_release_for_pid(hwres_claim_t *list, unsigned count, pid_t pid)
 {
-    if (!list || !count) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    hwres_msg_t request = {
-        .i.type = HWRES_CMD,
-        .i.subtype = HWRES_REQ_RELEASE,
-        .i.pid = (uint32_t) pid,
-        .i.count = count,
-    };
-
-    for (unsigned i = 0; i < count; i++) {
-        if (!(list[i].flags & HWRES_FLAG_NAME))
-            list[i].name = "";
-    }
-
-    return hwres_pack(&request, sizeof(request),
-                      offsetof(struct hwres_msg, nbytes), list, sizeof(*list),
-                      offsetof(hwres_claim_t, name), count, NULL, 0);
+    return hwres_claims_send(HWRES_REQ_RELEASE, list, count, pid);
 }
 
 int hwres_release(hwres_claim_t *list, unsigned count)
 {
     return hwres_release_for_pid(list, count, 0);
-}
-
-int hwres_claim_range(hwres_claim_t *claim,
-                      uint64_t base,
-                      size_t size,
-                      uint32_t type)
-{
-    if (!claim || !size || size - 1 > UINT64_MAX - base) {
-        errno = EINVAL;
-        return -1;
-    }
-    *claim = (hwres_claim_t) {
-        .start = base,
-        .end = base + size - 1,
-        .length = size,
-        .flags = (type & HWRES_TYPE_MASK) | HWRES_FLAG_RANGE,
-    };
-    return hwres_claim(claim, 1);
 }
 
 void hwres_release_range(hwres_claim_t *claim)

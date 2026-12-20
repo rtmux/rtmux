@@ -28,13 +28,13 @@ def main():
     parser.add_argument('--cc', default=os.environ.get('CC', 'riscv-none-elf-gcc'))
     args = parser.parse_args()
     cases = [
-        ('valid', 240, 8, 2097152, 32768, 2097152, True, True, None),
-        ('valid-nondefault', 240, 8, 4194304, 32768, 4194304, True, True, None),
+        ('valid', 232, 8, 2097152, 32768, 2097152, True, True, None),
+        ('valid-nondefault', 232, 8, 4194304, 32768, 4194304, True, True, None),
         ('object-size', 241, 8, 2097152, 32768, 2097152, True, False, 'fd object size'),
-        ('header-size', 240, 16, 2097152, 32768, 2097152, True, False, 'allocator header'),
-        ('arena-size', 240, 8, 4194304, 32768, 2097152, True, False, 'differs from config'),
-        ('large-threshold', 240, 8, 2097152, 247, 2097152, True, False, 'outside class'),
-        ('no-debug', 240, 8, 2097152, 32768, 2097152, False, False,
+        ('header-size', 232, 16, 2097152, 32768, 2097152, True, False, 'allocator header'),
+        ('arena-size', 232, 8, 4194304, 32768, 2097152, True, False, 'differs from config'),
+        ('large-threshold', 232, 8, 2097152, 239, 2097152, True, False, 'outside class'),
+        ('no-debug', 232, 8, 2097152, 32768, 2097152, False, False,
          'No struct type named mm_object_fd'),
     ]
     with tempfile.TemporaryDirectory(prefix='fdmem-bound-') as tmp:
