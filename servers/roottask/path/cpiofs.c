@@ -838,7 +838,7 @@ int cpiofs_init(void)
      *
      * The bootstrap helper roottask_mmap_phys_user does the work entirely
      * kernel-side: looks up roottask's adp, picks a fixed-VA slot above
-     * 0xc1000000, and installs PTEs via kext_pte_map. See
+     * 0xc1000000, and installs PTEs via cpu_pte_manipulate. See
      * internal/include/sys/calls.h for the full rationale.
      */
     cpio_size = (size_t) (cpio_phys_end - cpio_phys_start + 1);
