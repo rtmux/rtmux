@@ -641,6 +641,33 @@ uint64_t test_mono_ns(void)
     return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
+/* Whether thread tid of this process has sent a request on coid and waits for
+ * its answer (SEND or REPLY on coid), within three seconds.
+ */
+bool test_thread_sent(pthread_t tid, int coid)
+{
+    char path[32];
+    bool seen = false;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return false;
+    for (int i = 0; i < 300 && !seen; i++) {
+        procfs_status st = {.tid = tid};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
+            st.tid != tid)
+            break;
+        seen = (st.state == STATE_SEND || st.state == STATE_REPLY) &&
+               st.blocked.connect.coid == coid;
+        if (!seen)
+            sleep_ms(10);
+    }
+    (void) close(fd);
+    return seen;
+}
+
 void *test_shm_page(const char *name, int create)
 {
     static const char zero[__PAGESIZE];
@@ -2260,6 +2287,7 @@ static uint64_t lend_seen_receiving(int fd, pthread_t t)
  */
 static int lend_window_try(const char *pidarg, bool replace)
 {
+    struct stall_watch watch = {.pid = -1};
     struct lend_window w;
     char msarg[16], detail[320], path[32];
     pthread_t sender;
@@ -2276,6 +2304,7 @@ static int lend_window_try(const char *pidarg, bool replace)
     w.take_rc = w.send_rc = -1;
     w.chid = w.coid = -1;
     w.replace = replace;
+    w.watch = &watch;
     snprintf(path, sizeof path, "/proc/%d", (int) getpid());
     fd = open(path, O_RDONLY);
     if (fd < 0 || !test_chan_open(0, &w.chid, &w.coid)) {
@@ -2317,8 +2346,9 @@ static int lend_window_try(const char *pidarg, bool replace)
         }
     }
     snprintf(msarg, sizeof msarg, "%d", LEND_WINDOW_MS);
-    if (inject_run("stall-notification-lend", pidarg, msarg) != 0) {
-        test_fail("notification lend window fixture", "arm failed");
+    if (inject_run("stall-notification-lend", pidarg, msarg) != 0 ||
+        stall_watch_start_spin(&watch, "notification-lend") != 0) {
+        test_fail("notification lend window fixture", "arm or watch failed");
         goto out;
     }
     if (pthread_create(&sender, NULL, lend_sender, &w) != 0) {
@@ -2326,7 +2356,13 @@ static int lend_window_try(const char *pidarg, bool replace)
         goto out;
     }
     have_sender = true;
-    sleep_ms(LEND_WINDOW_INTO_MS);
+    /* The send is in its hold before the server may take: a try whose send
+     * never got there missed the window.
+     */
+    if (!stall_watch_entered(&watch)) {
+        ret = 0;
+        goto out;
+    }
     atomic_store(&w.go, 1);
     /* The server has taken the notification and waits again, both while the
      * send is still held: only a lend made after that can raise it.
@@ -2394,6 +2430,7 @@ static int lend_window_try(const char *pidarg, bool replace)
 out:
     if (have_sender)
         (void) pthread_join(sender, NULL);
+    stall_watch_finish(&watch); /* the hold is over: its release is moot */
     (void) inject_run("site-release", "notification-lend", NULL);
     (void) inject_run("stall-notification-lend", "2147483647", "1"); /* disarm */
     if (have_server) {
@@ -2705,9 +2742,16 @@ static void *send_lend_client(void *arg)
 
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
+        if (w->watch)
+            stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) set_self_fifo(SEND_LEND_CLIENT_PRIO);
+    /* Start the bounded poll once the client is ready to enter the syscall. */
+    if (w->watch && stall_watch_go(w->watch) != 0) {
+        stall_watch_release(w->watch);
+        return NULL;
+    }
     (void) __timer_timeout(CLOCK_MONOTONIC,
                            RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
                            &bound, NULL);
@@ -2724,6 +2768,7 @@ static void *send_lend_client(void *arg)
  */
 static int send_lend_try(const char *pidarg)
 {
+    struct stall_watch watch = {.pid = -1};
     struct lend_window w;
     struct sched_param base = {.sched_priority = LEND_BASE};
     char msarg[16], detail[256];
@@ -2736,6 +2781,7 @@ static int send_lend_try(const char *pidarg)
     memset(&w, 0, sizeof w);
     w.take_rc = w.send_rc = -1;
     w.chid = w.coid = -1;
+    w.watch = &watch;
     if (!test_chan_open(0, &w.chid, &w.coid)) {
         test_fail("send lend window fixture", strerror(errno));
         goto out;
@@ -2755,8 +2801,9 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     snprintf(msarg, sizeof msarg, "%d", LEND_WINDOW_MS);
-    if (inject_run("stall-send-lend", pidarg, msarg) != 0) {
-        test_fail("send lend window fixture", "arm failed");
+    if (inject_run("stall-send-lend", pidarg, msarg) != 0 ||
+        stall_watch_start_spin(&watch, "send-lend") != 0) {
+        test_fail("send lend window fixture", "arm or watch failed");
         goto out;
     }
     if (pthread_create(&client, NULL, send_lend_client, &w) != 0) {
@@ -2764,7 +2811,13 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     have_client = true;
-    sleep_ms(LEND_WINDOW_INTO_MS);
+    /* The send is in its hold before the server may take: a try whose send
+     * never got there missed the window.
+     */
+    if (!stall_watch_entered(&watch)) {
+        ret = 0;
+        goto out;
+    }
     atomic_store(&w.go, 1);
     /* The server has taken the request while the send is still held: only a
      * lend made after that can raise the bystander.
@@ -2820,6 +2873,7 @@ out:
     atomic_store(&w.done, 1);
     if (have_client)
         (void) pthread_join(client, NULL);
+    stall_watch_finish(&watch); /* the hold is over: its release is moot */
     (void) inject_run("site-release", "send-lend", NULL);
     (void) inject_run("stall-send-lend", INJECT_PID_NONE, "1"); /* disarm */
     if (have_server)

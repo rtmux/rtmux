@@ -2080,6 +2080,7 @@ struct shm_creator {
     int oflag;
     int fd, err;
     long ms; /* how long the open took */
+    atomic_int done;
 };
 
 static void *shm_create(void *arg)
@@ -2091,7 +2092,55 @@ static void *shm_create(void *arg)
     c->fd = open(c->path, c->oflag, 0600);
     c->err = c->fd < 0 ? errno : 0;
     c->ms = nsd_ms_since(&t0);
+    atomic_store(&c->done, 1);
     return NULL;
+}
+
+/* Start shm_create(c) on *t and wait until its open is with roottask
+ * (reply-blocked) or over, then 200 ms more for roottask to reach the hold the
+ * name asks for. A fixed 200 ms from the thread's creation let a creator that a
+ * loaded host started late come after what the case does next, which then
+ * found no creation in progress. The process's /proc entry is opened before the
+ * creator starts, so that open never waits behind the held one. Returns the
+ * pthread_create error, or ETIMEDOUT, the creator joined and its descriptor
+ * closed, when it was not seen to get that far.
+ */
+static int shm_creator_start(pthread_t *t, struct shm_creator *c)
+{
+    char proc[32];
+    bool seen = false;
+    int fd, rc;
+
+    atomic_store(&c->done, 0);
+    snprintf(proc, sizeof proc, "/proc/%d", (int) getpid());
+    fd = open(proc, O_RDONLY);
+    rc = pthread_create(t, NULL, shm_create, c);
+    for (int i = 0; rc == 0 && fd >= 0 && i < 300 && !seen; i++) {
+        procfs_status st = {.tid = *t};
+
+        if (atomic_load(&c->done)) {
+            seen = true;
+            break;
+        }
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
+            st.tid != *t)
+            break;
+        seen = st.state == STATE_REPLY;
+        if (!seen)
+            sleep_ms(10);
+    }
+    if (fd >= 0)
+        (void) close(fd);
+    if (rc != 0)
+        return rc;
+    if (!seen && !atomic_load(&c->done)) {
+        (void) pthread_join(*t, NULL);
+        if (c->fd >= 0)
+            (void) close(c->fd);
+        return ETIMEDOUT;
+    }
+    sleep_ms(200);
+    return 0;
 }
 
 /* Two creators that both found the name absent, which a CONFIG_DEBUG_INJECT
@@ -2158,11 +2207,10 @@ static void shm_open_creating(void)
 
     (void) unlink(path);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-        test_fail("open of a shm object being created", "pthread_create");
+    if (shm_creator_start(&t, &c) != 0) {
+        test_fail("open of a shm object being created", "creator start");
         return;
     }
-    sleep_ms(200);
     if (seteuid(1000) != 0) {
         test_fail("open of a shm object being created", "seteuid");
         (void) pthread_join(t, NULL);
@@ -2207,11 +2255,10 @@ static void shm_trunc_creating(void)
 
     (void) unlink(path);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-        test_fail("write to a shm object being created", "pthread_create");
+    if (shm_creator_start(&t, &c) != 0) {
+        test_fail("write to a shm object being created", "creator start");
         return;
     }
-    sleep_ms(200);
     fd = open(path, O_RDWR);
     wrote = fd >= 0 && write(fd, "kept", 4) == 4;
     (void) pthread_join(t, NULL);
@@ -2273,7 +2320,7 @@ static void shm_create_after_unlink(int slash)
 
     (void) unlink(path);
     fd = open(path, O_RDWR | O_CREAT, 0600);
-    if (fd < 0 || pthread_create(&t, NULL, shm_create, &c) != 0) {
+    if (fd < 0 || shm_creator_start(&t, &c) != 0) {
         test_fail("create of a shm object being unlinked", "setup");
         if (fd >= 0)
             (void) close(fd);
@@ -2281,7 +2328,6 @@ static void shm_create_after_unlink(int slash)
         return;
     }
     (void) close(fd);
-    sleep_ms(200);
     gone = unlink(path) == 0;
     (void) pthread_join(t, NULL);
     if (c.ms < 400)
@@ -2319,11 +2365,10 @@ static void shm_join_creating(void)
         (void) unlink(path);
         c.fd = -1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-            test_fail("open of a failing shm creation", "pthread_create");
+        if (shm_creator_start(&t, &c) != 0) {
+            test_fail("open of a failing shm creation", "creator start");
             return;
         }
-        sleep_ms(200);
         if (who == REFUSED && seteuid(1000) != 0) {
             test_fail("open of a failing shm creation", "seteuid");
             (void) pthread_join(t, NULL);
@@ -2395,12 +2440,11 @@ static void shm_rename_creating(void)
     check(put_text(other, "other\n", 0600), "shm rename over fixture",
           strerror(errno));
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
-        test_fail("rename of a shm object being created", "pthread_create");
+    if (shm_creator_start(&t, &c) != 0) {
+        test_fail("rename of a shm object being created", "creator start");
         (void) unlink(other);
         return;
     }
-    sleep_ms(200);
     errno = 0;
     rc = rename(path, moved);
     err = errno;
@@ -4742,7 +4786,16 @@ static void console_hangup_wakes_reader(int fd)
         test_fail("console_poll hangup wakes a reader", "setup failed");
         return;
     }
-    sleep_ms(150); /* the reader is waiting */
+    /* The reader must be waiting on the console before the hangup; after a
+     * fixed pause a reader that a loaded host started late read on a live line
+     * and stayed blocked.
+     */
+    if (!test_thread_blocked(th, STATE_REPLY)) {
+        console_inject('g');
+        (void) pthread_join(th, NULL);
+        test_fail("console_poll hangup wakes a reader", "fixture: the reader never waited");
+        return;
+    }
     hung = saved;
     cfsetospeed(&hung, B0);
     (void) tcsetattr(fd, TCSANOW, &hung);

@@ -5,122 +5,192 @@
 # on a mode that CI now runs, or a mode no longer handled by the script, is an
 # error, and so is a mode the script dispatches on that is not listed here.
 #
-# One mode per line.
+# One mode per line: its name, then the fields qemu-regress.sh reads for it
+# (mode_has, mode_value), each a bare KEY or KEY=VALUE:
+#
+#   run[=NAME]      init runs guest program NAME (rtmux.run=, default the mode)
+#                   and the run passes on its "RTMux NAME: PASS" marker; a mode
+#                   without it has its own case arm in qemu-regress.sh
+#   timeout=S       seconds a boot may run, unless --timeout says
+#   cpus=N          harts, unless CPUS says
+#   min-cpus=N      refuse a CPUS below N
+#   debug-inject, instrumentation, lkl-servers, stall-detector, syslog-small
+#                   build with CONFIG_DEBUG_INJECT, CONFIG_INSTRUMENTATION,
+#                   CONFIG_LKL_SERVERS, CONFIG_STALL_DETECTOR, or
+#                   CONFIG_ROOTTASK_SYSLOG_SIZE=4096
+#   wake-probe      runs the wake-latency probe (check_preempt_latency)
+#   rt-abuse        runs rt-abuse's periodic critical task, which is audited
+#                   against host scheduling (per wake when it wrote beacons,
+#                   else over the run); one run per boot, so no --laps
+#   ext4-seed       with the LKL servers, boots on a freshly seeded ext4 volume
+#   fsd-archive     with the LKL servers, needs the lkl-fsd personality archive
+#   netd-archive    with the LKL servers, needs the lkl-netd personality archive
+#   net-helpers     needs the host's HTTP, UDP and DNS helpers
+#   poll-helper     needs the host's poll peer, whose behaviour the guest picks
+#                   by port, instead of those helpers
+#   payload-helper  needs the host's payload helper
+#   fs-diff         --differential has an e2fsprogs oracle for it
 boot
 boot-guard-split
-boot-manifest
+boot-manifest                 run
 boot-reserve
-crash-inject    # waived: needs a gdb stub and a deliberately crashed guest (--gdb-on-timeout); run on demand, like hang-inject
-crash-inject-shutdown    # waived: as crash-inject, for a guest that crashes and powers off
-crash-storm
-debug-inject
-fault-recovery
-fdt-cpu-status
-fdt-reserved-memory
-fdmem-scan
-fdmem-scan-max    # waived: opt-in 2 MiB heap-reserve memory-pressure experiment; dedicated disposable guest only
-gpio-latency    # waived: needs the FU740 GPIO loopback; under QEMU it only reports UNSUPPORTED (the preflight in scripts/fu740-gpio-latency.sh, which the board script runs unless given --skip-preflight)
-hang-inject    # waived: needs a gdb stub and a deliberately hung guest (--gdb-on-timeout); run on demand through scripts/hunt-hang.sh
-hart-watchdog
-hart-watchdog-console
-hart-watchdog-idle
-icount-gate
-interactive-smoke
-ipc-contention
-ipc-priority-donation
-ipc-roundtrip
-irq-notify
-irq-notify-hold
-irq-notify-suppress
-leak-gate
-least-privilege-manifest
-lkl-contain
-lkl-fsd-crash
-lkl-fsd-flush
-lkl-fsd-flush-fail
-lkl-fsd-restart
-lkl-fsd-tree
-lkl-fsd-tree-isolated
-lkl-fsd-tree-split
-lkl-fsd-tricky
-lkl-fsd-vi-reset
-lkl-host-selftest
+crash-inject                  run debug-inject cpus=4    # waived: needs a gdb stub and a deliberately crashed guest (--gdb-on-timeout); run on demand, like hang-inject
+crash-inject-shutdown         run debug-inject cpus=4    # waived: as crash-inject, for a guest that crashes and powers off
+crash-storm                   run
+# Stalls hart 1 for three seconds with interrupts off and requires the guest
+# to carry on (with --gdb-on-timeout also a check of the hang dump).
+debug-inject                  run debug-inject cpus=4
+fault-recovery                run
+# Boots the irq-notify guest on a DTB with cpu@1 disabled; the host drives
+# both property orders (see the main loop) and checks the log.
+fdt-cpu-status                run=irq-notify cpus=4 min-cpus=2
+fdt-reserved-memory           run
+fdmem-scan                    run instrumentation
+fdmem-scan-max                run instrumentation timeout=900    # waived: opt-in 2 MiB heap-reserve memory-pressure experiment; dedicated disposable guest only
+gpio-latency                  run    # waived: needs the FU740 GPIO loopback; under QEMU it only reports UNSUPPORTED (the preflight in scripts/fu740-gpio-latency.sh, which the board script runs unless given --skip-preflight)
+hang-inject                   run debug-inject cpus=4    # waived: needs a gdb stub and a deliberately hung guest (--gdb-on-timeout); run on demand through scripts/hunt-hang.sh
+# Neighbour watchdog (Q18). hart-watchdog stalls hart 2 for three seconds
+# with interrupts off; hart-watchdog-idle only idles for a minute;
+# hart-watchdog-console also has the stalled hart hold the console lock
+# throughout, so the report must go out lock-free. check_hartwatch_reports()
+# counts the kernel's reports.
+hart-watchdog                 run debug-inject stall-detector cpus=4
+hart-watchdog-console         run debug-inject stall-detector cpus=4
+hart-watchdog-idle            run stall-detector cpus=4
+icount-gate                   run
+interactive-smoke             run
+# ipc-contention spreads the controller, server, low-priority pool and high
+# client across cpu0 through cpu3.
+ipc-contention                run cpus=4
+ipc-priority-donation         run
+ipc-roundtrip                 run
+irq-notify                    run
+# Its hand-over rounds spawn an injection each.
+irq-notify-hold               run debug-inject timeout=600 cpus=4 min-cpus=4
+irq-notify-suppress           run
+leak-gate                     run timeout=1800
+least-privilege-manifest      run
+# Exercises the roottask MAP_PHYS containment gate directly (the mechanism
+# lkl-netd self-restricts with); needs no LKL server, no ext4, no network.
+lkl-contain                   run timeout=60
+# Single-server one-boot LKL modes are quick (60 s). The two-server lkl-multi
+# modes and the *-restart modes (which boot two server generations) keep the
+# 180 s default; the stress loop gets longer. The *-isolated modes pin the LKL
+# server to CPU1 and the *-split modes pin the load and the probe to CPU1 and
+# CPU0, so they need two harts: on one an isolated pin fails with EINVAL and
+# the server never starts, and a split run silently falls back to one CPU.
+lkl-fsd-crash                 run lkl-servers timeout=60 fsd-archive
+lkl-fsd-flush                 run lkl-servers timeout=60 fsd-archive
+lkl-fsd-flush-fail            run lkl-servers timeout=60 fsd-archive
+lkl-fsd-restart               run lkl-servers ext4-seed fsd-archive
+lkl-fsd-tree                  run lkl-servers timeout=60 ext4-seed fsd-archive fs-diff
+lkl-fsd-tree-isolated         run lkl-servers timeout=60 cpus=2 min-cpus=2 ext4-seed fsd-archive
+lkl-fsd-tree-split            run lkl-servers timeout=60 cpus=2 min-cpus=2 ext4-seed fsd-archive
+lkl-fsd-tricky                run lkl-servers timeout=60 fsd-archive
+lkl-fsd-vi-reset              run lkl-servers timeout=300 ext4-seed fsd-archive
+lkl-host-selftest             run lkl-servers fsd-archive
 lkl-iommu-dma-deny    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0
 lkl-iommu-domain    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0
-lkl-iommu-domain-preflight
-lkl-iommu-metadata
-lkl-iommu-probe
+lkl-iommu-domain-preflight    run timeout=60
+lkl-iommu-metadata            run timeout=60
+lkl-iommu-probe               run timeout=60
 lkl-iommu-revoke    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0
-lkl-iommu-sys-probe
-lkl-multi
-lkl-multi-crash
-lkl-multi-stress
-lkl-netd-crash
-lkl-netd-direct-denied
-lkl-netd-http
-lkl-netd-http-isolated
-lkl-netd-http-split
-lkl-netd-iommu-fail-closed
-lkl-netd-poll
-lkl-netd-poll-spent
-lkl-netd-restart
-lkl-netd-revoke
-lkl-netd-stale
-loader-fd-baseline
-loader-negative
-loan-privatize    # waived: debug-inject runs the held loan and copy failure checks; pte-partial runs the 1000 fresh copies
-lock-debug
-logger-restart
-long-send-destroy    # waived: reply-claim runs the same channel teardown checks in CI
-monotonic-time
-mutex-uncontended
-mutex-wake
-no-plic
-no-plic-k3
-no-plic-seip
-opts-pse51
+lkl-iommu-sys-probe           run timeout=60
+lkl-multi                     run lkl-servers ext4-seed fsd-archive netd-archive net-helpers payload-helper fs-diff
+lkl-multi-crash               run lkl-servers ext4-seed fsd-archive netd-archive
+lkl-multi-stress              run lkl-servers timeout=360 ext4-seed fsd-archive netd-archive payload-helper fs-diff
+lkl-netd-crash                run lkl-servers timeout=60 netd-archive
+lkl-netd-direct-denied        run lkl-servers timeout=60 netd-archive
+lkl-netd-http                 run lkl-servers timeout=60 netd-archive net-helpers
+lkl-netd-http-isolated        run lkl-servers timeout=60 cpus=2 min-cpus=2 netd-archive net-helpers
+lkl-netd-http-split           run lkl-servers timeout=60 cpus=2 min-cpus=2 netd-archive net-helpers
+lkl-netd-iommu-fail-closed    run lkl-servers timeout=60 netd-archive
+lkl-netd-poll                 run lkl-servers timeout=60 netd-archive poll-helper
+lkl-netd-poll-spent           run lkl-servers timeout=60 netd-archive poll-helper
+lkl-netd-restart              run lkl-servers netd-archive
+lkl-netd-revoke               run lkl-servers timeout=60 netd-archive
+lkl-netd-stale                run lkl-servers timeout=60 netd-archive
+loader-fd-baseline            run cpus=1
+loader-negative               run
+# pte-partial expects the held page refresh cases, whose held refresh and
+# held transfer each keep a hart busy and which need a third hart for their
+# controller, to pass rather than skip. loan-privatize's held loan move keeps a
+# sender held in its loan match on one hart and the watcher that lets it go
+# spinning on another, while the case's server goes on with a third.
+loan-privatize                run debug-inject cpus=4 min-cpus=3    # waived: debug-inject runs the held loan and copy failure checks; pte-partial runs the 1000 fresh copies
+lock-debug                    run debug-inject
+logger-restart                run
+long-send-destroy             run debug-inject cpus=4    # waived: reply-claim runs the same channel teardown checks in CI
+monotonic-time                run
+mutex-uncontended             run
+# mutex-wake puts the holder on cpu0, the high-priority waiter on cpu1 and
+# the controller on cpu2; tracelogger-pi drives the same workload to generate
+# priority-inheritance boosts.
+mutex-wake                    run cpus=4
+no-plic                       timeout=60 cpus=2
+no-plic-k3                    timeout=60 cpus=2
+no-plic-seip                  debug-inject timeout=60 cpus=2
+opts-pse51                    run
 pci-nvme-smoke
-pi-inversion-xfail
-posix-cap-boundary
-preempt-latency
-pte-partial
-rcu-lookup-measure
-reply-claim
-revoke-stress
-roottask-wait-watch
-rr-fairness
-rt-abuse
-rt-abuse-instr
-rt-abuse-hog
-rt-check
-rt-check-instr
-serial-unblock
-sh-posix
-shutdown-sync
-shutdown-sync-ignore
-shutdown-sync-negative
-shutdown-sync-wedge
-smp-ap-crash-early
-smp-hart-start-fail
-smp-hart-start-late
-smp-invariants
+pi-inversion-xfail            run
+posix-cap-boundary            run
+# preempt-latency pins a waiter and hog to CPU0, a watchdog to CPU1 and the
+# controller to CPU2, and the timer-wake gap it probes only appears with more
+# than two harts.
+preempt-latency               run cpus=4 wake-probe
+pte-partial                   run debug-inject cpus=4 min-cpus=3
+rcu-lookup-measure            run
+reply-claim                   run debug-inject cpus=4
+revoke-stress                 run
+# Roottask wait scan (Q20). slow-server holds two sync requests for 8 s each;
+# check_roottask_wait_reports() requires one "liveness:" line per held sync,
+# 5..7 s after it began, and none for RECEIVE.
+roottask-wait-watch           run stall-detector
+# rr-fairness pins its workers to CPU1; one vCPU has no CPU1.
+rr-fairness                   run cpus=2
+rt-abuse                      run rt-abuse
+rt-abuse-instr                run=rt-abuse instrumentation rt-abuse
+rt-abuse-hog                  run rt-abuse
+rt-check                      run
+rt-check-instr                run=rt-check instrumentation
+serial-unblock                run
+sh-posix                      run
+# The guest leaves an un-fsynced sentinel on the LKL ext4 mount and shuts
+# down; the verdict is the host-side oracle (--differential).
+shutdown-sync                 run lkl-servers timeout=60 ext4-seed fsd-archive fs-diff
+shutdown-sync-ignore          run lkl-servers timeout=60 ext4-seed fsd-archive fs-diff
+shutdown-sync-negative        run lkl-servers timeout=60 ext4-seed fsd-archive fs-diff
+shutdown-sync-wedge           run
+smp-ap-crash-early            debug-inject
+smp-hart-start-fail           debug-inject
+smp-hart-start-late           debug-inject
+smp-invariants                run cpus=8 wake-probe
 smp-sparse-harts
 smp-too-many-harts
-soak
-spawn-storm
-sporadic-budget
-startup-crash
-syscall-testing
-syscall-testing-disk
-syslog-wrap
-tickless-idle
-toolbox
-trace-negative
-tracelogger
-tracelogger-irq
-tracelogger-kcall
-tracelogger-lkl-fsd
-tracelogger-lkl-netd
-tracelogger-lkl-netd-default    # waived: its trace has no per-kernel-call rows, which check-lkl-trace requires of every mode; it needs its own assertions first
-tracelogger-pi
-version-skew
+soak                          run
+spawn-storm                   run
+# sporadic-budget runs sporadic threads on harts 1 to 3 at once.
+sporadic-budget               run cpus=4
+startup-crash                 debug-inject
+syscall-testing               run
+syscall-testing-disk          run ext4-seed fsd-archive
+# Q21: 200 numbered markers wrap roottask's 4 KiB log ring; /sys/log must
+# read back contiguously and report EOVERFLOW for a window the ring has
+# overwritten.
+syslog-wrap                   run syslog-small
+# The instrumented kernel emits the per-hart [tickless] STIMER-count lines
+# the oracle checks for a quiet hart.
+tickless-idle                 run instrumentation
+toolbox                       run
+# The trace payload cases (full-width user pointers, payload caps) only run
+# on an instrumented kernel; syscall-testing skips them on a stub.
+trace-negative                run instrumentation
+tracelogger                   run instrumentation timeout=60
+tracelogger-irq               run instrumentation timeout=60
+tracelogger-kcall             run instrumentation timeout=60
+tracelogger-lkl-fsd           run instrumentation lkl-servers timeout=120 fsd-archive
+tracelogger-lkl-netd          run instrumentation lkl-servers timeout=120 netd-archive net-helpers
+tracelogger-lkl-netd-default  run instrumentation lkl-servers timeout=120 netd-archive net-helpers    # waived: its trace has no per-kernel-call rows, which check-lkl-trace requires of every mode; it needs its own assertions first
+tracelogger-pi                run instrumentation timeout=60 cpus=4
+# The timeout is check-version-skew.sh's own, scaled.
+version-skew                  timeout=120

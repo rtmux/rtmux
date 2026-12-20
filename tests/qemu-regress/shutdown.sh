@@ -2,24 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # A suite PASS followed by an early QEMU exit cannot establish QMP shutdown.
 set -eu
-root=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
-work=$(mktemp -d)
-work=$(CDPATH='' cd -- "$work" && pwd)
-trap 'rm -rf "$work"' EXIT
-mkdir "$work/scripts"
-for script in qemu-regress.sh qemu-headless.sh crash-signatures.sh; do
-    cp "$root/scripts/$script" "$work/scripts/"
-done
-cat > "$work/scripts/emu.sh" <<'GUEST'
+. "$(dirname "$0")/fixture.sh"
+fixture_guest <<'GUEST'
 #!/bin/sh
 echo 'RTMux syscall-testing: BEGIN'
 echo 'RTMux syscall-testing: PASS'
 exit 0
 GUEST
-chmod +x "$work/scripts/emu.sh"
-cd "$work"
-export TMPDIR="$work"
-unset QEMU_REGRESS_LOG_DIR EMU_QEMU_OPTS TEST_DUMPS RTMUX_TIMEOUT_SCALE
 export QEMU_REGRESS_GDB_ON_TIMEOUT=0 QEMU_REGRESS_DUMP_EVERY=0
 scripts/qemu-regress.sh --mode syscall-testing --keep-logs --timeout 5 >ordinary.log
 grep -Fq 'PASS     RTMux syscall-testing: PASS' ordinary.log
@@ -33,7 +22,7 @@ echo 'PASS: diagnostic syscall-testing requires shutdown evidence'
 
 # A guest verdict precedes poweroff. Serve real QMP queries over the socket
 # selected by the runner and keep the guest running through its first query.
-cat > scripts/emu.sh <<'GUEST'
+fixture_guest <<'GUEST'
 #!/usr/bin/env python3
 import json
 import os

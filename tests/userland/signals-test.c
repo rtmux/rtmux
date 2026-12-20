@@ -1631,7 +1631,29 @@ static int eintr_wait_done(int ms)
     return __atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
 }
 
-/* Start a worker of the given kind and wait until it is blocked in the call. */
+/* The state a worker of the given kind blocks in: a pipe read and waitpid wait
+ * for a server's reply, the others in the kernel's own wait.
+ */
+static int eintr_state(int kind)
+{
+    switch (kind) {
+    case EK_NANOSLEEP:
+    case EK_SLEEP:
+        return STATE_NANOSLEEP;
+    case EK_SEM:
+        return STATE_SEM;
+    case EK_COND:
+        return STATE_CONDVAR;
+    default:
+        return STATE_REPLY;
+    }
+}
+
+/* Start a worker of the given kind and wait until it is blocked in the call.
+ * A fixed pause used to stand in for that wait, and a worker a loaded host held
+ * off longer took the signal before it blocked: the handler ran, nothing was
+ * interrupted, and the worker then blocked for good.
+ */
 static pthread_t eintr_start(int kind)
 {
     pthread_t t;
@@ -1648,8 +1670,9 @@ static pthread_t eintr_start(int kind)
         return 0;
     for (int i = 0; i < 100 && !ej.started; i++)
         nap();
-    for (int i = 0; i < 10; i++)
-        nap(); /* 100 ms: let it reach the kernel wait */
+    if (!test_thread_blocked(t, eintr_state(kind)))
+        printf("eintr fixture: worker of kind %d not seen blocked in state %d\n",
+               kind, eintr_state(kind));
     return t;
 }
 
@@ -2043,8 +2066,13 @@ static int eintr_remote_child(void)
     eintr_install(0);
     if (pthread_create(&t, NULL, eintr_remote_reader, NULL) != 0)
         return 101;
-    for (int i = 0; i < 100000; i++)
-        sched_yield(); /* let the reader reach read() */
+    /* The parent signals once ready is posted, so the reader must be parked in
+     * read() first; a run of yields did not ensure that on a loaded host. This
+     * wait is over before the signal can come, so the main thread's sleeps
+     * here cannot take the interrupt.
+     */
+    if (!test_thread_blocked(t, STATE_REPLY))
+        return 104;
     (void) sem_post(ready);
 
     /* Spin, not nap(): a sleeping main thread would itself be a registered

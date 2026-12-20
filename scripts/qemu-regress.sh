@@ -4,6 +4,8 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# The interpreter for every helper script; the Makefile exports its own.
+PYTHON=${PYTHON:-python3}
 cd "$TOP_DIR" || exit 1
 . "$SCRIPT_DIR/qemu-headless.sh"
 . "$SCRIPT_DIR/crash-signatures.sh"
@@ -253,7 +255,7 @@ differential_fs_check()
             rm -rf "$dump" "$work"
             return 1
         fi
-        python3 - "$dump/dl.bin" <<'PY'
+        "$PYTHON" - "$dump/dl.bin" <<'PY'
 import pathlib
 import sys
 
@@ -407,17 +409,25 @@ require_log_patterns_in_order()
 # a pass nor a failure; the repeat loop runs it again.
 RC_INVALID_RUN=3
 
-# Whether this mode runs the wake-latency probe.
-mode_runs_wake_probe()
+# mode_fields: the fields of the line of MODE in scripts/qemu-modes.txt, one a
+# line; the file's header says what each one means. MODE goes in through the
+# environment, as awk -v would expand backslash escapes in it.
+mode_fields()
 {
-    [ "$MODE" = "smp-invariants" ] || [ "$MODE" = "preempt-latency" ]
+    MODE="$MODE" awk '{ sub(/#.*/, "") } $1 == ENVIRON["MODE"] { for (i = 2; i <= NF; i++) print $i }' \
+        "$SCRIPT_DIR/qemu-modes.txt"
 }
 
-# Whether this mode runs rt-abuse's periodic critical task, which is audited
-# against host scheduling (per wake when it wrote beacons, else over the run).
-mode_runs_rt_abuse()
+# mode_has KEY: whether MODE's line carries the field KEY, bare or as KEY=VALUE.
+mode_has()
 {
-    [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ] || [ "$MODE" = "rt-abuse-hog" ]
+    mode_fields | grep -qE "^$1(=|\$)"
+}
+
+# mode_value KEY: the value of MODE's field KEY=VALUE, empty without one.
+mode_value()
+{
+    mode_fields | sed -n "s/^$1=//p"
 }
 
 # Whether this run only records the host's run-queue wait (no verdict), to read
@@ -436,14 +446,14 @@ mode_samples_steal()
 # needs none: its clock does not see the host.
 steal_audit_available()
 {
-    mode_runs_wake_probe || mode_runs_rt_abuse || mode_samples_steal || return 1
+    mode_has wake-probe || mode_has rt-abuse || mode_samples_steal || return 1
     [ "${QEMU_REGRESS_STEAL_AUDIT:-1}" != 0 ] || return 1
     [ -z "${EMU_ICOUNT:-}" ] || return 1
     [ -r /proc/self/schedstat ] || return 1
     # emu.sh splits EMU_QEMU_OPTS on white space, and the trace file's name
     # goes through it.
     case "$1" in *[[:space:]]*) return 1 ;; esac
-    command -v python3 >/dev/null 2>&1 || return 1
+    command -v "$PYTHON" >/dev/null 2>&1 || return 1
     # The same answer for every run: ask QEMU once.
     if [ -z "$STEAL_TRACE_EVENT" ]; then
         STEAL_TRACE_EVENT=no
@@ -483,7 +493,7 @@ check_preempt_latency()
         echo "  FAIL     ${MODE} has wakes over the bound and no host audit"
         return 1
     fi
-    python3 "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
+    "$PYTHON" "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
             --trace "${log}.steal-trace" --sched "${log}.steal-sched" \
             < "$log" | sed 's/^/  STEAL    /'
     case "${PIPESTATUS[0]}" in
@@ -510,7 +520,7 @@ rt_abuse_host_audit()
 
     if tr -d '\r' <"$log" | grep -aq '^rt-abuse-wake: AUDIT-REQUIRED '; then
         tr -d '\r' <"$log" |
-            python3 "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
+            "$PYTHON" "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
                 --trace "${log}.steal-trace" --sched "${log}.steal-sched" |
             sed 's/^/  STEAL    /'
         rc="${PIPESTATUS[1]}"
@@ -524,7 +534,7 @@ rt_abuse_host_audit()
     late=$(sed -n 's/.* max_ns=\([0-9][0-9]*\) .*/\1/p' <<<"$line")
     budget=$(sed -n 's/.* budget_ns=\([0-9][0-9]*\) .*/\1/p' <<<"$line")
     [ -n "$late" ] && [ -n "$budget" ] && [ -s "${log}.steal-sched" ] || return 1
-    python3 "$TOP_DIR/scripts/vcpu-steal.py" window --sched "${log}.steal-sched" \
+    "$PYTHON" "$TOP_DIR/scripts/vcpu-steal.py" window --sched "${log}.steal-sched" \
             --late-ns "$late" --budget-ns "$budget" | sed 's/^/  STEAL    /'
     [ "${PIPESTATUS[0]}" -eq "$RC_INVALID_RUN" ]
 }
@@ -548,7 +558,7 @@ rt_abuse_hog_check()
         return 1
     fi
     out=$(tr -d '\r' <"$log" |
-        python3 "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
+        "$PYTHON" "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
             --trace "${log}.steal-trace" --sched "${log}.steal-sched" 2>&1)
     rc=$?
     sed 's/^/  STEAL    /' <<<"$out" | tail -n 12
@@ -1735,94 +1745,6 @@ check_limit_ram()
     return 1
 }
 
-mode_needs_lkl_ext4_seed()
-{
-    case "$MODE" in
-        lkl-fsd-tree|lkl-fsd-tree-split|lkl-fsd-tree-isolated)
-            return 0
-            ;;
-        lkl-multi|lkl-multi-crash|lkl-multi-stress|lkl-fsd-restart)
-            return 0
-            ;;
-        shutdown-sync|shutdown-sync-negative|shutdown-sync-ignore)
-            return 0
-            ;;
-        lkl-fsd-vi-reset)
-            return 0
-            ;;
-        syscall-testing-disk)
-            [ "$NEEDS_LKL_SERVERS" -eq 1 ]
-            return
-            ;;
-    esac
-    return 1
-}
-
-mode_needs_net_helpers()
-{
-    case "$MODE" in
-        lkl-netd-http|lkl-netd-http-split|lkl-netd-http-isolated)
-            return 0
-            ;;
-        lkl-multi|tracelogger-lkl-netd|tracelogger-lkl-netd-default)
-            return 0
-            ;;
-    esac
-    return 1
-}
-
-# lkl-netd-poll polls sockets against a peer whose behaviour the test picks by
-# port, so it needs the poll peer below rather than the HTTP, UDP and DNS
-# helpers.
-mode_needs_poll_helper()
-{
-    case "$MODE" in
-        lkl-netd-poll|lkl-netd-poll-spent) return 0 ;;
-    esac
-    return 1
-}
-
-mode_needs_payload_helper()
-{
-    case "$MODE" in
-        lkl-multi|lkl-multi-stress) return 0 ;;
-    esac
-    return 1
-}
-
-mode_allows_fs_diff()
-{
-    case "$MODE" in
-        lkl-fsd-tree|lkl-multi|lkl-multi-stress) return 0 ;;
-        shutdown-sync|shutdown-sync-negative|shutdown-sync-ignore) return 0 ;;
-    esac
-    return 1
-}
-
-mode_needs_lkl_fsd_archive()
-{
-    case "$MODE" in
-        lkl-host-selftest|lkl-fsd-*|lkl-multi|lkl-multi-crash|lkl-multi-stress|tracelogger-lkl-fsd|shutdown-sync|shutdown-sync-negative|shutdown-sync-ignore)
-            return 0
-            ;;
-        syscall-testing-disk)
-            [ "$NEEDS_LKL_SERVERS" -eq 1 ]
-            return
-            ;;
-    esac
-    return 1
-}
-
-mode_needs_lkl_netd_archive()
-{
-    case "$MODE" in
-        lkl-netd-*|lkl-multi|lkl-multi-crash|lkl-multi-stress|tracelogger-lkl-netd|tracelogger-lkl-netd-default)
-            return 0
-            ;;
-    esac
-    return 1
-}
-
 validate_lkl_personality_archive()
 {
     local name="$1"
@@ -2003,7 +1925,7 @@ case "$LAPS" in
         fi
         # rt-abuse-check.py judges one run: one policy line and one event
         # story, which a second lap would repeat.
-        if mode_runs_rt_abuse; then
+        if mode_has rt-abuse; then
             echo "qemu-regress: --laps is not valid with $MODE (its checker judges one run)" >&2
             exit 2
         fi
@@ -2089,7 +2011,7 @@ if [ "$MODE" = "soak" ]; then
     SOAK_INTERVAL=$((10#$SOAK_INTERVAL))
     # A longer interval leaves soak-check.py's rolling windows (docs/kstats.md)
     # too few samples to fit, which it would only say at the end of the run.
-    max_interval=$(python3 scripts/soak-check.py --max-interval) || exit 2
+    max_interval=$("$PYTHON" scripts/soak-check.py --max-interval) || exit 2
     if [ "$SOAK_INTERVAL" -gt "$max_interval" ]; then
         echo "qemu-regress: --soak-interval is at most $max_interval s (soak-check.py's rolling windows)" >&2
         exit 2
@@ -2110,6 +2032,16 @@ elif [ -n "$SOAK_HOURS$SOAK_MINUTES" ] || [ "$SOAK_INTERVAL_SET" -eq 1 ]; then
     echo "qemu-regress: --hours, --minutes and --soak-interval are only valid with --mode soak" >&2
     exit 2
 fi
+
+# CPUS is a hart count wherever it is read below, the arithmetic tests among
+# them: one that is no number would make such a test an error, which reads as
+# false (a min-cpus floor would let the mode run below it).
+case "${CPUS:-}" in
+    *[!0-9]*)
+        echo "qemu-regress: CPUS must be a number of harts, got CPUS='${CPUS}'" >&2
+        exit 2
+        ;;
+esac
 
 # crash-storm spawns thousands of fresh images, so TCG's translation cache keeps
 # filling; each whole-cache flush stops every hart for a time that grows with the
@@ -2154,13 +2086,9 @@ soak)
     ;;
 esac
 
-if [ "$MODE" = "fdmem-scan-max" ] && [ "$TIMEOUT_SET" -eq 0 ]; then
-    TIMEOUT=900
-fi
 # leak-gate (opt-in) runs killspawn and then LAPS suite laps; default 3 laps.
 if [ "$MODE" = "leak-gate" ]; then
     [ -n "$LAPS" ] || LAPS=3
-    [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=1800
 fi
 case "$SLOW_REAP" in
     "") ;;
@@ -2193,92 +2121,46 @@ if [ "$STRESS" -eq 1 ]; then
     MODE=lkl-multi-stress
 fi
 
+# What a mode's fields in scripts/qemu-modes.txt give it: a timeout unless
+# --timeout was given, a hart count unless CPUS was, a floor on that count, the
+# Kconfig options its build forces, and, with run, the guest program init runs
+# and the standard markers it prints.
+v=$(mode_value timeout)
+[ -z "$v" ] || [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=$v
+v=$(mode_value cpus)
+if [ -n "$v" ] && [ -z "${CPUS:-}" ]; then
+    CPUS=$v
+    export CPUS
+fi
+v=$(mode_value min-cpus)
+if [ -n "$v" ] && [ "$((10#${CPUS:-1}))" -lt "$v" ]; then
+    echo "qemu-regress: $MODE needs CPUS >= $v, got CPUS='${CPUS:-}'" >&2
+    exit 2
+fi
+! mode_has debug-inject || NEEDS_DEBUG_INJECT=1
+! mode_has instrumentation || NEEDS_INSTRUMENTATION=1
+! mode_has lkl-servers || NEEDS_LKL_SERVERS=1
+! mode_has stall-detector || NEEDS_STALL_DETECTOR=1
+! mode_has syslog-small || NEEDS_SYSLOG_SMALL=1
+
 # PASS markers are fixed strings (grep -F) unless a mode sets PASS_GREP=-E for a
 # regex (the '^login:' of boot, boot-guard-split and pci-nvme-smoke, sh-posix's
 # anchored suite marker).
 PASS_GREP=-F
+if mode_has run; then
+    v=$(mode_value run)
+    v=${v:-$MODE}
+    BEGIN_MARKER="RTMux ${v}: BEGIN"
+    PASS_MARKER="RTMux ${v}: PASS"
+    FAIL_MARKER="RTMux ${v}: FAIL"
+    MODE_ARG="rtmux.run=${v}"
+fi
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|icount-gate|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|rt-abuse-hog|soak)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        ;;
     lock-debug)
-        BEGIN_MARKER="RTMux lock-debug: BEGIN"
-        PASS_MARKER="RTMux lock-debug: PASS"
-        FAIL_MARKER="RTMux lock-debug: FAIL"
-        MODE_ARG="rtmux.run=lock-debug"
-        NEEDS_DEBUG_INJECT=1
         CPUS=8
         export CPUS
         ;;
-    irq-notify-hold)
-        BEGIN_MARKER="RTMux irq-notify-hold: BEGIN"
-        PASS_MARKER="RTMux irq-notify-hold: PASS"
-        FAIL_MARKER="RTMux irq-notify-hold: FAIL"
-        MODE_ARG="rtmux.run=irq-notify-hold"
-        NEEDS_DEBUG_INJECT=1
-        # Its hand-over rounds spawn an injection each.
-        [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=600
-        [ -n "${CPUS:-}" ] || CPUS=4
-        export CPUS
-        if [ "$CPUS" -lt 4 ]; then
-            echo "qemu-regress: irq-notify-hold needs CPUS >= 4" >&2
-            exit 2
-        fi
-        ;;
-    loader-fd-baseline)
-        BEGIN_MARKER="RTMux loader-fd-baseline: BEGIN"
-        PASS_MARKER="RTMux loader-fd-baseline: PASS"
-        FAIL_MARKER="RTMux loader-fd-baseline: FAIL"
-        MODE_ARG="rtmux.run=loader-fd-baseline"
-        [ -n "${CPUS:-}" ] || CPUS=1
-        ;;
-    fdmem-scan)
-        BEGIN_MARKER="RTMux fdmem-scan: BEGIN"
-        PASS_MARKER="RTMux fdmem-scan: PASS"
-        FAIL_MARKER="RTMux fdmem-scan: FAIL"
-        MODE_ARG="rtmux.run=fdmem-scan"
-        NEEDS_INSTRUMENTATION=1
-        ;;
-    fdmem-scan-max)
-        BEGIN_MARKER="RTMux fdmem-scan-max: BEGIN"
-        PASS_MARKER="RTMux fdmem-scan-max: PASS"
-        FAIL_MARKER="RTMux fdmem-scan-max: FAIL"
-        MODE_ARG="rtmux.run=fdmem-scan-max"
-        NEEDS_INSTRUMENTATION=1
-        ;;
-    pte-partial|loan-privatize)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_DEBUG_INJECT=1
-        [ -n "${CPUS:-}" ] || CPUS=4
-        export CPUS
-
-        # pte-partial expects the held page refresh cases, whose held refresh
-        # and held transfer each keep a hart busy and which need a third hart
-        # for their controller, to pass rather than skip. loan-privatize's held
-        # loan move keeps a sender held in its loan match on one hart and the
-        # watcher that lets it go spinning on another, while the case's server
-        # goes on with a third.
-        if [ "$CPUS" -lt 3 ]; then
-            echo "qemu-regress: ${MODE} needs CPUS >= 3" >&2
-            exit 2
-        fi
-        ;;
     reply-claim|long-send-destroy)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_DEBUG_INJECT=1
-        [ -n "${CPUS:-}" ] || CPUS=4
-        case "$CPUS" in
-            *[!0-9]*|'') echo "qemu-regress: ${MODE} requires CPUS>=4" >&2; exit 2 ;;
-        esac
         while [ "${CPUS#0}" != "$CPUS" ]; do CPUS=${CPUS#0}; done
         [ -n "$CPUS" ] || CPUS=0
         if [ "${#CPUS}" -gt 3 ]; then
@@ -2291,64 +2173,11 @@ case "$MODE" in
         fi
         export CPUS
         ;;
-    debug-inject)
-
-        # Forces CONFIG_DEBUG_INJECT=y, boots four harts, stalls hart 1 for
-        # three seconds with interrupts off, and requires the guest to carry on
-        # (scripts/qemu-regress.sh --mode debug-inject --gdb-on-timeout also
-        # makes it a check of the hang dump).
-        BEGIN_MARKER="RTMux debug-inject: BEGIN"
-        PASS_MARKER="RTMux debug-inject: PASS"
-        FAIL_MARKER="RTMux debug-inject: FAIL"
-        MODE_ARG="rtmux.run=debug-inject"
-        NEEDS_DEBUG_INJECT=1
-        ;;
-    hart-watchdog|hart-watchdog-console|hart-watchdog-idle)
-
-        # Neighbour watchdog (Q18). hart-watchdog stalls hart 2 for three
-        # seconds with interrupts off; hart-watchdog-idle only idles for a
-        # minute; hart-watchdog-console also has the stalled hart hold the
-        # console lock throughout, so the report must go out lock-free.
-        # check_hartwatch_reports() counts the kernel's reports.
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_STALL_DETECTOR=1
-        [ "$MODE" != "hart-watchdog-idle" ] && NEEDS_DEBUG_INJECT=1
-        ;;
-    syslog-wrap)
-
-        # Q21: forces CONFIG_ROOTTASK_SYSLOG_SIZE=4096 so 200 numbered markers
-        # wrap roottask's log ring; /sys/log must read back contiguously and
-        # report EOVERFLOW for a window the ring has overwritten.
-        BEGIN_MARKER="RTMux syslog-wrap: BEGIN"
-        PASS_MARKER="RTMux syslog-wrap: PASS"
-        FAIL_MARKER="RTMux syslog-wrap: FAIL"
-        MODE_ARG="rtmux.run=syslog-wrap"
-        NEEDS_SYSLOG_SMALL=1
-        ;;
-    roottask-wait-watch)
-
-        # Roottask wait scan (Q20). slow-server holds two sync requests for 8 s
-        # each; check_roottask_wait_reports() requires one "liveness:" line per
-        # held sync, 5..7 s after it began, and none for RECEIVE.
-        BEGIN_MARKER="RTMux roottask-wait-watch: BEGIN"
-        PASS_MARKER="RTMux roottask-wait-watch: PASS"
-        FAIL_MARKER="RTMux roottask-wait-watch: FAIL"
-        MODE_ARG="rtmux.run=roottask-wait-watch"
-        NEEDS_STALL_DETECTOR=1
-        ;;
     hang-inject)
 
         # Hangs every hart but one with interrupts off, so the run never
         # finishes. Only meaningful with --gdb-on-timeout: the pass condition is
         # a complete dump with a register and backtrace block for every hart.
-        BEGIN_MARKER="RTMux hang-inject: BEGIN"
-        PASS_MARKER="RTMux hang-inject: PASS"
-        FAIL_MARKER="RTMux hang-inject: FAIL"
-        MODE_ARG="rtmux.run=hang-inject"
-        NEEDS_DEBUG_INJECT=1
         if [ "$GDB_ON_TIMEOUT" -ne 1 ]; then
             echo "qemu-regress: --mode hang-inject needs --gdb-on-timeout" >&2
             exit 2
@@ -2362,11 +2191,6 @@ case "$MODE" in
         # meaningful with --gdb-on-timeout: the pass condition is a complete
         # dump, taken after the crash (of the guest -no-shutdown kept stopped,
         # for the second), with a block for every hart.
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_DEBUG_INJECT=1
         if [ "$GDB_ON_TIMEOUT" -ne 1 ]; then
             echo "qemu-regress: --mode ${MODE} needs --gdb-on-timeout" >&2
             exit 2
@@ -2376,50 +2200,18 @@ case "$MODE" in
         # drives with python3; without it QEMU exits on the power-off and
         # takes the state to dump with it.
         if [ "$MODE" = "crash-inject-shutdown" ] &&
-           ! command -v python3 >/dev/null 2>&1; then
+           ! command -v "$PYTHON" >/dev/null 2>&1; then
             echo "qemu-regress: --mode ${MODE} needs python3" >&2
             exit 2
         fi
         ;;
-    rt-abuse-instr)
-        BEGIN_MARKER="RTMux rt-abuse: BEGIN"
-        PASS_MARKER="RTMux rt-abuse: PASS"
-        FAIL_MARKER="RTMux rt-abuse: FAIL"
-        MODE_ARG="rtmux.run=rt-abuse"
-        NEEDS_INSTRUMENTATION=1
-        ;;
     rt-check-instr)
-        BEGIN_MARKER="RTMux rt-check: BEGIN"
-        PASS_MARKER="RTMux rt-check: PASS"
-        FAIL_MARKER="RTMux rt-check: FAIL"
-        MODE_ARG="rtmux.run=rt-check"
-        NEEDS_INSTRUMENTATION=1
 
         # teardown-span fills the process table to 512 with idle residents of
         # about 2 MiB each, which the default 256 MiB guest cannot hold.
         if [ "${EMU_MEM_MB:-0}" -lt 1280 ]; then
             export EMU_MEM_MB=1280
         fi
-        ;;
-    trace-negative)
-
-        # The trace payload cases (full-width user pointers, payload caps) only
-        # run on an instrumented kernel; syscall-testing skips them on a stub.
-        BEGIN_MARKER="RTMux trace-negative: BEGIN"
-        PASS_MARKER="RTMux trace-negative: PASS"
-        FAIL_MARKER="RTMux trace-negative: FAIL"
-        MODE_ARG="rtmux.run=trace-negative"
-        NEEDS_INSTRUMENTATION=1
-        ;;
-    tickless-idle)
-
-        # Needs the instrumented build so the kernel emits the per-hart
-        # [tickless] STIMER-count lines the oracle checks for a quiet hart.
-        BEGIN_MARKER="RTMux tickless-idle: BEGIN"
-        PASS_MARKER="RTMux tickless-idle: PASS"
-        FAIL_MARKER="RTMux tickless-idle: FAIL"
-        MODE_ARG="rtmux.run=tickless-idle"
-        NEEDS_INSTRUMENTATION=1
         ;;
     sh-posix)
 
@@ -2429,33 +2221,17 @@ case "$MODE" in
         # test.sh prints (unprefixed, at line start) only after every check ran
         # with no failures; the wrapper line keeps its "RTMux " prefix, so the
         # anchored regex ignores it.
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER='^sh-posix: PASS[[:space:]]*$'
         PASS_GREP=-E
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
         ;;
     toolbox)
 
         # Same false-pass guard as sh-posix: require the suite's own unprefixed
         # completion marker, printed only after every applet check passed.
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER='^toolbox: PASS[[:space:]]*$'
         PASS_GREP=-E
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        ;;
-    opts-pse51)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
         ;;
     syscall-testing-disk)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
         DISK_SUITE=1
         # Built with the LKL servers, as the environment or else .config says,
         # the suite also gets an ext4 volume.
@@ -2465,31 +2241,8 @@ case "$MODE" in
             NEEDS_LKL_SERVERS=1
         fi
         ;;
-    lkl-host-selftest)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_LKL_SERVERS=1
-        ;;
-    lkl-contain)
-
-        # Exercises the roottask MAP_PHYS containment gate directly (the
-        # mechanism lkl-netd self-restricts with); needs no LKL server, no ext4,
-        # no network — just a plain boot running the guest probe.
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
-        ;;
     lkl-iommu-probe)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
         setup_pci_iommu_or_skip
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
     smp-hart-start-fail|smp-hart-start-late)
 
@@ -2500,7 +2253,6 @@ case "$MODE" in
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG="rtmux.inject=${MODE#smp-}"
-        NEEDS_DEBUG_INJECT=1
         CPUS=4
         export CPUS
         ;;
@@ -2512,7 +2264,6 @@ case "$MODE" in
         PASS_MARKER='=== END CRASH DUMP ==='
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG="rtmux.inject=hart-start-fail rtmux.inject=ap-crash-early"
-        NEEDS_DEBUG_INJECT=1
         CPUS=6
         export CPUS
         ;;
@@ -2524,7 +2275,6 @@ case "$MODE" in
         PASS_MARKER='=== END CRASH DUMP ==='
         FAIL_MARKER='Startup complete, entering kernel'
         MODE_ARG="rtmux.inject=startup-crash"
-        NEEDS_DEBUG_INJECT=1
         ;;
     smp-sparse-harts|smp-too-many-harts)
 
@@ -2545,26 +2295,7 @@ case "$MODE" in
         # K8: boots a DTB with extra /reserved-memory children and a
         # /memreserve/ entry; the guest fills RAM and checks that no frame comes
         # from those ranges, and check_fdt_resv() checks the boot log.
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
         setup_fdt_resv_or_skip
-        ;;
-    fdt-cpu-status)
-
-        # Boots the irq-notify guest on a DTB with cpu@1 disabled; the host
-        # drives both property orders (see the main loop) and checks the log.
-        BEGIN_MARKER="RTMux irq-notify: BEGIN"
-        PASS_MARKER="RTMux irq-notify: PASS"
-        FAIL_MARKER="RTMux irq-notify: FAIL"
-        MODE_ARG="rtmux.run=irq-notify"
-        [ -n "${CPUS:-}" ] || CPUS=4
-        export CPUS
-        if [ "$CPUS" -lt 2 ]; then
-            echo "qemu-regress: fdt-cpu-status needs CPUS >= 2" >&2
-            exit 2
-        fi
         ;;
     no-plic)
 
@@ -2577,9 +2308,6 @@ case "$MODE" in
         FAIL_MARKER='dev-nvme: using interrupt mode'
         MODE_ARG=''
         append_qemu_machine_opt aia=aplic-imsic
-        [ -n "${CPUS:-}" ] || CPUS=2
-        export CPUS
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
     no-plic-seip)
 
@@ -2593,11 +2321,7 @@ case "$MODE" in
         PASS_MARKER='=== END CRASH DUMP ==='
         FAIL_MARKER='[ Welcome to RTMux ]'
         MODE_ARG="rtmux.inject=seip-no-plic"
-        NEEDS_DEBUG_INJECT=1
         append_qemu_machine_opt aia=aplic-imsic
-        [ -n "${CPUS:-}" ] || CPUS=2
-        export CPUS
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
     no-plic-k3)
 
@@ -2615,42 +2339,12 @@ case "$MODE" in
             fixture_unsupported "dtc is required to build the DTB fixture"
         NEEDS_MACHINE_K3=1
         export EMU_MEM_MB=8192
-        [ -n "${CPUS:-}" ] || CPUS=2
-        export CPUS
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
     lkl-iommu-sys-probe)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
         setup_system_iommu_or_skip
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
-    lkl-iommu-metadata)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
+    lkl-iommu-metadata|lkl-iommu-domain-preflight|lkl-netd-iommu-fail-closed)
         setup_system_iommu_metadata_or_skip
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
-        ;;
-    lkl-iommu-domain-preflight)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        setup_system_iommu_metadata_or_skip
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
-        ;;
-    lkl-netd-iommu-fail-closed)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_LKL_SERVERS=1
-        setup_system_iommu_metadata_or_skip
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
     lkl-iommu-domain|lkl-iommu-dma-deny|lkl-iommu-revoke)
         setup_system_iommu_or_skip
@@ -2668,55 +2362,13 @@ case "$MODE" in
         # auto-trace flag so the boot dumper does not pre-own the singleton ring
         # buffer — the userland tracelogger allocates and owns it instead.
         export EMU_EXTRA_CMDLINE=""
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_INSTRUMENTATION=1
-        if [ "$MODE" = "tracelogger-lkl-fsd" ] ||
-           [ "$MODE" = "tracelogger-lkl-netd" ] ||
-           [ "$MODE" = "tracelogger-lkl-netd-default" ]; then
-            NEEDS_LKL_SERVERS=1
-            [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=120
-        else
-            [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
-        fi
-        ;;
-    shutdown-sync|shutdown-sync-negative|shutdown-sync-ignore)
-
-        # The guest leaves an un-fsynced sentinel on the LKL ext4 mount and
-        # shuts down; the verdict is the host-side oracle (--differential).
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_LKL_SERVERS=1
-        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
-        ;;
-    lkl-fsd-crash|lkl-fsd-flush|lkl-fsd-flush-fail|lkl-fsd-tree|lkl-fsd-tree-split|lkl-fsd-tree-isolated|lkl-fsd-tricky|lkl-fsd-restart|lkl-fsd-vi-reset|lkl-netd-crash|lkl-netd-direct-denied|lkl-netd-http|lkl-netd-http-split|lkl-netd-http-isolated|lkl-netd-revoke|lkl-netd-restart|lkl-netd-stale|lkl-netd-poll|lkl-netd-poll-spent|lkl-multi|lkl-multi-crash|lkl-multi-stress)
-        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
-        PASS_MARKER="RTMux ${MODE}: PASS"
-        FAIL_MARKER="RTMux ${MODE}: FAIL"
-        MODE_ARG="rtmux.run=${MODE}"
-        NEEDS_LKL_SERVERS=1
-        case "$MODE" in
-
-            # Single-server one-boot LKL modes are quick (60s). The two-server
-            # lkl-multi* modes and the *-restart modes (which boot two server
-            # generations) keep the 180s default; the stress loop gets longer.
-            lkl-multi|lkl-multi-crash|lkl-netd-restart|lkl-fsd-restart) : ;;
-            lkl-fsd-vi-reset) [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=300 ;;
-            lkl-multi-stress) [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=360 ;;
-            *) [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60 ;;
-        esac
         ;;
     version-skew)
 
         # Builds two trees with distinct build ids, boots one's kernel with the
         # other's initramfs, and requires exactly one "version skew:" line (and
         # none for a matching pair). Self-contained: see check-version-skew.sh.
-        # Without --timeout, scale check-version-skew.sh's own default.
-        [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=120
+        # Its timeout field scales check-version-skew.sh's own default.
         apply_timeout_scale
         exec "$SCRIPT_DIR/check-version-skew.sh" --timeout "$TIMEOUT"
         ;;
@@ -2763,81 +2415,18 @@ case "$MODE" in
         NVME_SMOKE=1
         ;;
     *)
-        echo "qemu-regress: unknown mode '$MODE'" >&2
-        usage >&2
-        exit 2
+        if ! mode_has run; then
+            echo "qemu-regress: unknown mode '$MODE'" >&2
+            usage >&2
+            exit 2
+        fi
         ;;
 esac
 
-# rr-fairness pins its workers to CPU1, so it needs at least two harts. The
-# default run is one vCPU, which has no CPU1 and would false-fail; bump the
-# default when the caller did not set CPUS explicitly.
-if { [ "$MODE" = "debug-inject" ] || [ "$MODE" = "hang-inject" ] ||
-     [ "$MODE" = "crash-inject" ] || [ "$MODE" = "crash-inject-shutdown" ] ||
-     [ "$MODE" = "hart-watchdog" ] || [ "$MODE" = "hart-watchdog-console" ] ||
-     [ "$MODE" = "hart-watchdog-idle" ]; } && [ -z "${CPUS:-}" ]; then
-    CPUS=4
-    export CPUS
-fi
-if [ "$MODE" = "rr-fairness" ] && [ -z "${CPUS:-}" ]; then
-    CPUS=2
-    export CPUS
-fi
-# sporadic-budget also runs sporadic threads on harts 1 to 3 at once.
-if [ "$MODE" = "sporadic-budget" ] && [ -z "${CPUS:-}" ]; then
-    CPUS=4
-    export CPUS
-fi
-# On one hart it requires a wakeup while a spent budget waits for kernel exit,
-# which the kernel counts under fault injection.
+# On one hart sporadic-budget requires a wakeup while a spent budget waits for
+# kernel exit, which the kernel counts under fault injection.
 if [ "$MODE" = "sporadic-budget" ] && [ "$CPUS" = 1 ]; then
     NEEDS_DEBUG_INJECT=1
-fi
-
-# The *-isolated LKL modes pin the LKL server to CPU1 and the *-split modes pin
-# the load and the probe to CPU1 and CPU0, so they need two harts. The one-vCPU
-# default has no CPU1: an isolated pin fails with EINVAL and the server never
-# starts, and a split run silently falls back to one CPU.
-case "$MODE" in
-lkl-fsd-tree-isolated|lkl-netd-http-isolated|lkl-fsd-tree-split|lkl-netd-http-split)
-    [ -n "${CPUS:-}" ] || CPUS=2
-    export CPUS
-    if [ "$CPUS" -lt 2 ]; then
-        echo "qemu-regress: $MODE needs CPUS >= 2" >&2
-        exit 2
-    fi
-    ;;
-esac
-
-# preempt-latency pins a waiter and hog to CPU0, a watchdog to CPU1, and the
-# controller to CPU2, and the timer-wake gap it probes only appears with more
-# than two harts. Default to four vCPUs when the caller did not set CPUS.
-if [ "$MODE" = "preempt-latency" ] && [ -z "${CPUS:-}" ]; then
-    CPUS=4
-    export CPUS
-fi
-
-# mutex-wake puts the holder on cpu0, the high-priority waiter on cpu1, and the
-# controller on cpu2, so it needs at least three harts. Default to four vCPUs
-# when the caller did not set it. tracelogger-pi drives the same mutex-wake
-# workload to generate priority-inheritance boosts, so it has the same floor.
-if { [ "$MODE" = "mutex-wake" ] || [ "$MODE" = "tracelogger-pi" ]; } &&
-   [ -z "${CPUS:-}" ]; then
-    CPUS=4
-    export CPUS
-fi
-
-# ipc-contention spreads the controller, server, low-priority pool, and high
-# client across cpu0 through cpu3, so it needs at least four harts. Default to
-# four vCPUs when the caller did not set it.
-if [ "$MODE" = "ipc-contention" ] && [ -z "${CPUS:-}" ]; then
-    CPUS=4
-    export CPUS
-fi
-
-if [ "$MODE" = "smp-invariants" ] && [ -z "${CPUS:-}" ]; then
-    CPUS=8
-    export CPUS
 fi
 
 # Every mode default for TIMEOUT is set by now.
@@ -3015,7 +2604,7 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         # Kconfiglib is fetched on first use (mk/kconfig.mk).
         if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
            ! KCONFIG_CONFIG="$K3_CONFIG_TMP" srctree="$TOP_DIR" \
-               python3 tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
+               "$PYTHON" tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
             echo "qemu-regress: ${MODE}: cannot write the K3 configuration" >&2
             exit 2
         fi
@@ -3066,7 +2655,7 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
             printf '%s\n' "$build_stamp" >"$EMU_BUILD_DIR/.regress-stamp"
         fi
     fi
-    if mode_needs_lkl_ext4_seed; then
+    if [ "$NEEDS_LKL_SERVERS" -eq 1 ] && mode_has ext4-seed; then
         LKL_EXT4_IMG="$EMU_BUILD_DIR/lkl-ext4.img"
         MKFS_EXT4_BIN="$(find_mkfs_ext4 || true)"
         if [ -z "$MKFS_EXT4_BIN" ]; then
@@ -3107,12 +2696,12 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         bash "$SCRIPT_DIR/lkl/author-tricky-ext4.sh" "$LKL_EXT4_IMG" 8388608
         rm -f "$NVME_IMG" "$NVME_PRE_IMG" "$NVME_P8_IMG"
     fi
-    if mode_needs_lkl_fsd_archive; then
+    if [ "$NEEDS_LKL_SERVERS" -eq 1 ] && mode_has fsd-archive; then
         validate_lkl_personality_archive fsd \
             'lkl.o+fs.o+iomem.o+jmp_buf.o+utils.o+virtio_blk.o+virtio.o' ||
             exit 1
     fi
-    if mode_needs_lkl_netd_archive; then
+    if [ "$NEEDS_LKL_SERVERS" -eq 1 ] && mode_has netd-archive; then
         validate_lkl_personality_archive netd \
             'lkl.o+fs.o+iomem.o+net.o+jmp_buf.o+utils.o+virtio_blk.o+virtio.o+virtio_net.o' ||
             exit 1
@@ -3157,7 +2746,7 @@ postprocess_trace_log()
     [ "$KEEP_LOGS" -eq 1 ] || return 0
 
     echo "  TRACE    ${log}.sched.csv"
-    python3 scripts/rt-trace-sched.py "$log" >"${log}.sched.csv" || return 1
+    "$PYTHON" scripts/rt-trace-sched.py "$log" >"${log}.sched.csv" || return 1
 
     if [ -f .config ]; then
         if command -v sha256sum >/dev/null 2>&1; then
@@ -3184,7 +2773,7 @@ postprocess_trace_log()
         # Generate the host-op wait CSV first so the budget step can turn its
         # rows into rt-budget blocks alongside the lkl-measure rows.
         echo "  TRACE    ${log}.lkl-host.csv"
-        python3 scripts/rt-trace-lkl-host.py "$log" >"${log}.lkl-host.csv" ||
+        "$PYTHON" scripts/rt-trace-lkl-host.py "$log" >"${log}.lkl-host.csv" ||
             return 1
         budget_args+=(--lkl-host "${log}.lkl-host.csv")
     elif [ "$MODE" = "tracelogger-kcall" ]; then
@@ -3213,7 +2802,7 @@ postprocess_trace_log()
                   --platform-net "qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT, PB-IOMMU-UNDESCRIBED"
                   --platform-host "qemu-only PB-TIMER-RDTIME")
     echo "  TRACE    ${log}.rt-budget.md"
-    python3 scripts/rt-trace-budget.py "${log}.sched.csv" \
+    "$PYTHON" scripts/rt-trace-budget.py "${log}.sched.csv" \
         --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
         --config-hash "$cfg_hash" \
         --target "qemu-system-riscv64 ${qemu_version} virt, ${CPUS:-1} vCPU, 256M, TCG multi-thread" \
@@ -3222,11 +2811,11 @@ postprocess_trace_log()
         "${budget_args[@]}" >"${log}.rt-budget.md" || return 1
 
     echo "  TRACE    ${log}.irq.csv"
-    python3 scripts/rt-trace-irq.py "$log" >"${log}.irq.csv" || return 1
+    "$PYTHON" scripts/rt-trace-irq.py "$log" >"${log}.irq.csv" || return 1
 
     rm -rf "$ctf_dir"
     echo "  TRACE    ${ctf_dir}"
-    if ! python3 scripts/rt-trace-ctf.py "$log" -o "$ctf_dir" \
+    if ! "$PYTHON" scripts/rt-trace-ctf.py "$log" -o "$ctf_dir" \
             >"${log}.ctf.log" 2>&1; then
         cat "${log}.ctf.log"
         return 1
@@ -3406,7 +2995,7 @@ report_teardown_span()
         sed -n '1s/^QEMU emulator version //p')
     git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
     echo "  TRACE    ${log}.rt-budget.md"
-    python3 scripts/rt-trace-budget.py --teardown-log "$log" \
+    "$PYTHON" scripts/rt-trace-budget.py --teardown-log "$log" \
         --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
         --config-hash "$cfg_hash" \
         --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
@@ -3437,7 +3026,7 @@ report_pte_span()
         sed -n '1s/^QEMU emulator version //p')
     git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
     echo "  TRACE    ${log}.pte-span.rt-budget.md"
-    python3 scripts/rt-trace-budget.py --pte-span-log "$log" --require-scoped-pte \
+    "$PYTHON" scripts/rt-trace-budget.py --pte-span-log "$log" --require-scoped-pte \
         --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
         --config-hash "$cfg_hash" \
         --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
@@ -3639,7 +3228,7 @@ injected_crash_seen()
 guest_shut_down()
 {
     [ -S "$1" ] || return 1
-    "$TIMEOUT_CMD" 5 python3 -I - "$1" 2>/dev/null <<'PY'
+    "$TIMEOUT_CMD" 5 "$PYTHON" -I - "$1" 2>/dev/null <<'PY'
 import json, socket, sys
 
 s = socket.socket(socket.AF_UNIX)
@@ -3667,7 +3256,7 @@ PY
 # qmp_system_reset SOCKET: reset the machine, as its reset button would.
 qmp_system_reset()
 {
-    python3 - "$1" <<'PY'
+    "$PYTHON" - "$1" <<'PY'
 import json
 import socket
 import sys
@@ -3853,7 +3442,7 @@ run_one()
         # A port the OS reports free, so concurrent harness loops do not
         # collide: two pids can map to the same 20000 + pid % 20000. The
         # pid-based port stays as the fallback without python3.
-        gdb_port=$(python3 -c 'import socket
+        gdb_port=$("$PYTHON" -c 'import socket
 s = socket.socket()
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])' 2>/dev/null) ||
@@ -3869,7 +3458,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # A guest that powers off would take QEMU, and the state to dump, with
         # it: keep the stopped guest, and ask QMP whether it has shut down.
         # The socket goes in /tmp, whose short path fits a socket name.
-        if command -v python3 >/dev/null 2>&1; then
+        if command -v "$PYTHON" >/dev/null 2>&1; then
             qmp_sock="$(mktemp -u /tmp/rtmux-qmp.XXXXXX)"
             qmp_opts="-no-shutdown -qmp unix:${qmp_sock},server=on,wait=off"
         elif [ "$observe_shutdown" -eq 1 ]; then
@@ -3893,14 +3482,14 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     local steal_audit=0 steal_pid= steal_opts="${EMU_QEMU_OPTS:-}" sample_opts=()
     if steal_audit_available "$log"; then
         steal_audit=1
-        { mode_runs_wake_probe || mode_runs_rt_abuse; } && cmd+=("rtmux.host_audit=1")
+        { mode_has wake-probe || mode_has rt-abuse; } && cmd+=("rtmux.host_audit=1")
         : >"${log}.steal-trace"
         [ "$STEAL_TRACE_EVENT" = yes ] &&
             steal_opts="${steal_opts:+$steal_opts }-trace goldfish_rtc_write -msg timestamp=on"
         steal_opts="${steal_opts:+$steal_opts }-D ${log}.steal-trace"
-        mode_runs_rt_abuse && sample_opts=(--always --period-ms 10 --fast-ms 1)
+        mode_has rt-abuse && sample_opts=(--always --period-ms 10 --fast-ms 1)
         mode_samples_steal && sample_opts=(--always --period-ms 4)
-        python3 "$TOP_DIR/scripts/vcpu-steal.py" sample \
+        "$PYTHON" "$TOP_DIR/scripts/vcpu-steal.py" sample \
             --trace "${log}.steal-trace" --out "${log}.steal-sched" \
             ${sample_opts[@]+"${sample_opts[@]}"} &
         steal_pid=$!
@@ -4163,9 +3752,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     if grep -Fq "$FAIL_MARKER" "$log"; then
-        if [ "$steal_audit" -eq 1 ] && mode_runs_rt_abuse &&
+        if [ "$steal_audit" -eq 1 ] && mode_has rt-abuse &&
            tr -d '\r' <"$log" | grep -qx 'rt-abuse: deadline-only failure' &&
-           python3 "$TOP_DIR/scripts/rt-abuse-check.py" --deadline-only "$log" &&
+           "$PYTHON" "$TOP_DIR/scripts/rt-abuse-check.py" --deadline-only "$log" &&
            rt_abuse_host_audit "$log"; then
             echo "  INVALID  ${MODE} run ${idx}: host scheduling explains the late wakes; not counted"
             return "$RC_INVALID_RUN"
@@ -4403,21 +3992,21 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     if [ "$MODE" = "icount-gate" ]; then
-        python3 scripts/icount-gate-check.py "$log" docs/rt-budgets.md || {
+        "$PYTHON" scripts/icount-gate-check.py "$log" docs/rt-budgets.md || {
             echo "  FAIL     icount-gate verdict"
             return 1
         }
     fi
 
     if [ "$MODE" = "soak" ]; then
-        python3 scripts/soak-check.py "$log" || {
+        "$PYTHON" scripts/soak-check.py "$log" || {
             echo "  FAIL     soak verdict"
             return 1
         }
     fi
 
     if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then
-        python3 scripts/rt-abuse-check.py "$log" || {
+        "$PYTHON" scripts/rt-abuse-check.py "$log" || {
             echo "  FAIL     ${MODE} verdict"
             return 1
         }
@@ -4960,7 +4549,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     local steal_rc=0
-    if mode_runs_wake_probe; then
+    if mode_has wake-probe; then
         check_preempt_latency "$log" "$steal_audit" || steal_rc=$?
         [ "$steal_rc" -ne 1 ] || return 1
     fi
@@ -5078,10 +4667,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 }
 
-if mode_needs_net_helpers; then
-    python3 -m http.server 8000 --bind 127.0.0.1 >/tmp/rtmux-lkl-http.log 2>&1 &
+if mode_has net-helpers; then
+    "$PYTHON" -m http.server 8000 --bind 127.0.0.1 >/tmp/rtmux-lkl-http.log 2>&1 &
     http_pid=$!
-    python3 - <<'PY' >/tmp/rtmux-lkl-udp.log 2>&1 &
+    "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-udp.log 2>&1 &
 import socket
 
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -5091,7 +4680,7 @@ while True:
     s.sendto(b"udp:" + data, addr)
 PY
     udp_pid=$!
-    python3 - <<'PY' >/tmp/rtmux-lkl-dns.log 2>&1 &
+    "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-dns.log 2>&1 &
 import socket
 
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -5127,8 +4716,8 @@ fi
 # TCP, so it needs a raw-TCP payload server the http.server helper does not
 # provide. Serve exactly the 0..255 ramp the guest regenerates as its oracle.
 # lkl-multi-stress runs the same test in a loop, so it needs the server too.
-if mode_needs_payload_helper; then
-    python3 - <<'PY' >/tmp/rtmux-lkl-payload.log 2>&1 &
+if mode_has payload-helper; then
+    "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-payload.log 2>&1 &
 import socket
 
 payload = bytes(i & 0xff for i in range(8192))
@@ -5154,8 +4743,8 @@ fi
 # tests/userland/rt-latency/lkl-netd-poll-test.c). 8004 is idle, 8005 sends
 # "hello" a second after accept, 8006 resets after a second, 8007 closes after
 # a second, 8008 sends "hello" after two seconds.
-if mode_needs_poll_helper; then
-    python3 - <<'PY' >/tmp/rtmux-lkl-poll.log 2>&1 &
+if mode_has poll-helper; then
+    "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-poll.log 2>&1 &
 import socket
 import struct
 import threading
@@ -5231,7 +4820,7 @@ if [ "$DIFFERENTIAL" -eq 1 ]; then
     case "$MODE" in
         lkl-netd-http) NET_LOG_DIFF=1 ;;
         *)
-            mode_allows_fs_diff || {
+            mode_has fs-diff || {
                 echo "qemu-regress: --differential has no oracle for mode '$MODE'" >&2
                 exit 2
             }

@@ -23,10 +23,7 @@ set -eu
 . "$(dirname "$0")/gate-cert-lib.sh"
 cert_begin
 
-if ! command -v cbmc >/dev/null 2>&1; then
-    echo "IPC CBMC: cbmc not found (apt-get install cbmc)" >&2
-    exit 1
-fi
+gate_need "IPC CBMC" cbmc
 
 UNWIND=12
 
@@ -39,11 +36,6 @@ UNWIND=12
 #     (double free).
 #   ipc-cap-authority: the cap check/use TOCTOU recheck.  PLANT_BUG drops the
 #     recheck (an unauthorized reused-slot object is used).
-failed_line() { # CBMC's "** N of M failed" summary, "no summary" if absent
-    printf '%s\n' "$1" | sed -n 's/^\*\* \([0-9]* of [0-9]* failed\).*/\1/p' | head -n 1 |
-        grep . || echo "no summary line"
-}
-
 check_harness() {
     harness=$1
     shift
@@ -53,14 +45,14 @@ check_harness() {
         echo "IPC CBMC: $harness did not verify" >&2
         exit 1
     fi
-    cert_assert "$harness: VERIFICATION SUCCESSFUL, $(failed_line "$out") at --unwind $UNWIND with unwinding assertions"
+    cert_assert "$harness: VERIFICATION SUCCESSFUL, $(cbmc_summary "$out") at --unwind $UNWIND with unwinding assertions"
     for mut in "$@"; do
         bug=$(cbmc --unwind "$UNWIND" "-D$mut" "$harness" 2>&1 || true)
         if ! printf '%s\n' "$bug" | grep -q '^VERIFICATION FAILED'; then
             echo "IPC CBMC: $harness with $mut did NOT fail; that assertion is vacuous" >&2
             exit 1
         fi
-        cert_assert "$harness: -D$mut VERIFICATION FAILED as required, $(failed_line "$bug")"
+        cert_assert "$harness: -D$mut VERIFICATION FAILED as required, $(cbmc_summary "$bug")"
     done
 }
 

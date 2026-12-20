@@ -34,6 +34,8 @@ NVME_IMG = $(IMAGE_DIR)/nvme.img
 NVME_PRE_IMG = $(IMAGE_DIR)/nvme-pre.dat
 NVME_P8_IMG = $(IMAGE_DIR)/nvme-p8.dat
 LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
+# What every target that boots a guest needs first: QEMU and a built image.
+GUEST_DEPS = check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 
 .PHONY: all servers lkl-servers initramfs clean distclean qemu host-tests
 .PHONY: check-rt check-rt-instr qemu-regress check-rt-budgets check-cap-namespace
@@ -190,7 +192,7 @@ distclean: clean
 	$(Q)rm -f $(NVME_IMG) $(NVME_PRE_IMG) $(NVME_P8_IMG) $(LKL_EXT4_IMG)
 	$(Q)rmdir $(IMAGE_DIR) 2>/dev/null || true
 
-qemu: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+qemu: $(GUEST_DEPS)
 	./scripts/emu.sh
 
 initramfs: $(INITRAMFS_CPIO)
@@ -368,7 +370,7 @@ endif
 .PHONY: check
 
 # Boot RTMux and run the /bin toolbox applet functional suite in isolation.
-check-toolbox: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-toolbox: $(GUEST_DEPS)
 	@echo "  CHECK    boot RTMux + toolbox applet suite"
 	$(Q)./scripts/qemu-regress.sh --mode toolbox --timeout $(QEMU_BOOT_TIMEOUT)
 .PHONY: check-toolbox
@@ -377,6 +379,7 @@ check-emu-headless:
 	$(Q)scripts/emu-headless-test.sh
 	$(Q)sh tests/hunt-hang/artifacts.sh
 	$(Q)sh tests/qemu-regress/shutdown.sh
+	$(Q)sh tests/qemu-regress/cpus.sh
 
 # Boot coverage by target, one owner per mode so no gate repeats another's boot:
 #   check              syscall-testing once, syscall-testing-disk, pci-nvme, toolbox
@@ -384,7 +387,7 @@ check-emu-headless:
 #                      capability docs cite); no interactive-smoke
 #   qemu-regress       interactive-smoke once + syscall-testing x3 (flake gate); the
 #                      only gate that boots interactive-smoke
-qemu-regress: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+qemu-regress: $(GUEST_DEPS)
 	@echo "  CHECK    repeated QEMU boot/syscall regression gate"
 	$(Q)./scripts/qemu-regress.sh --mode interactive-smoke --timeout $(QEMU_BOOT_TIMEOUT)
 	$(Q)./scripts/qemu-regress.sh --mode syscall-testing --timeout $(QEMU_SYSCALL_TIMEOUT) --repeat 3
@@ -392,18 +395,18 @@ qemu-regress: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 # Interactive TTY smoke: expect-style serial I/O driving login, the shell, and
 # the vi applet, then job control (^C/^Z/fg/tostop). Kept out of `check` because it is timing-sensitive; run it
 # explicitly with `make tty-smoke`.
-tty-smoke: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+tty-smoke: $(GUEST_DEPS)
 	@echo "  CHECK    interactive TTY smoke (login + sh + vi over serial)"
 	$(Q)python3 scripts/vi-test.py
 	@echo "  CHECK    job control over serial (^C, ^Z, fg, TOSTOP)"
 	$(Q)python3 scripts/tty-jobctl-test.py
 .PHONY: check-serial-priority
-check-serial-priority: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-serial-priority: $(GUEST_DEPS)
 	$(Q)$(PYTHON) scripts/vi-test.py --serial-priority
 
 .PHONY: tty-smoke
 
-check-cap-namespace: host-tests check-posix-matrix check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-cap-namespace: host-tests check-posix-matrix $(GUEST_DEPS)
 	@echo "  CHECK    capability/namespace regression gate"
 	$(Q)$(MAKE) -C tests/userland
 	$(Q)./scripts/qemu-regress.sh --mode syscall-testing --timeout $(QEMU_SYSCALL_TIMEOUT)
@@ -428,7 +431,7 @@ check-capability-law: check-cap-smt
 	$(Q)$(gate-env) $(MAKE) check-capability-abi
 	$(call gate-write,python3) --needs check-cap-smt
 
-check-boot-manifest: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-boot-manifest: $(GUEST_DEPS)
 	$(msg) CHECK "boot capability manifest"
 	$(Q)$(PYTHON) scripts/check-boot-manifest.py
 	$(Q)$(MAKE) -C tools/host host-tests
@@ -436,7 +439,7 @@ check-boot-manifest: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(Q)scripts/qemu-regress.sh --mode least-privilege-manifest --timeout $(QEMU_BOOT_TIMEOUT)
 	$(Q)scripts/qemu-regress.sh --mode boot-manifest --timeout $(QEMU_BOOT_TIMEOUT)
 
-check-loader-negative: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-loader-negative: $(GUEST_DEPS)
 	$(msg) CHECK "loader image policy negatives"
 	$(Q)scripts/qemu-regress.sh --mode loader-negative --timeout $(QEMU_BOOT_TIMEOUT)
 
@@ -444,7 +447,7 @@ check-lock-debug: check-qemu-deps
 	$(Q)scripts/qemu-regress.sh --mode lock-debug --timeout $(QEMU_SMP_TIMEOUT)
 .PHONY: check-lock-debug
 
-check-smp-invariants: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-smp-invariants: $(GUEST_DEPS)
 	$(msg) CHECK "SMP invariant ledger"
 	$(Q)$(PYTHON) scripts/check-smp-invariants.py
 	$(Q)scripts/qemu-regress.sh --mode smp-invariants --timeout $(QEMU_SMP_TIMEOUT)
@@ -470,7 +473,7 @@ check-evidence-claims:
 	    docs/safety-runtime-negative.md
 	$(call gate-write,python3)
 
-check-fault-recovery: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-fault-recovery: $(GUEST_DEPS)
 	$(msg) CHECK "fault recovery model"
 	$(Q)scripts/check-fault-recovery.sh
 	$(Q)scripts/check-fault-recovery.sh --expect-fail \
@@ -707,20 +710,20 @@ check-ipc-deadlock:
 	$(Q)$(gate-env) scripts/check-ipc-deadlock.sh
 	$(call gate-write,spin)
 
-check-lkl-iommu-preflight: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-lkl-iommu-preflight: $(GUEST_DEPS)
 	@echo "  CHECK    LKL IOMMU preflight"
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-probe --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-sys-probe --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-metadata --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-domain-preflight --timeout 60
 
-check-lkl-iommu-live: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-lkl-iommu-live: $(GUEST_DEPS)
 	@echo "  CHECK    LKL IOMMU live enforcement"
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-domain --timeout $(QEMU_BOOT_TIMEOUT) --require-supported
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-dma-deny --timeout $(QEMU_BOOT_TIMEOUT) --require-supported
 	$(Q)scripts/qemu-regress.sh --mode lkl-iommu-revoke --timeout $(QEMU_BOOT_TIMEOUT) --require-supported
 
-check-lkl-containment: check-lkl check-lkl-profile check-map-phys-inventory check-lkl-iommu-preflight check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-lkl-containment: check-lkl check-lkl-profile check-map-phys-inventory check-lkl-iommu-preflight $(GUEST_DEPS)
 	@echo "  CHECK    LKL containment regression"
 	$(Q)scripts/qemu-regress.sh --mode lkl-contain --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-direct-denied --timeout 60
@@ -731,7 +734,7 @@ LAPS ?= 20
 LAPS_MODE ?= syscall-testing
 LAPS_TIMEOUT ?= 6000
 LAPS_FLAGS ?=
-check-laps: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-laps: $(GUEST_DEPS)
 	$(msg) CHECK "$(LAPS) laps of $(LAPS_MODE) in one boot"
 	$(Q)scripts/qemu-regress.sh --mode $(LAPS_MODE) --laps $(LAPS) --timeout $(LAPS_TIMEOUT) \
 	    $(LAPS_FLAGS)
@@ -744,7 +747,7 @@ check-laps: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 HOURS ?=
 MINUTES ?= 30
 SOAK_BOUND = $(if $(HOURS),--hours $(HOURS),--minutes $(MINUTES))
-check-soak: check-soak-checker check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-soak: check-soak-checker $(GUEST_DEPS)
 	$(msg) CHECK "soak ($(if $(HOURS),$(HOURS) h,$(MINUTES) min) of suite laps, census each minute)"
 	$(Q)scripts/qemu-regress.sh --mode soak $(SOAK_BOUND) --keep-logs
 
@@ -778,7 +781,7 @@ TRACE_OVERHEAD_REPEAT ?= 5
 TRACE_OVERHEAD_TIMEOUT ?= 180
 TRACE_OVERHEAD_DELTA_NS ?= 2000000
 
-check-trace-overhead: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-trace-overhead: $(GUEST_DEPS)
 	@echo "  CHECK    trace instrumentation overhead"
 	$(Q)scripts/qemu-regress.sh --mode rt-check --repeat $(TRACE_OVERHEAD_REPEAT) \
 	    --timeout $(TRACE_OVERHEAD_TIMEOUT) --keep-logs
@@ -851,7 +854,7 @@ done
     scripts/qemu-regress.sh --mode "$$mode" --timeout "$$timeout" || exit $$?; \
 done
 
-check-rt: check-rcu-sched check-rt-budgets check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-rt: check-rcu-sched check-rt-budgets $(GUEST_DEPS)
 	@echo "  CHECK    boot RTMux + realtime probes"
 	$(Q)scripts/qemu-regress.sh --mode rt-check --timeout $(QEMU_BOOT_TIMEOUT)
 	$(Q)scripts/qemu-regress.sh --mode pi-inversion-xfail --timeout 140
@@ -866,14 +869,14 @@ QEMU_RT_INSTR_TIMEOUT ?= 900
 # instruction-count clock (docs/rt-budgets.md, Instruction-Count Gate). Needs the
 # default configuration the baselines are keyed to. The second step feeds the
 # checker a log with one count moved and must see it fail.
-check-icount-gate: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-icount-gate: $(GUEST_DEPS)
 	$(msg) CHECK "instruction counts of kernel paths"
 	$(Q)scripts/qemu-regress.sh --mode icount-gate --timeout $(QEMU_BOOT_TIMEOUT) \
 	    --keep-logs
 	$(Q)$(PYTHON) scripts/icount-gate-selftest.py
 .PHONY: check-icount-gate
 
-check-rt-instr: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-rt-instr: $(GUEST_DEPS)
 	$(msg) CHECK "instrumented realtime probes"
 	$(Q)scripts/qemu-regress.sh --mode rt-check-instr --timeout $(QEMU_RT_INSTR_TIMEOUT) \
 	    --keep-logs
@@ -914,11 +917,11 @@ define run-qemu-modes
 	done; exit $$rc
 endef
 
-check-rt-extra: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-rt-extra: $(GUEST_DEPS)
 	$(msg) CHECK "extra realtime modes"
 	$(call run-qemu-modes,$(RT_EXTRA_MODES),$(QEMU_BOOT_TIMEOUT))
 
-check-irq-modes: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-irq-modes: $(GUEST_DEPS)
 	$(msg) CHECK "interrupt notification modes"
 	$(call run-qemu-modes,$(IRQ_MODES),$(QEMU_BOOT_TIMEOUT))
 
@@ -927,19 +930,19 @@ check-irq-modes: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 check-reply-claim: check-qemu-deps
 	$(Q)./scripts/qemu-regress.sh --mode reply-claim --timeout $(QEMU_SYSCALL_TIMEOUT)
 
-check-hart-watchdog: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-hart-watchdog: $(GUEST_DEPS)
 	$(msg) CHECK "stall detector and hart watchdog modes"
 	$(call run-qemu-modes,$(HART_WATCHDOG_MODES),$(QEMU_BOOT_TIMEOUT))
 
-check-smp-bringup: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-smp-bringup: $(GUEST_DEPS)
 	$(msg) CHECK "secondary-hart bring-up modes"
 	$(call run-qemu-modes,$(SMP_BRINGUP_MODES),$(QEMU_BOOT_TIMEOUT))
 
-check-guest-misc: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-guest-misc: $(GUEST_DEPS)
 	$(msg) CHECK "capability, shell, serial and trace guest modes"
 	$(call run-qemu-modes,$(GUEST_MISC_MODES),$(QEMU_BOOT_TIMEOUT))
 
-check-trace-modes: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-trace-modes: $(GUEST_DEPS)
 	$(msg) CHECK "tracelogger modes (instrumented kernel)"
 	$(call run-qemu-modes,$(TRACE_MODES),$(QEMU_TRACE_TIMEOUT))
 
@@ -955,7 +958,7 @@ SPAWN_STORM_ARGS = $(if $(SPAWN_STORM_PROCS),--procs $(SPAWN_STORM_PROCS))
 # 5000 crashing children of five kinds under a 10 ms heartbeat; the verdict is
 # scripts/crash-storm-check.sh, shared with scripts/fu740-crash-storm.sh.
 CRASH_STORM_TIMEOUT ?= 1800
-check-crash-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-crash-storm: $(GUEST_DEPS)
 	$(msg) CHECK "crash storm"
 	$(Q)scripts/qemu-regress.sh --mode crash-storm --timeout $(CRASH_STORM_TIMEOUT)
 
@@ -971,7 +974,7 @@ RT_ABUSE_TIMEOUT ?= 900
 RT_ABUSE_BUDGET_NS = $(shell sed -n 's/^BUDGET_NS = \([0-9][0-9]*\)$$/\1/p' scripts/rt-abuse-check.py)
 # Where qemu-regress.sh --keep-logs writes the boots' logs.
 RT_ABUSE_LOG_DIR = $(or $(QEMU_REGRESS_LOG_DIR),build/lkl-logs)
-check-rt-abuse: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-rt-abuse: $(GUEST_DEPS)
 	$(msg) CHECK "realtime lateness under abuse"
 	$(Q)scripts/rt-abuse-check-test.sh
 	$(Q)rm -f '$(RT_ABUSE_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-instr-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-hog-[0-9]*.log
@@ -988,7 +991,7 @@ check-rt-abuse: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	    --base '$(RT_ABUSE_LOG_DIR)/rt-abuse-[0-9]*.log' \
 	    --instr '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-[0-9]*.log'
 
-check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-spawn-storm: $(GUEST_DEPS)
 	$(msg) CHECK "concurrent spawn storm ($(SPAWN_STORM_REPEAT) boots on 4 harts, 2 on 2)"
 	$(Q)rc=0; \
 	CPUS=4 ./scripts/qemu-regress.sh --mode spawn-storm --repeat $(SPAWN_STORM_REPEAT) \
@@ -999,25 +1002,25 @@ check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	    || { echo "  FAILED   spawn-storm (2 harts)"; rc=1; }; \
 	exit $$rc
 
-check-loader-fd-baseline: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-loader-fd-baseline: $(GUEST_DEPS)
 	$(msg) CHECK "loader inherited-fd counter baseline"
 	$(Q)./scripts/qemu-regress.sh --mode loader-fd-baseline --timeout 300
 
 # The blocking lane exercises dense/sparse mapping-index lookups. The opt-in
 # reserve probe deliberately places roottask under memory pressure and is
 # intended for a disposable guest.
-check-fdmem-scan: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-fdmem-scan: $(GUEST_DEPS)
 	$(msg) CHECK "fdmem mapping-index scan"
 	$(Q)./scripts/qemu-regress.sh --mode fdmem-scan --timeout 900
 
-check-fdmem-scan-max: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-fdmem-scan-max: $(GUEST_DEPS)
 	$(msg) CHECK "fdmem mapping-index reserve probe"
 	$(Q)./scripts/qemu-regress.sh --mode fdmem-scan-max --timeout 900
 
 # Runs the whole suite three times in one boot after a kill-and-spawn storm: far
 # longer than the other modes. SLOW_REAP=MS runs its negative control instead
 # (a debug-inject kernel holds one reap MS ms), which must fail.
-check-leak-gate: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-leak-gate: $(GUEST_DEPS)
 	$(msg) CHECK "resource leak gate (kill storm and repeated suite laps)"
 	$(Q)./scripts/qemu-regress.sh --mode leak-gate --timeout 1800 \
 	    $(if $(SLOW_REAP),--slow-reap $(SLOW_REAP))
@@ -1051,7 +1054,7 @@ check-pse51:
 	$(msg) CHECK PSE51 profile
 	$(Q)$(PYTHON) scripts/check-pse51.py
 
-check-opts-pse51: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+check-opts-pse51: $(GUEST_DEPS)
 	$(msg) CHECK OPTS PSE51 subset
 	$(Q)CC="$(CC)" LD="$(LD)" STRIP="$(STRIP)" \
 	    CPPFLAGS="$(CPPFLAGS) -I$(TOPDIR)/userland/include -I$(TOPDIR)/include -I$(TOPDIR)/arch/$(ARCH)/include -I$(TOPDIR)/lib/libc -I$(TOPDIR)/lib/libc/internal -include $(TOPDIR)/lib/libc/rtmux-libc-local.h" \

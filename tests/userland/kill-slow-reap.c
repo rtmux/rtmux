@@ -15,9 +15,11 @@
  * injection makes roottask's pass at destroying its threads report, for
  * SLOW_REAP_HOLD_MS, that one is still held, as a pass does while a message
  * transfer holds a thread. A second thread sends the victim SIGKILL meanwhile,
- * and the main thread then times kill(victim, 0), a request that takes the
- * victim's lock. It must answer well inside the hold. The victim must still be
- * reaped as SIGKILL once the hold is over.
+ * and once the victim's exit has begun (roottask marked it terminating under
+ * its lock, and is in or about to start its passes) the main thread times
+ * kill(victim, 0), a request that takes the victim's lock. It must answer well
+ * inside the hold. The victim must still be reaped as SIGKILL once the hold is
+ * over.
  *
  * exit_thread_report (--exit-thread-report) and exit_never_dying
  * (--exit-never-dying) hold one thread of a victim in a condition wait out of
@@ -65,6 +67,23 @@ static uint64_t sr_now_ms(void)
     return (uint64_t) ts.tv_sec * 1000ULL + (uint64_t) ts.tv_nsec / 1000000ULL;
 }
 
+/* The state of thread tid of process pid, or -1. */
+static int sr_thread_state(pid_t pid, int tid)
+{
+    char path[32];
+    procfs_status st = {.tid = tid};
+    int fd, state = -1;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return -1;
+    if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) == EOK &&
+        st.tid == tid)
+        state = st.state;
+    (void) close(fd);
+    return state;
+}
+
 /* --slow-reap-child: nap until killed. */
 int slow_reap_child(void)
 {
@@ -104,8 +123,9 @@ int test_kill_slow_reap(void)
     char victim[16], detail[192];
     struct sr_call killer = {0};
     pthread_t tk;
-    uint64_t t0, probe_ms;
+    uint64_t t_arm, t0, probe_ms;
     int status = 0, reaped = 0;
+    bool gone = false, in_hold;
     pid_t pid;
 
     if (inject_run("alloc-status", NULL, NULL) != 0)
@@ -120,6 +140,7 @@ int test_kill_slow_reap(void)
     /* The victim's threads are destroyed at once; the hold makes roottask
      * take it that one is not, and pass again, until the hold ends.
      */
+    t_arm = sr_now_ms(); /* the hold ends SLOW_REAP_HOLD_MS after it, or later */
     if (inject_run("hold-exit-destroy", victim, SLOW_REAP_HOLD_ARG) != 0) {
         test_fail(name, "arm failed");
         goto out;
@@ -130,9 +151,19 @@ int test_kill_slow_reap(void)
         goto out;
     }
 
-    /* Let the kill reach the victim, then ask about it. */
-    sleep_ms(50);
+    /* Thread status fails once the kill has marked the victim terminating,
+     * which roottask does under the victim's lock before it drops the lock for
+     * its passes; those go on until the hold ends. Ask about the victim
+     * then, early enough that a probe waiting for the hold's end would take
+     * longer than the limit; a probe too late to tell fails the case.
+     */
+    while (!gone && sr_now_ms() - t_arm < SLOW_REAP_HOLD_MS) {
+        gone = sr_thread_state(pid, 1) == -1;
+        if (!gone)
+            sleep_ms(1);
+    }
     t0 = sr_now_ms();
+    in_hold = gone && t0 + SLOW_REAP_PROBE_LIMIT_MS <= t_arm + SLOW_REAP_HOLD_MS;
     (void) kill(pid, 0);
     probe_ms = sr_now_ms() - t0;
 
@@ -144,14 +175,16 @@ int test_kill_slow_reap(void)
             sleep_ms(2);
     }
     (void) snprintf(detail, sizeof detail,
-                    "kill(victim, 0) took %llu ms during a %d ms hold (limit "
-                    "%d), the SIGKILL %llu ms, kill errno %d, victim %s, "
-                    "status 0x%x",
-                    (unsigned long long) probe_ms, SLOW_REAP_HOLD_MS,
-                    SLOW_REAP_PROBE_LIMIT_MS, (unsigned long long) killer.ms,
+                    "kill(victim, 0) took %llu ms, %llu ms into a %d ms hold "
+                    "(limit %d, exit %s), the SIGKILL %llu ms, kill "
+                    "errno %d, victim %s, status 0x%x",
+                    (unsigned long long) probe_ms,
+                    (unsigned long long) (t0 - t_arm), SLOW_REAP_HOLD_MS,
+                    SLOW_REAP_PROBE_LIMIT_MS, gone ? "begun" : "not seen",
+                    (unsigned long long) killer.ms,
                     killer.rc, reaped ? "reaped" : "not reaped", status);
     printf("  INFO  %s: %s\n", name, detail);
-    check(probe_ms < SLOW_REAP_PROBE_LIMIT_MS && killer.rc == 0 && reaped &&
+    check(in_hold && probe_ms < SLOW_REAP_PROBE_LIMIT_MS && killer.rc == 0 && reaped &&
               WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
           name, detail);
     return 0;
@@ -204,23 +237,6 @@ int exit_hold_child(void)
         sleep_ms(5);
 }
 
-/* The state of thread tid of process pid, or -1. */
-static int eh_thread_state(pid_t pid, int tid)
-{
-    char path[32];
-    procfs_status st = {.tid = tid};
-    int fd, state = -1;
-
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
-        return -1;
-    if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) == EOK &&
-        st.tid == tid)
-        state = st.state;
-    (void) close(fd);
-    return state;
-}
-
 /* Spawn the hold child and learn its waiting thread, once that thread is in
  * its condition wait. Return the child's pid, or -1 with nothing left behind.
  */
@@ -258,7 +274,7 @@ static pid_t eh_spawn(int *tid)
     }
     if (pid != -1 && buf[0] && (*tid = atoi(buf)) > 0) {
         for (int i = 0; i < 300 && !ok; i++) {
-            ok = eh_thread_state(pid, *tid) == STATE_CONDVAR;
+            ok = sr_thread_state(pid, *tid) == STATE_CONDVAR;
             if (!ok)
                 sleep_ms(10);
         }
