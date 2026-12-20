@@ -81,6 +81,7 @@ void test_signals(void);
 void test_jobctl_stop_continue(void);
 void test_vfs(void);
 void test_perm(void);
+void test_pci_owner(void);
 void test_vi_save_shm(void);
 void test_vi_save_ext4(void);
 void test_native_file_io(void);

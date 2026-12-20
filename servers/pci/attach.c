@@ -28,15 +28,43 @@ static int dev_list_slot(const pci_dev_list_t *list, const pci_device_t *dev)
     return free_slot;
 }
 
-/* Record dev in the OCB list; the caller checked dev_list_slot() first. */
-static void dev_list_add(pci_dev_list_t *list, pci_device_t *dev)
+/* Slot of dev in the OCB device list, or -1 when the OCB does not hold it. */
+static int dev_list_find(const pci_dev_list_t *list, const void *dev)
+{
+    for (int i = 0; i < NUM_DEVICES; i++) {
+        if (list->dev_list[i] && (const void *) list->dev_list[i] == dev)
+            return i;
+    }
+    return -1;
+}
+
+bool PCI_ocb_holds(const pci_dev_list_t *list, const void *handle)
+{
+    return handle && dev_list_find(list, handle) >= 0;
+}
+
+/* Record dev in the OCB list and return its slot; the caller checked
+ * dev_list_slot() first.
+ */
+static int dev_list_add(pci_dev_list_t *list, pci_device_t *dev)
 {
     int i = dev_list_slot(list, dev);
 
     if (i >= 0 && !list->dev_list[i]) {
         list->dev_list[i] = dev;
+        list->dev_locks[i] = 0;
+        list->dev_service[i] = false;
         list->num_devices++;
     }
+    return i;
+}
+
+/* Take one lock on the device in slot i for the OCB. */
+static void dev_list_lock(pci_dev_list_t *list, int i, pci_device_t *dev)
+{
+    dev->LockFlg++;
+    list->lockflg++;
+    list->dev_locks[i]++;
 }
 
 /* Refuse an attach that cannot be undone cleanly: the per-device lock count is
@@ -75,7 +103,8 @@ pci_device_t *PCI_attach_device(void *handle,
     uint32_t flg;
     uint8_t BusNumber;
     uint8_t DevFuncNumber;
-    bool service_attach;
+    bool service_attach, set_service = false;
+    int slot;
 
     DEBUGFUNC();
     pci_flg = 0;
@@ -103,13 +132,20 @@ pci_device_t *PCI_attach_device(void *handle,
             *local_errno = EINVAL;
             return NULL;
         }
+
+        /* A handle is a server pointer any opener can name, and this attach
+         * skips the busy and exclusive checks of one by bus and function: only
+         * the OCB that already holds the device may lock it again this way.
+         */
+        if ((slot = dev_list_find(list, dev_ptr)) < 0) {
+            *local_errno = EPERM;
+            return NULL;
+        }
         if ((*local_errno = attach_check_room(list, dev_ptr, true)) != EOK)
             return NULL;
         fill_config(ConfigBuffer, dev_ptr);
         fill_base(ConfigBuffer, dev_ptr);
-        dev_ptr->LockFlg++; /* set device as locked */
-        list->lockflg++;
-        dev_list_add(list, dev_ptr);
+        dev_list_lock(list, slot, dev_ptr); /* set device as locked */
         return dev_ptr;
     } else {
         (void) idx;
@@ -139,8 +175,12 @@ pci_device_t *PCI_attach_device(void *handle,
             }
         }
     }
+
+    /* A show_pci attach takes a lock too, so it is recorded like any other: its
+     * detach is then checked against this OCB and its close releases it.
+     */
     if (*local_errno == EOK)
-        *local_errno = attach_check_room(list, dev_ptr, !show_pci);
+        *local_errno = attach_check_room(list, dev_ptr, true);
     if (*local_errno != EOK) {
         if (verbose > 2)
             pci_slogf(_SLOGC_PCI, _SLOG_ERROR, "%s: %s", __FUNCTION__,
@@ -150,6 +190,7 @@ pci_device_t *PCI_attach_device(void *handle,
 
     if (!dev_ptr->ServiceAttach) {
         dev_ptr->ServiceAttach = (uint8_t) service_attach;
+        set_service = service_attach;
     } else {
         next_attach = true;
     }
@@ -287,23 +328,21 @@ pci_device_t *PCI_attach_device(void *handle,
             PCI_COMMAND_IO_ENABLE; /* Always enable I/O on video adapters */
     }
 
+    slot = dev_list_add(list, dev_ptr);
+    if (set_service)
+        list->dev_service[slot] = true;
     if (!show_pci) {
         on_pci(BusNumber, DevFuncNumber, pci_flg);
         if (!dev_ptr->AttachFlags) {
             dev_ptr->AttachFlags |= flags; /*Save the flag settings */
-            if (!service_attach) {
-                dev_ptr->LockFlg++; /* set device as locked */
-                list->lockflg++;
-            }
+            if (!service_attach)
+                dev_list_lock(list, slot, dev_ptr); /* set device as locked */
         } else {
             dev_ptr->AttachFlags |= flags;
-            dev_ptr->LockFlg++; /* set device as locked */
-            list->lockflg++;
+            dev_list_lock(list, slot, dev_ptr); /* set device as locked */
         }
-        dev_list_add(list, dev_ptr);
-    } else {                /* I really don't think this is necessary! */
-        dev_ptr->LockFlg++; /* set device as locked */
-        list->lockflg++;
+    } else { /* I really don't think this is necessary! */
+        dev_list_lock(list, slot, dev_ptr);
         dev_ptr->AttachFlags |= flags;
     }
 
@@ -367,47 +406,48 @@ static int release_resources(pci_device_t *device)
     return enabled;
 }
 
-/* release config of device */
-
+/* Release the OCB's hold on a device: PCI_DEVICE_NOT_FOUND unless handle is a
+ * device recorded in list (the caller refuses a foreign one with EPERM).
+ */
 int PCI_detach_device(void *handle, pci_dev_list_t *list, int close_flag)
 {
     pci_device_t *device = DeviceHead;
-    int i, status, enabled = 1;
+    int status, enabled = 1;
     uint32_t flags = 0;
 
     DEBUGFUNC();
     status = PCI_DEVICE_NOT_FOUND;
     while (device) {
         if (device == (pci_device_t *) handle) {
-            if (device->LockFlg) {
-                if (list && list->lockflg) {
-                    if (close_flag)
-                        i = (list->lockflg == device->LockFlg) ? list->lockflg
-                                                               : 1;
-                    else
-                        i = 1;
-                    device->LockFlg -= (uint8_t) i;
-                    list->lockflg -= i;
-                } else {
-                    device->LockFlg--;
-                }
-            } else {
-                if (device->ServiceAttach) {
-                    device->ServiceAttach = 0;
-                }
+            /* Release only what this OCB holds: one lock (all of them on
+             * close), else the ServiceAttach it set. Another opener's locks on
+             * a shared device stay.
+             */
+            int slot = dev_list_find(list, device);
+            unsigned n;
+
+            if (slot < 0)
+                break;
+            n = list->dev_locks[slot];
+            if (n && !close_flag)
+                n = 1;
+            if (n) {
+                device->LockFlg = (uint8_t) (device->LockFlg - n);
+                list->dev_locks[slot] = (uint8_t) (list->dev_locks[slot] - n);
+                list->lockflg -= (int) n;
+            }
+            if ((close_flag || !n) && list->dev_service[slot]) {
+                device->ServiceAttach = 0;
+                list->dev_service[slot] = false;
+            }
+            if (!list->dev_locks[slot] && !list->dev_service[slot]) {
+                list->dev_list[slot] = NULL;
+                list->num_devices--;
             }
             flags = device->AttachFlags & (PCI_INIT_ALL | PCI_INIT_ROM);
             if (!device->Persistent && flags && !device->LockFlg &&
                 !device->ServiceAttach) {
                 enabled = release_resources(device);
-            }
-            if (list && !list->lockflg) {
-                for (i = 0; i < NUM_DEVICES; i++) {
-                    if (list->dev_list[i] == device) {
-                        list->dev_list[i] = NULL;
-                        list->num_devices--;
-                    }
-                }
             }
             status = PCI_SUCCESS;
             break;

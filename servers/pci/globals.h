@@ -205,6 +205,7 @@ pci_device_t *PCI_attach_device(void *handle,
                                 pid_t resource_owner_pid,
                                 int *local_errno);
 int PCI_detach_device(void *handle, pci_dev_list_t *list, int close_flag);
+bool PCI_ocb_holds(const pci_dev_list_t *list, const void *handle);
 int setup_pci_io(uint64_t io_size);
 int setup_pci_pref(uint64_t pref_size);
 int setup_pci_mem(uint64_t mem_size);

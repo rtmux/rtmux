@@ -16037,6 +16037,7 @@ void test_vfs(void)
     test_statvfs_wrappers();
     test_nvme_negative_lseek();
     test_nvme_raw_perm();
+    test_pci_owner();
     test_sys_kstats();
     test_fdmem_private_map_msgs();
     test_fdmem_precheck_stats();
