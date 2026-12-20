@@ -760,6 +760,7 @@ check-soak-checker:
 	$(msg) CHECK "soak census checker"
 	$(Q)scripts/soak-check-test.sh
 	$(Q)$(PYTHON) scripts/soak-trace-correlate-test.py
+	$(Q)$(PYTHON) scripts/check-kstats-keys.py
 
 check-event-contract:
 	$(msg) CHECK "console event-line contract"
