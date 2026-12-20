@@ -4,6 +4,13 @@
 #       --readelf riscv-none-elf-readelf
 # Shrinking the surface is a separate reviewed change; keep lib/libc/libc.map
 # in step with this file.
+#
+# The gate compares names, types and bindings only, so a change to what an
+# export does passes it unseen. Each such change is recorded here (carry these
+# lines over when regenerating):
+#   connect_attach_cap_r: returns 0 or a negative errno, as connect_detach_r
+#     and the other _r calls do, and leaves errno alone. It used to return a
+#     positive errno; a caller that tests for r > 0 sees no failure.
 _Exit	FUNC	GLOBAL	DEFAULT	-
 __assert_fail	FUNC	GLOBAL	DEFAULT	-
 __clock_id	FUNC	WEAK	DEFAULT	-

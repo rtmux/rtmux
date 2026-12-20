@@ -30,6 +30,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/poll.h>
 #include <sys/wait.h>
 #include <sys/states.h>
 #include <sys/rtmux-core.h>
@@ -1538,7 +1539,9 @@ enum eintr_kind {
     EK_SLEEP,
     EK_SEM,
     EK_COND,
-    EK_WAITPID
+    EK_WAITPID,
+    EK_POLL,
+    EK_POLL_SLEEP /* poll with no descriptor: a plain timed wait */
 };
 
 static struct {
@@ -1555,6 +1558,7 @@ static struct {
     volatile long rem_ns; /* nanosleep remainder, -1 when not reported */
     volatile unsigned sleep_rem;
     volatile char byte;
+    int poll_ms; /* EK_POLL and EK_POLL_SLEEP timeout */
 } ej;
 
 static volatile sig_atomic_t eintr_hits;
@@ -1617,6 +1621,15 @@ static void *eintr_worker(void *arg)
     case EK_WAITPID:
         ej.ret = waitpid(ej.child, NULL, 0);
         break;
+    case EK_POLL: {
+        struct pollfd pfd = {.fd = ej.fds[0], .events = POLLIN};
+
+        ej.ret = poll(&pfd, 1, ej.poll_ms);
+        break;
+    }
+    case EK_POLL_SLEEP:
+        ej.ret = poll(NULL, 0, ej.poll_ms);
+        break;
     }
     ej.err = errno;
     __atomic_store_n(&ej.done, 1, __ATOMIC_RELEASE);
@@ -1639,11 +1652,14 @@ static int eintr_state(int kind)
     switch (kind) {
     case EK_NANOSLEEP:
     case EK_SLEEP:
+    case EK_POLL_SLEEP:
         return STATE_NANOSLEEP;
     case EK_SEM:
         return STATE_SEM;
     case EK_COND:
         return STATE_CONDVAR;
+    case EK_POLL:
+        return STATE_RECEIVE;
     default:
         return STATE_REPLY;
     }
@@ -1773,6 +1789,49 @@ static void test_eintr_cond_wait(void)
     if (t)
         pthread_join(t, NULL);
     eintr_uninstall();
+}
+
+/* A plain poll() waits on a private channel for readiness pulses: a caught
+ * signal must still end it with EINTR, with no timeout and with one, and so
+ * must it end a poll with no descriptor, which is a plain timed wait. poll is
+ * never restarted, so a handler with SA_RESTART ends either.
+ */
+static void test_eintr_poll(void)
+{
+    static const struct {
+        int kind, timeout;
+    } legs[] = {{EK_POLL, -1}, {EK_POLL, 30000}, {EK_POLL_SLEEP, 30000}};
+    static const int flags[] = {0, SA_RESTART};
+    pthread_t t;
+
+    for (unsigned f = 0; f < sizeof flags / sizeof flags[0]; f++) {
+        for (unsigned i = 0; i < sizeof legs / sizeof legs[0]; i++) {
+            const char *restart = flags[f] ? " under SA_RESTART" : "";
+            char name[96];
+
+            eintr_reset_pipe();
+            eintr_install(flags[f]);
+            ej.poll_ms = legs[i].timeout;
+            t = eintr_start(legs[i].kind);
+            (void) kill(getpid(), SIGUSR1);
+            if (legs[i].kind == EK_POLL_SLEEP)
+                snprintf(name, sizeof name,
+                         "eintr_poll: poll with no descriptor%s returns EINTR",
+                         restart);
+            else
+                snprintf(name, sizeof name,
+                         "eintr_poll: poll(timeout %d)%s returns EINTR",
+                         legs[i].timeout, restart);
+            check(eintr_wait_done(2000) && ej.ret == -1 && ej.err == EINTR,
+                  name, "not interrupted");
+            if (!ej.done)
+                (void) write(ej.fds[1], "x", 1);
+            if (t)
+                pthread_join(t, NULL);
+            eintr_uninstall();
+            eintr_close_pipe();
+        }
+    }
 }
 
 /* SA_RESTART: the handler runs but the read keeps blocking and later gets data.
@@ -2244,6 +2303,7 @@ static void test_eintr(void)
     test_eintr_nanosleep();
     test_eintr_sem_wait();
     test_eintr_cond_wait();
+    test_eintr_poll();
     test_restart_read();
     test_eintr_masked_thread();
     test_eintr_one_waiter();

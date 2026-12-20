@@ -1158,8 +1158,159 @@ static void test_setid_loader(void)
     }
 }
 
+/* Copy /lib/preload-probe.so to dst and move the start of its second PT_LOAD
+ * into the last page of the first, keeping the address congruent with the file
+ * offset: an object whose segments share a page.
+ */
+static int make_overlapping_preload(const char *dst)
+{
+    char buf[4096];
+    int in = open("/lib/preload-probe.so", O_RDONLY);
+    int out = in < 0 ? -1 : open(dst, O_CREAT | O_TRUNC | O_RDWR, 0700);
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph, prev;
+    int nload = 0, status = ENOEXEC;
+    ssize_t n;
+
+    if (in < 0 || out < 0) {
+        status = errno;
+        goto done;
+    }
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t) n) != n) {
+            status = errno;
+            goto done;
+        }
+    }
+    if (n < 0 || pread(out, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof ph)
+        goto done;
+    for (Elf64_Half i = 0; i < ehdr.e_phnum; i++) {
+        off_t off = (off_t) ehdr.e_phoff + (off_t) i * (off_t) sizeof ph;
+
+        if (pread(out, &ph, sizeof ph, off) != (ssize_t) sizeof ph)
+            goto done;
+        if (ph.p_type != PT_LOAD || !ph.p_memsz)
+            continue;
+        if (nload++ == 1) {
+            uint64_t page = (prev.p_vaddr + prev.p_memsz - 1) & ~0xfffUL;
+
+            ph.p_vaddr = ph.p_paddr = page | (ph.p_vaddr & 0xfffUL);
+            status = pwrite(out, &ph, sizeof ph, off) == (ssize_t) sizeof ph
+                         ? EOK
+                         : errno;
+            break;
+        }
+        prev = ph;
+    }
+done:
+    if (in >= 0)
+        (void) close(in);
+    if (out >= 0)
+        (void) close(out);
+    return status;
+}
+
+/* ld.so refuses a preloaded object whose PT_LOADs share a page: mapping the
+ * second over the first would replace the first's last page. The probe exits
+ * 0 when the loader refused to start it (setid_probe_status).
+ */
+static void check_ldso_overlapping_loads(void)
+{
+    static const char path[] = "/dev/shmem/overlap-preload.so";
+    int status = make_overlapping_preload(path);
+    char detail[64];
+
+    if (status != EOK) {
+        test_fail("loader-negative ldso-overlapping-loads", strerror(status));
+    } else {
+        status = setid_probe_status("/bin/setuid-probe-plain",
+                                    "LD_PRELOAD=/dev/shmem/overlap-preload.so");
+        snprintf(detail, sizeof detail, "probe status %d, 0 when refused",
+                 status);
+        check(status == 0, "loader-negative ldso-overlapping-loads", detail);
+    }
+    (void) unlink(path);
+}
+
+/* Copy /lib/preload-probe.so to dst and turn its last program header into a
+ * PT_LOAD with no memory image at the object's lowest address: a zero-memsz
+ * segment after the others and below them.
+ */
+static int make_zero_memsz_preload(const char *dst)
+{
+    char buf[4096];
+    int in = open("/lib/preload-probe.so", O_RDONLY);
+    int out = in < 0 ? -1 : open(dst, O_CREAT | O_TRUNC | O_RDWR, 0700);
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph;
+    int status = ENOEXEC;
+    off_t off;
+    ssize_t n;
+
+    if (in < 0 || out < 0) {
+        status = errno;
+        goto done;
+    }
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t) n) != n) {
+            status = errno;
+            goto done;
+        }
+    }
+    if (n < 0 || pread(out, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof ph || ehdr.e_phnum == 0)
+        goto done;
+    off = (off_t) ehdr.e_phoff + (off_t) (ehdr.e_phnum - 1) * (off_t) sizeof ph;
+    if (pread(out, &ph, sizeof ph, off) != (ssize_t) sizeof ph ||
+        ph.p_type == PT_LOAD || ph.p_type == PT_DYNAMIC)
+        goto done;
+    ph.p_type = PT_LOAD;
+    ph.p_flags = PF_R;
+    ph.p_offset = ph.p_vaddr = ph.p_paddr = 0x10;
+    ph.p_filesz = ph.p_memsz = 0;
+    ph.p_align = 0x1000;
+    status = pwrite(out, &ph, sizeof ph, off) == (ssize_t) sizeof ph ? EOK : errno;
+done:
+    if (in >= 0)
+        (void) close(in);
+    if (out >= 0)
+        (void) close(out);
+    return status;
+}
+
+/* ld.so reserves an object's span from its first PT_LOAD to its last. A
+ * trailing PT_LOAD with no memory image at a low address used to bound that
+ * span, so the reservation shrank to one page and the real segments were
+ * mapped MAP_FIXED past it, over whatever lay there. Such a segment maps
+ * nothing and must not count: the object loads and its getegid() interposes.
+ */
+static void check_ldso_zero_memsz_load(void)
+{
+    static const char path[] = "/dev/shmem/zero-memsz-preload.so";
+    int status = make_zero_memsz_preload(path);
+    char detail[64];
+
+    if (status != EOK) {
+        test_fail("loader-negative ldso-zero-memsz-load", strerror(status));
+    } else {
+        status = setid_probe_status("/bin/setuid-probe-plain",
+                                    "LD_PRELOAD=/dev/shmem/zero-memsz-preload.so");
+        /* Bit 2 says only whether the suite runs as root (loader-negative
+         * does): the object must load and its getegid() interpose.
+         */
+        snprintf(detail, sizeof detail, "probe status %d, want %d or %d",
+                 status, 8 + PROBE_PRELOADED, 8 + 4 + PROBE_PRELOADED);
+        check(status >= 0 && (status & ~4) == 8 + PROBE_PRELOADED,
+              "loader-negative ldso-zero-memsz-load", detail);
+    }
+    (void) unlink(path);
+}
+
 static void test_loader_negative_subset(void)
 {
+    check_ldso_overlapping_loads();
+    check_ldso_zero_memsz_load();
     check_loader_rejects("loader-negative malformed-phdr",
                          LOADER_MUTATE_PHENTSIZE);
     check_loader_execvp_rejects("loader-negative execvp-phdr",
