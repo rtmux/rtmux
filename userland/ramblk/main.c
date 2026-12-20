@@ -99,8 +99,8 @@ static int ram_read(ioserv_context_t *ctp, io_read_t *msg, struct ram_ocb *ocb)
         n = 4096;
     if (n > image_size - (size_t) off)
         n = image_size - (size_t) off;
-    (void) msg_reply(ctp->rcvid, (int) n, image + off, (int) n);
-    if (xtype == _IO_XTYPE_NONE)
+    if (msg_reply(ctp->rcvid, (int) n, image + off, (int) n) != -1 &&
+        xtype == _IO_XTYPE_NONE)
         ocb->offset += (off_t) n;
     return IOSERV_NOREPLY;
 }
