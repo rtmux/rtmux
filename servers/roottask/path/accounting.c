@@ -115,6 +115,19 @@ int namespace_account_object_admit(pid_t creator_pid, int type)
     return status;
 }
 
+/* How many namespace objects creator_pid holds now. */
+unsigned long long namespace_account_object_count(pid_t creator_pid)
+{
+    struct pid_counter *pc;
+    unsigned long long n;
+
+    pthread_mutex_lock(&accounting_mutex);
+    pc = pid_counter_find(creator_pid);
+    n = pc ? pc->objects.current : 0;
+    pthread_mutex_unlock(&accounting_mutex);
+    return n;
+}
+
 void namespace_account_object_create(pid_t creator_pid, int type)
 {
     struct pid_counter *pc;

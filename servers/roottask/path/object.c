@@ -9,6 +9,7 @@
 #include "path-node.h"
 #include "path-object.h"
 #include "path.h"
+#include "root-process.h"
 
 #include <stdatomic.h>
 #include <sys/path-registry.h>
@@ -89,6 +90,16 @@ static path_object_t *object_attach(pid_t creator_pid,
         }
         for (p = nop->object; p; p = p->hdr.next) {
             if (p->hdr.type == OBJECT_MEM_SHARED)
+                admit = EEXIST;
+        }
+    }
+
+    /* One name_attach name to a node as well: two attaches can both have passed
+     * path_name_free_stale.
+     */
+    if (obp->hdr.type == OBJECT_NAME) {
+        for (p = nop->object; p; p = p->hdr.next) {
+            if (p->hdr.type == OBJECT_NAME)
                 admit = EEXIST;
         }
     }
@@ -321,6 +332,104 @@ void path_object_detach(path_object_t *obp)
     /* Grab a mutex */
     pthread_mutex_lock(&path_mutex);
     object_detach_unlock(obp);
+}
+
+/* The first sticky NAME or SERVER object under root that pid created, in a
+ * depth-first walk of the subtrees that hold objects. Caller holds path_mutex.
+ */
+static path_object_t *sticky_find(node_t *root, pid_t pid)
+{
+    node_t *nop = root;
+
+    for (;;) {
+        for (path_object_t *obp = nop->object; obp; obp = obp->hdr.next) {
+            if ((obp->hdr.type == OBJECT_NAME ||
+                 obp->hdr.type == OBJECT_SERVER) &&
+                (obp->hdr.flags & NAMESPACE_FLAG_STICKY) &&
+                obp->hdr.creator == pid)
+                return obp;
+        }
+        if (nop->child && nop->child_objects) {
+            nop = nop->child;
+            continue;
+        }
+        while (nop != root && !nop->sibling)
+            nop = nop->parent;
+        if (nop == root)
+            return NULL;
+        nop = nop->sibling;
+    }
+}
+
+/* Whether the creator of a sticky name is gone or on its way out. The exit sets
+ * TERMING (ProcessExitMark) when it begins, which is also when waitpid starts
+ * to report it.
+ */
+bool path_sticky_creator_gone(pid_t pid)
+{
+    root_proc_info_t qinfo;
+
+    return process_query_info(pid, &qinfo) != EOK ||
+           (qinfo.flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL |
+                           RTMUX_FLG_PROC_ZOMBIE));
+}
+
+/* Before a name_attach of path: EEXIST if path holds a NAME object, else EOK. A
+ * sticky NAME whose creator has begun to exit does not count, and is taken away
+ * here: its exit reaps it too (path_object_reap_sticky), but only after waitpid
+ * has reported the exit, so a service restarted at once can get here first.
+ */
+int path_name_free_stale(const char *path)
+{
+    node_t *nop = path_node_lookup(0, path, PATH_LOOKUP_ATTACH, 0);
+
+    if (!nop)
+        return EOK;
+    for (;;) {
+        path_object_t *obp, *stale = NULL;
+        int held = 0;
+
+        pthread_mutex_lock(&path_mutex);
+        for (obp = nop->object; obp; obp = obp->hdr.next) {
+            if (obp->hdr.type != OBJECT_NAME)
+                continue;
+            if ((obp->hdr.flags & NAMESPACE_FLAG_STICKY) &&
+                path_sticky_creator_gone(obp->hdr.creator)) {
+                stale = obp;
+                break;
+            }
+            held = 1;
+        }
+        if (!stale) {
+            pthread_mutex_unlock(&path_mutex);
+            path_node_detach(nop);
+            return held ? EEXIST : EOK;
+        }
+        object_detach_unlock(stale);
+    }
+}
+
+/* Process exit: take away the sticky names pid created. A sticky link has no
+ * connection whose close removes it, and it names the creator's channel, which
+ * the exit has destroyed; left behind it would answer opens with a dead
+ * endpoint and keep a restarted service from attaching the name again. The walk
+ * runs only for a creator the accounting says still holds objects.
+ */
+void path_object_reap_sticky(pid_t pid)
+{
+    node_t *root = root_proc(ROOTTASK_PID)->root;
+    path_object_t *obp;
+
+    if (pid == ROOTTASK_PID || !namespace_account_object_count(pid))
+        return;
+    for (;;) {
+        pthread_mutex_lock(&path_mutex);
+        if (!(obp = sticky_find(root, pid))) {
+            pthread_mutex_unlock(&path_mutex);
+            return;
+        }
+        object_detach_unlock(obp);
+    }
 }
 
 

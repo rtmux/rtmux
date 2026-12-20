@@ -2691,6 +2691,7 @@ static const struct mode modes[] = {
     CASE("--kill-busy-normal", NULL, test_kill_busy_normal),
     PREFIX("--kill-", kill_child),
     CHILD0("--nvme-raw-child", nvme_raw_child),
+    CHILD2("--name-owner-child", name_owner_child),
     CHILD0("--sys-log-child", sys_log_child),
     CASE("--sys-log-wrap", "=== RTMux /sys/log Wrap Test ===\n\n[sys_log_wrap]\n",
          test_sys_log_wrap),

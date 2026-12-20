@@ -99,6 +99,7 @@ size_t namespace_sync_snapshot(struct sync_target *out, size_t max);
 int namespace_account_object_admit(pid_t creator_pid, int type);
 void namespace_account_object_create(pid_t creator_pid, int type);
 void namespace_account_object_destroy(pid_t creator_pid, int type);
+unsigned long long namespace_account_object_count(pid_t creator_pid);
 size_t namespace_accounting_snapshot(char *buf, size_t cap);
 
 node_t *path_node_alloc(const char *name, unsigned len);
@@ -126,6 +127,9 @@ path_object_t *path_object_attach(pid_t creator_pid,
                                   void *data,
                                   int *errp);
 void path_object_detach(path_object_t *obp);
+void path_object_reap_sticky(pid_t pid);
+int path_name_free_stale(const char *path);
+bool path_sticky_creator_gone(pid_t pid);
 
 /* The owner and mode a shared memory object made by this open is to have. */
 struct path_info;

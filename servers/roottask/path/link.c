@@ -229,9 +229,10 @@ static int path_service_link(ioserv_context_t *ctp,
     if (extra && extra->file_type == _FTYPE_NAME) {
         if (!path_local_name(msg->connect.path))
             return EINVAL;
-        if (path_object_exists(msg->connect.path, OBJECT_NAME)) {
-            return EEXIST;
-        }
+        int err = path_name_free_stale(msg->connect.path);
+
+        if (err != EOK)
+            return err;
     } else if (!proc_isaccess(0, &ctp->info)) {
         return EPERM;
     }
@@ -252,6 +253,14 @@ static int path_service_link(ioserv_context_t *ctp,
             path_object_done(obp);
             return errno;
         }
+    } else if (path_sticky_creator_gone(ctp->info.pid)) {
+        /* A link the creator sent before it died, served after its exit's reap
+         * looked: the exit sets TERMING before that look, so either the reap
+         * finds this object or this test finds the flag.
+         */
+        path_object_detach(obp);
+        path_object_done(obp);
+        return ESRCH;
     }
     path_object_done(obp);
 

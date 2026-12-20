@@ -734,6 +734,16 @@ again:
                                  ? EBUSY
                                  : ENOSYS);
                 }
+
+                /* A sticky name is its creator's: only it, or root, takes it
+                 * away. One whose creator exited is gone already
+                 * (path_object_reap_sticky), so a restarted service attaches
+                 * its name again without having to unlink a stale one.
+                 */
+                if (o->hdr.creator != ctp->info.pid &&
+                    !proc_isaccess(0, &ctp->info)) {
+                    return complete_open(oep, EPERM);
+                }
                 path_object_detach(o);
                 return complete_open(oep, EOK);
 
