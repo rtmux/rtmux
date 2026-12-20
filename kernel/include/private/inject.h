@@ -253,12 +253,15 @@ enum {
 #define INJECT_OP_STALL_STEAL 40
 
 /* POKE(pid, tid << 8 | action): READY calls ready(), STOP unready()s into
- * STATE_STOPPED, UNBLOCK calls force_ready(). ret EOK or ESRCH.
+ * STATE_STOPPED, UNBLOCK calls force_ready(). INTR ends an interruptible wait
+ * (a receive, say) with EINTR as RTMUX_TCTL_INTERRUPT does, for a thread of any
+ * process: EAGAIN when tid is not in one. ret EOK, EAGAIN or ESRCH.
  */
 #define INJECT_OP_POKE 41
 #define INJECT_POKE_READY 0
 #define INJECT_POKE_STOP 1
 #define INJECT_POKE_UNBLOCK 2
+#define INJECT_POKE_INTR 3
 
 /* SCHED_STATS(what, mask): 0 remote dispatch locks a steal scan took on an
  * empty queue; 1 thread_as_slock takes by thread_set_as_prp; 2 and 3 remote

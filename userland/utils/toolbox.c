@@ -77,7 +77,8 @@
     "stall-sched-set-free PID TID MS | "                                       \
     "stall-prio-settle PID TID MS | "                                          \
     "stall-timer-fire PID TID MS | "                                           \
-    "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "    \
+    "poke PID TID ready|stop|unblock|intr | sched-stats | "                    \
+    "steal-stats [CPUS] | "                                                    \
     "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "    \
     "handed-pin-waits [reset] | "                                              \
     "as-lock-stats | "                                                         \
@@ -4562,6 +4563,7 @@ static int applet_inject(int argc, char **argv)
             [INJECT_POKE_READY] = "ready",
             [INJECT_POKE_STOP] = "stop",
             [INJECT_POKE_UNBLOCK] = "unblock",
+            [INJECT_POKE_INTR] = "intr",
         };
         const unsigned nactions = sizeof actions / sizeof actions[0];
         unsigned action = 0;
