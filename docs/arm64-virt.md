@@ -26,7 +26,8 @@ make -j8 check-arm64-virt OUT=build/virt-coverage
 make check-arm64-virt-coverage OUT=build/virt-coverage
 ```
 
-The coverage build enables instrumentation and fault injection. The first
+The coverage build uses 512 MiB for the 257-child waitpid test and enables
+instrumentation and fault injection. The first
 coverage boot runs the PL011 serial-unblock test with one host thread per
 CPU. It checks that the replacement reader gets the injected byte. A fresh
 boot verifies the instruction-count clock setting in `/sys/cmdline`, then
@@ -36,7 +37,7 @@ The Pi 3 BCM2835 alarm tests require a device absent on virt.
 ## Machine layout
 
 QEMU loads the raw kernel at `0x40080000`. The runner places the CPIO
-archive at `0x44000000`, below the device tree at `0x48000000`. The board
-uses fixed addresses for the GIC and PL011 and reads boot arguments from
-the device tree. Other RAM sizes, GICv3 and physical boards are outside
-this target.
+archive at `0x44000000`, below the device tree halfway through RAM
+(`0x48000000` with 256 MiB or `0x50000000` with 512 MiB). The board uses
+fixed addresses for the GIC and PL011 and reads boot arguments from the
+device tree. GICv3 and physical boards are outside this target.

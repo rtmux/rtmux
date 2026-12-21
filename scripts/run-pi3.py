@@ -23,7 +23,10 @@ def command(out, qemu, icount=None):
         if not path.is_file():
             raise RuntimeError(f'Missing {path}; build the AArch64 image first')
     if is_virt(out):
-        machine = ['virt,gic-version=2', '-cpu', 'cortex-a53', '-smp', '4', '-m', '256M']
+        config = dict(line.split('=', 1) for line in (out / 'build.config').read_text().splitlines()
+                      if line.startswith('CONFIG_'))
+        machine = ['virt,gic-version=2', '-cpu', 'cortex-a53', '-smp', '4',
+                   '-m', config['CONFIG_ARM64_RAM_SIZE_MB'] + 'M']
         address = '0x44000000'
     else:
         machine = ['raspi3b']
