@@ -827,6 +827,9 @@ Options:
                     above 4 GiB; the kernel must ignore virt's PLIC and boot
                     as in no-plic),
                     interactive-smoke, boot,
+                    devmem-high (8 GiB of RAM; a /dev/mem read of RAM above
+                    4 GiB must be refused, as below it, and SEEK_END, stat
+                    and memobj_info must cover it),
                     boot-reserve (check a 4 GiB reservation, the only aligned
                     span in a fragmented bank, a bank whose larger pieces are
                     taken, and oversized or malformed -R arguments),
@@ -2414,6 +2417,10 @@ case "$MODE" in
         CPUS=2
         export CPUS
         setup_sstc_partial_or_skip
+        ;;
+    devmem-high)
+        # RAM above 4 GiB, where /dev/mem once ended.
+        export EMU_MEM_MB=8192
         ;;
     fdt-reserved-memory)
 

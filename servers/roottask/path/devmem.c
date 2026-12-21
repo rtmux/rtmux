@@ -30,6 +30,17 @@
     (MEM_OBJECT_END_MAX < MEM_RESIZE_END_MAX ? MEM_OBJECT_END_MAX \
                                              : MEM_RESIZE_END_MAX)
 
+/* The size of /dev/mem for reads, writes, SEEK_END, stat and memobj_info: the
+ * physical address space up to last_paddr, at most INT64_MAX so that an off_t
+ * holds it. A smaller end would make a read at an address above it return 0
+ * bytes before the check of the range, as it did above 4 GiB.
+ */
+static uint64_t mem_dev_size(void)
+{
+    return (uint64_t) last_paddr >= INT64_MAX ? INT64_MAX
+                                              : (uint64_t) last_paddr + 1;
+}
+
 static int mem_handle;
 static dev_t mem_devno, shmem_devno, tymem_devno;
 static int tymem_handle;
@@ -307,7 +318,7 @@ static int mem_transfer(ioserv_context_t *ctp,
     }
 
     proc = roottask_prp;
-    size = obp ? (size_t) OBJECT_SIZE(obp) : UINT_MAX;
+    size = obp ? (size_t) OBJECT_SIZE(obp) : (size_t) mem_dev_size();
     if (!obp) {
         if (proc_rlock_adp(ctp->info.pid) != EOK) {
             return ESRCH;
@@ -615,7 +626,8 @@ static int mem_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *vocb)
         pos = ocb->pos + pos;
         break;
     case SEEK_END:
-        size = ocb->object ? (uint64_t) OBJECT_SIZE(ocb->object) : UINT_MAX;
+        size =
+            ocb->object ? (uint64_t) OBJECT_SIZE(ocb->object) : mem_dev_size();
         pos = size + pos;
         break;
     default:
@@ -636,11 +648,14 @@ static int mem_stat(ioserv_context_t *ctp, io_stat_t *msg, void *vocb)
 {
     struct mem_ocb *ocb = vocb;
     path_object_t *obp = ocb ? ocb->object : 0;
-    size_t size = ocb ? (obp ? (size_t) OBJECT_SIZE(obp) : UINT_MAX) : 0;
+    uint64_t size = !ocb  ? 0
+                    : obp ? (uint64_t) OBJECT_SIZE(obp)
+                          : mem_dev_size();
+    uint64_t blocks = size / __PAGESIZE + (size % __PAGESIZE != 0);
 
     memset(&msg->o, 0x00, sizeof msg->o);
     msg->o.st_size = (off_t) size;
-    msg->o.st_nblocks = (int32_t) ((size + (__PAGESIZE - 1)) / __PAGESIZE);
+    msg->o.st_nblocks = blocks > INT32_MAX ? INT32_MAX : (int32_t) blocks;
     msg->o.st_blocksize = msg->o.st_blksize = __PAGESIZE;
     msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime =
         (obp ? obp->mem.pm.mtime : time(0));
@@ -718,7 +733,7 @@ static int mem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
                                       MEMOBJ_INFO_FLAG_PHYSICAL |
                                       MEMOBJ_INFO_FLAG_PRIVILEGED;
             data->memobj_info.cache_policy = MEMOBJ_INFO_CACHE_DEVICE_NOCACHE;
-            data->memobj_info.size = (uint64_t) last_paddr + 1;
+            data->memobj_info.size = mem_dev_size();
         } else {
             data->memobj_info.type = (obp->hdr.type == OBJECT_MEM_TYPED)
                                          ? MEMOBJ_INFO_TYPE_TYPED

@@ -4560,6 +4560,72 @@ static void phys_check_shmctl_rejected(void)
     (void) shm_unlink(PHYS_SHM_NAME);
 }
 
+/* The first page of RAM at or above floor, or 0 when no RAM lies there. */
+static uint64_t phys_ram_from(uint64_t floor)
+{
+    const struct asinfo_entry *as = SYSPAGE_ENTRY(asinfo);
+    const char *strings = SYSPAGE_ENTRY(strings)->data;
+    uint64_t page = (uint64_t) getpagesize();
+
+    for (size_t i = 0; i < SYSPAGE_ENTRY_SIZE(asinfo) / sizeof *as; i++) {
+        uint64_t pa = as[i].start > floor ? as[i].start : floor;
+
+        pa = (pa + page - 1) & ~(page - 1);
+        if (!strcmp(strings + as[i].name, "ram") && pa + page - 1 <= as[i].end)
+            return pa;
+    }
+    return 0;
+}
+
+/* /dev/mem once ended at 4 GiB, so a read of RAM above it returned 0 bytes
+ * before the range was checked; it must be refused like RAM below. SEEK_END,
+ * st_size and the memobj_info size come from the same end and must cover the
+ * whole page too.
+ */
+void test_devmem_high(void)
+{
+    const char *name = "/dev/mem over RAM above 4 GiB is refused";
+    const char *size_name = "/dev/mem size covers RAM above 4 GiB";
+    uint64_t pa = phys_ram_from((uint64_t) 1 << 32);
+    uint64_t past = pa + (uint64_t) getpagesize();
+    devctl_mem_object_info info;
+    struct stat st;
+    char detail[160];
+    int devmap, devread;
+    off_t end;
+    int fd;
+
+    if (!pa) {
+        test_skip(name, "no RAM above 4 GiB");
+        test_skip(size_name, "no RAM above 4 GiB");
+        return;
+    }
+    phys_try_devmem(pa, &devmap, &devread);
+    snprintf(detail, sizeof detail, "pa %#llx map errno %d read errno %d",
+             (unsigned long long) pa, devmap, devread);
+    check(devmap == EPERM && devread == EPERM, name, detail);
+
+    fd = open("/dev/mem", O_RDONLY);
+    if (fd == -1) {
+        test_fail(size_name, strerror(errno));
+        return;
+    }
+    memset(&info, 0, sizeof info);
+    end = lseek(fd, 0, SEEK_END);
+    if (fstat(fd, &st) == -1)
+        st.st_size = -1;
+    if (devctl(fd, DEVCTL_MEM_OBJECT_INFO, &info, sizeof info, NULL) != EOK)
+        info.size = 0;
+    (void) close(fd);
+    snprintf(detail, sizeof detail,
+             "pa %#llx SEEK_END %#llx st_size %#llx memobj_info %#llx",
+             (unsigned long long) pa, (unsigned long long) end,
+             (unsigned long long) st.st_size, (unsigned long long) info.size);
+    check(end > 0 && (uint64_t) end >= past && st.st_size > 0 &&
+              (uint64_t) st.st_size >= past && info.size >= past,
+          size_name, detail);
+}
+
 static void test_phys_map_ram_refused(void)
 {
     uint64_t kernel = phys_kernel_image();
@@ -4577,6 +4643,10 @@ static void test_phys_map_ram_refused(void)
         phys_check_holder(kernel, (uint64_t) pa);
         phys_check_pools();
     }
+    /* Also here, so a board whose RAM lies above 4 GiB checks it in a full
+     * run; the devmem-high mode checks it on QEMU.
+     */
+    test_devmem_high();
     phys_check_devmem_private();
     phys_check_shmctl_rejected();
     phys_check_directory_map("/dev/tymem");

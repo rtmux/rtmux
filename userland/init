@@ -956,6 +956,19 @@ if test "$rtmux_run" = "logger-restart"; then
     exec /bin/sh -i
 fi
 
+# /dev/mem over RAM above 4 GiB, booted with that much RAM.
+if test "$rtmux_run" = "devmem-high"; then
+    echo "RTMux devmem-high: BEGIN"
+    if suite --devmem-high; then
+        echo "RTMux devmem-high: PASS"
+    else
+        echo "RTMux devmem-high: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 if test "$rtmux_run" = "fdt-reserved-memory"; then
     echo "RTMux fdt-reserved-memory: BEGIN"
     if suite --resv-fill; then

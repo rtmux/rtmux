@@ -314,10 +314,10 @@ jobs:
           - name: rt-instr
             run: make check-rt-instr QEMU_RT_INSTR_TIMEOUT=1500
             experimental: true
-          # Six one-boot modes and boot-reserve's 14 boots: 20 x 600 s, 200
+          # Seven one-boot modes and boot-reserve's 14 boots: 21 x 600 s, 210
           # minutes.
           - name: guest-misc
-            timeout: 215
+            timeout: 225
             run: make check-guest-misc
             packages: device-tree-compiler # boot-reserve's aligned case needs dtc
             experimental: true

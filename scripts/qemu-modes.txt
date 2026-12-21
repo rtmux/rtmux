@@ -40,6 +40,8 @@ crash-storm                   run
 # Stalls hart 1 for three seconds with interrupts off and requires the guest
 # to carry on (with --gdb-on-timeout also a check of the hang dump).
 debug-inject                  run debug-inject cpus=4
+# Boots with 8 GiB, so RAM lies above 4 GiB, and reads /dev/mem there.
+devmem-high                   run
 fault-recovery                run
 # Boots the irq-notify guest on a DTB with cpu@1 disabled; the host drives
 # both property orders (see the main loop) and checks the log.
