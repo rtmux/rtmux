@@ -7313,12 +7313,15 @@ static void test_logger_native_messages(void)
 static void test_logger_exact_read(void)
 {
     static int all[1024], one[1024];
-    int fd = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    int event[_SLOG_HDRINTS + 1] = {_SLOG_INFO};
+    int fd = open("/dev/slog", O_RDWR | O_NONBLOCK);
     int fd2 = open("/dev/slog", O_RDONLY | O_NONBLOCK);
-    ssize_t n = fd < 0 ? -1 : read(fd, all, sizeof all);
     size_t bytes;
 
-    if (fd2 < 0 || n < (ssize_t) (_SLOG_HDRINTS * sizeof(int))) {
+    /* Boards without a PCI server can boot with an empty log. */
+    if (fd < 0 || fd2 < 0 ||
+        write(fd, event, sizeof event) != (ssize_t) sizeof event ||
+        read(fd, all, sizeof all) < (ssize_t) (_SLOG_HDRINTS * sizeof(int))) {
         test_fail("logger exact read fixture", strerror(errno));
     } else {
         bytes = (_SLOG_HDRINTS + (size_t) _SLOG_GETCOUNT(all[0])) * sizeof(int);
