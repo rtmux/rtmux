@@ -31,7 +31,8 @@ instrumentation and fault injection. The first
 coverage boot runs the PL011 serial-unblock test with one host thread per
 CPU. It checks that the replacement reader gets the injected byte. A fresh
 boot verifies the instruction-count clock setting in `/sys/cmdline`, then
-runs the shared syscall suite. The two ext4 tests require an LKL mount.
+runs the shared syscall suite. PCI ownership requires a PCI server and
+the two ext4 tests require an LKL mount.
 The Pi 3 BCM2835 alarm tests require a device absent on virt.
 
 ## Machine layout

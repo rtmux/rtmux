@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import sys
 
+NO_PCI = 'pci_owner (no /dev/pci)'
+
 
 def assertions(path):
     data = path.read_bytes()
@@ -19,6 +21,7 @@ def assertions(path):
     if not total or failed or gap or total != passed:
         raise ValueError(f'{path}: first suite did not pass')
     platform_skips = {
+        NO_PCI,
         'rename on ext4 (no LKL ext4 mount)',
         'vi save on ext4 (no LKL ext4 mount)',
     }
@@ -29,10 +32,10 @@ def assertions(path):
     names = Counter(s.decode() for s in re.findall(rb'(?m)  PASS  (.*?)\r?$', data[:summary.start()]))
     if sum(names.values()) != passed:
         raise ValueError(f'{path}: assertion labels disagree with summary')
-    return names, hashlib.sha256(data).hexdigest()
+    return names, skips, hashlib.sha256(data).hexdigest()
 
 
-def comparison_labels(names):
+def comparison_labels(names, other_skips):
     names = names.copy()
     # FDT is optional, and opening a reaped process depends on whether its
     # teardown has finished. Report these observations without claiming parity.
@@ -40,6 +43,9 @@ def comparison_labels(names):
         'the fdt entry exists', 'the fdt entry ends with its last byte',
         'proc wait opened after reap') if name in names}
     for name in list(names):
+        if NO_PCI in other_skips and name.startswith('pci_owner '):
+            conditional[name] = names.pop(name)
+            continue
         if re.fullmatch(r'dup2 open race: \d+ busy, opener took newfd \d+ times', name):
             names['dup2 open race'] += names.pop(name)
     return names, conditional
@@ -53,12 +59,12 @@ def main():
     args = parser.parse_args()
     report = {'status': 'FAIL', 'baseline': str(args.baseline), 'candidate': str(args.candidate)}
     try:
-        base, base_hash = assertions(args.baseline)
-        candidate, candidate_hash = assertions(args.candidate)
+        base, base_skips, base_hash = assertions(args.baseline)
+        candidate, candidate_skips, candidate_hash = assertions(args.candidate)
         report.update(baseline_passed=sum(base.values()), candidate_passed=sum(candidate.values()),
                       baseline_log_sha256=base_hash, candidate_log_sha256=candidate_hash)
-        base, base_conditional = comparison_labels(base)
-        candidate, candidate_conditional = comparison_labels(candidate)
+        base, base_conditional = comparison_labels(base, candidate_skips)
+        candidate, candidate_conditional = comparison_labels(candidate, base_skips)
         report.update(baseline_conditional=base_conditional,
                       candidate_conditional=candidate_conditional,
                       common_assertions=sum(base.values()),

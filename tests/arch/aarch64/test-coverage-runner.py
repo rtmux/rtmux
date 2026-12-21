@@ -55,6 +55,10 @@ class CoverageTests(unittest.TestCase):
                 b'=== Results: 1 tests, 1 passed, 0 failed, 0 gap, 1 skipped ===')
         allowed = COVERAGE.conformance()['allowed_skips']
         self.validate(data, allowed_skips=allowed)
+        pci = data.replace(b'rename on ext4 (no LKL ext4 mount)', b'pci_owner (no /dev/pci)')
+        self.validate(pci, allowed_skips=allowed)
+        with self.assertRaises(RuntimeError):
+            self.validate(pci.replace(b'no /dev/pci', b'no PCI bridge enumerated'), allowed_skips=allowed)
         with self.assertRaises(RuntimeError):
             self.validate(data)
         with self.assertRaises(RuntimeError):

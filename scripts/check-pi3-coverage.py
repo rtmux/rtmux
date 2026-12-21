@@ -33,8 +33,9 @@ def conformance(path='/bin/syscall_testing'):
     step = probe('syscall-conformance', f'/bin/sh -c {path}',
                  *[f'\n[{suite}]\r\n' for suite in SUITES],
                  timeout=900, allow_skips=True)
-    # This image has no Linux server. Keep every native assertion mandatory.
-    step['allowed_skips'] = ('rename on ext4 (no LKL ext4 mount)',
+    # Neither Arm64 image starts a PCI server or mounts LKL ext4.
+    step['allowed_skips'] = ('pci_owner (no /dev/pci)',
+                             'rename on ext4 (no LKL ext4 mount)',
                              'vi save on ext4 (no LKL ext4 mount)')
     return step
 
