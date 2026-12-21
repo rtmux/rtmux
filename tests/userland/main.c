@@ -2852,6 +2852,8 @@ static const struct mode modes[] = {
     CHILD0("--pgrp-tty-leave", pgrp_tty_leave),
     CHILD0("--pgrp-debug-access", pgrp_debug_access),
     WINDOW("--pgrp-races", "pgrp_races", pgrp_races, "debug window unavailable"),
+    WINDOW("--serial-receive-intr", "serial_receive_intr", serial_receive_intr,
+           "fault injection and /dev/ser1 required"),
     CHILD1("--exec-child", exec_swap_child),
     CHILD1("--xsig-child", exec_signal_child),
     CHILD1("--xsig-chain", exec_signal_chain),

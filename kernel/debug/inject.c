@@ -528,14 +528,26 @@ static int inject_poke(uint64_t pid, uint64_t arg)
     rcu_sched_read_unlock();
     if (!thp)
         return ESRCH;
-    if (action == INJECT_POKE_STOP)
+
+    int ret = EOK;
+
+    if (action == INJECT_POKE_STOP) {
         unready(thp, STATE_STOPPED);
-    else if (action == INJECT_POKE_UNBLOCK)
+    } else if (action == INJECT_POKE_UNBLOCK) {
         (void) force_ready(thp, ETIMEDOUT);
-    else
+    } else if (action == INJECT_POKE_INTR) {
+        /* As thread_interrupt: end only the wait read here. */
+        uint32_t wake_seq = thread_wake_seq(thp);
+
+        if (STATE_INTERRUPTIBLE(thp))
+            (void) force_ready_wait(thp, EINTR, wake_seq);
+        else
+            ret = EAGAIN;
+    } else {
         ready(thp);
+    }
     tthread_unpin(thp);
-    return EOK;
+    return ret;
 }
 
 /* PIN_COUNT: move or check thread tid's pin count. Not pinned for this (that

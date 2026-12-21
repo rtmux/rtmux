@@ -942,9 +942,7 @@ int serial_serve(const char *name, int vector)
     /* Detach from parent after initialization is complete. */
     rtmux_detach(EXIT_SUCCESS);
 
-    for (;;) {
-        dctp = dispatch_block(dctp);
-        if (dctp)
-            dispatch_handler(dctp);
-    }
+    (void) dispatch_serve(dctp);
+    dbgprintf("%s: receive failed: %s\n", serial_name, strerror(errno));
+    return 1;
 }

@@ -107,6 +107,7 @@ void test_device_identity(const char *second_mount);
 void console_inject(int c);
 void sleep_ms(long ms);
 int serial_unblock_child(int announce);
+int serial_receive_intr(void);
 int notification_clamp_child(const char *mode,
                              const char *pid_arg,
                              const char *chid_arg);

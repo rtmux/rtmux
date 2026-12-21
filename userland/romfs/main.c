@@ -742,11 +742,8 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    for (;;) {
-        dctp = dispatch_block(dctp);
-        if (dctp)
-            dispatch_handler(dctp);
-    }
-
-    return 0;
+    (void) dispatch_serve(dctp);
+    fprintf(stderr, "romfs: %s: receive failed: %s\n", mountpoint,
+            strerror(errno));
+    return 1;
 }

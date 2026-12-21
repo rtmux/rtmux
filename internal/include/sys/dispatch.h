@@ -9,6 +9,8 @@
 #ifndef __DISPATCH_H_INCLUDED
 #define __DISPATCH_H_INCLUDED
 
+#include <errno.h>
+
 #ifndef _PTHREAD_H_INCLUDED
 #include <pthread.h>
 #endif
@@ -92,6 +94,28 @@ int dispatch_handler(dispatch_context_t *ctp);
 dispatch_context_t *dispatch_context_alloc(dispatch_t *dpp);
 void dispatch_context_free(dispatch_context_t *ctp);
 int dispatch_destroy(dispatch_t *dpp);
+
+/* A single-threaded server's loop: block on ctp and hand each message or
+ * notification to dispatch_handler, for ever. dispatch_block returns NULL when
+ * the receive fails, and ctp is still the context to block with next: a loop
+ * that kept the NULL would pass it to dispatch_block, which reads ctp->dpp.
+ *
+ * EINTR (a signal or an interrupt ended the wait) and EAGAIN (the kernel could
+ * not take a sender this time) are transient, so block again. Any other errno
+ * (EFAULT, ESRCH or EINVAL once the channel is gone, ...) comes back from every
+ * later receive, and retrying it would spin the server's hart at its priority:
+ * return -1 with errno set, for the server to report it and exit. Never returns
+ * otherwise. Inline, so libc's exported ABI is unchanged.
+ */
+static inline int dispatch_serve(dispatch_context_t *ctp)
+{
+    for (;;) {
+        if (dispatch_block(ctp))
+            (void) dispatch_handler(ctp);
+        else if (errno != EINTR && errno != EAGAIN)
+            return -1;
+    }
+}
 
 /* Thread pool functions */
 
