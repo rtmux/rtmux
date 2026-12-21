@@ -5,9 +5,9 @@
 #include <generated/autoconf.h>
 
 #define ARM64_RAM_BASE CONFIG_ARM64_RAM_BASE
+#define ARM64_RAM_SIZE ((unsigned long) CONFIG_ARM64_RAM_SIZE_MB << 20)
 #ifdef CONFIG_ARM64_VIRT
 #define ARM64_BOARD "qemu,virt"
-#define ARM64_RAM_SIZE (256UL << 20)
 #define ARM64_INITRAMFS (ARM64_RAM_BASE + (64UL << 20))
 #define ARM64_GIC 0x08000000UL
 #define ARM64_UART 0x09000000UL
@@ -17,7 +17,6 @@
 #define ARM64_TIMER_IRQ 27
 #else
 #define ARM64_BOARD "qemu,raspi3b"
-#define ARM64_RAM_SIZE ((unsigned long) CONFIG_PI3_RAM_SIZE_MB << 20)
 #define ARM64_INITRAMFS 0x08000000UL
 #define ARM64_IO_BASE 0x3f000000UL
 #define ARM64_IO_END 0x40100000UL

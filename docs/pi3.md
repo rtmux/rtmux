@@ -100,7 +100,8 @@ make check-pi3-profiles OUT=build/pi3-coverage
 
 Use a fresh output directory when changing profiles or configuration. The
 coverage configuration enables instrumentation and allocation-failure injection,
-uses all four Pi3 CPUs and 256 MiB of managed RAM, and keeps LKL servers off.
+uses all four Pi3 CPUs and 512 MiB of managed RAM, and keeps LKL servers off.
+This gives the kernel heap room for all 257 children in the waitpid test.
 The ordinary `pi3_defconfig` remains an uninstrumented 960 MiB configuration.
 Do not run independent timing-sensitive QEMU suites concurrently on a busy
 host: the suite includes bounded watchdog and CPU-time accuracy checks.

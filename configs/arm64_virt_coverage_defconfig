@@ -1,8 +1,10 @@
-# QEMU virt, four Cortex-A53 CPUs, GICv2 and 256 MiB of RAM.
+# QEMU virt, four Cortex-A53 CPUs, GICv2 and 512 MiB of RAM.
 CONFIG_ARCH_AARCH64=y
 CONFIG_POSIX_PROFILE_FULL=y
 # CONFIG_LKL_SERVERS is not set
 CONFIG_PROCESSORS_MAX=4
 CONFIG_ARM64_VIRT=y
+# Give the kernel heap room for the 257-child waitpid test.
+CONFIG_ARM64_RAM_SIZE_MB=512
 CONFIG_INSTRUMENTATION=y
 CONFIG_DEBUG_INJECT=y
