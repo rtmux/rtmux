@@ -245,6 +245,26 @@ int proc_fdatasync_wait(int fd, uint64_t wait_ns)
     return server_wait_done(fdatasync(fd));
 }
 
+/* pwrite() that waits at most wait_ns, which is not 0, for the server
+ * (server_wait_arm). A write given up this way is not taken back: the server
+ * may still store it later, over whatever was written there since.
+ */
+ssize_t proc_pwrite_wait(int fd,
+                         const void *buff,
+                         size_t nbytes,
+                         off64_t off,
+                         uint64_t wait_ns)
+{
+    ssize_t got;
+
+    if (server_wait_arm(wait_ns) == -1)
+        return -1;
+    got = pwrite(fd, buff, nbytes, off);
+    if (got < 0)
+        (void) server_wait_disarm();
+    return got;
+}
+
 /* Read bytes from a file descriptor at an absolute offset: proc_readv with one
  * buffer. Parameters:
  *   fd     : the file descriptor (connection) to read from

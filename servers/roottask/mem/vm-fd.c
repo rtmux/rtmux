@@ -438,7 +438,12 @@ int fdmem_done(path_object_t *obp)
 
     if ((!obp->mem.mm.refs) && ((obp->hdr.refs & ~0x80000000) == 0)) {
         obp->mem.pm.mtime = time(0);
-        if (obp->mem.mm.flags & MM_FDMEM_STICKY) {
+        if (mm_fd_write_due(obp)) {
+            /* Pages its write-back left: the cleaner tries again then, at least
+             * MM_FD_RETRY_S on, as time() counts whole seconds.
+             */
+            obp->mem.pm.mtime += MM_FD_RETRY_S + 1;
+        } else if (obp->mem.mm.flags & MM_FDMEM_STICKY) {
             obp->mem.pm.mtime += STICKY_TIMEOUT;
         }
         if (!obp->hdr.next) {
@@ -1453,6 +1458,24 @@ static unsigned vm_fd_scan(time_t *due)
         if (gen != fdmem_zombie_gen)
             continue; /* changed during the wait */
         mtime = obp->mem.pm.mtime;
+        if (!force && currtime >= mtime && mm_fd_write_due(obp)) {
+            /* Pages the write-back of its last mapping left: try again
+             * (mm_fd_write_retry), off the list and with fdmem_mutex let go, as
+             * an open that takes the object back would hold it. Letting it go
+             * brings it back to the list (fdmem_done), due again at its next
+             * try, or at once when none is left to make.
+             */
+            *owner = obp->hdr.next;
+            obp->hdr.next = NULL;
+            ++fdmem_zombie_gen;
+            __atomic_sub_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            path_object_clone(obp);
+            fdmem_unlock();
+            mm_fd_write_retry(obp);
+            path_object_done(obp);
+            fdmem_lock();
+            continue;
+        }
         if (force || (currtime >= mtime)) {
             int r;
             int fd = obp->fdmem.fd;

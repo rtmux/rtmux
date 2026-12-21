@@ -4018,6 +4018,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  a failed cow undo split retains the requested protection[[:space:]]*$' \
             '^  PASS  1000 fresh unlinked shm copies preserve the reader[[:space:]]*$' || return 1
     fi
+    if [ "$MODE" = "syscall-testing-disk" ]; then
+        require_log_patterns "$log" "store after an asynchronous msync" \
+            '^  PASS  a store after msync\(MS_ASYNC\) of a served file is taken[[:space:]]*$' ||
+            return 1
+    fi
     if [ "$MODE" = "pte-partial" ]; then
         require_log_patterns "$log" "page-table and alias tests" \
             '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \
@@ -4042,6 +4047,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync stores a page whose earlier write-back failed[[:space:]]*$' \
             '^  PASS  msync reports a short write-back[[:space:]]*$' \
             '^  PASS  msync stores a page whose short write-back was retried[[:space:]]*$' \
+            '^  PASS  msync of a truncated file writes only below its end[[:space:]]*$' \
+            "^  PASS  msync writes a store made while its page's write was held[[:space:]]*\$" \
+            '^  PASS  msync reports a failed flush after writing the page[[:space:]]*$' \
+            "^  PASS  a last mapping's unwritten page is written once its server recovers[[:space:]]*\$" \
+            "^  PASS  a closed file's unwritten page is written once its server recovers[[:space:]]*\$" \
+            '^  PASS  an unwritten page its server never takes goes after 3 tries[[:space:]]*$' \
             '^  PASS  msync keeps a page it could not map[[:space:]]*$' \
             '^  PASS  msync keeps a page whose write failed[[:space:]]*$' \
             '^  PASS  msync keeps a page whose write stopped short[[:space:]]*$' \
