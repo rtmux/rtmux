@@ -138,8 +138,9 @@ image/config hashes, injection handshakes and trace-class counts in JSON.
 
 The full SMP suite uses main's current tests, including `spawn_concurrent`.
 The gate requires zero failures and gaps and checks every PASS record against
-the summary. Only the two LKL/ext4 rename and vi-save tests may be skipped;
-their names and skip counts are checked explicitly. Native test skips fail. The profile named `lkl`
+the summary. The only accepted skips are PCI ownership without `/dev/pci`
+and the rename and vi-save cases without an LKL/ext4 mount. Names, reasons
+and counts are checked. The profile named `lkl`
 selects an API option surface; it does not enable Linux services.
 
 Recheck existing images without rebuilding:
