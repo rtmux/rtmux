@@ -21,6 +21,7 @@
 #define EXIT_CLAIM_SPIN 4096U
 
 extern int _channel_destroy(process_t *prp, int chid);
+extern int global_channels_reap(process_t *prp);
 extern int _timer_destroy(process_t *prp, int id);
 extern int _connect_detach(process_t *prp, int coid);
 
@@ -384,6 +385,26 @@ void kext_proc_destroy_chancons(void *data)
             }
         } else {
             (void) _connect_detach(prp, (int) (RTMUX_SIDE_CHANNEL | i));
+        }
+    }
+
+    /* At exit (not exec, which keeps the process) its global channels go too:
+     * they live in global_channel_vector, not in chancons. Every exit sets
+     * TERMING (kext_proc_exit_mark) before roottask runs this sweep.
+     */
+    if (kap->type_filter == TYPE_CHANNEL &&
+        (prp->flags & RTMUX_FLG_PROC_TERMING)) {
+        int rc = global_channels_reap(prp);
+
+        if (rc == EBUSY) {
+            process_unpin(prp);
+            kcall_err(act, rc);
+            return;
+        }
+        if (rc == EAGAIN) {
+            process_unpin(prp);
+            KCALL_RESTART(act);
+            return;
         }
     }
     process_unpin(prp);

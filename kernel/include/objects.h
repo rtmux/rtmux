@@ -421,6 +421,20 @@ typedef struct channel_gbl_entry {
     void *free;                    /* free buffer list */
     struct global_msg_entry *tail; /* points to the tail of the queue */
     connect_t *cons; /* connection list for cleanup when channel is destroyed */
+
+    /* The creating process (full pid, generation included). Only it, or a
+     * holder of RTMUX_PRIV_CAP_IPC, may destroy the channel; its exit destroys
+     * whatever it left (global_channels_reap). Set before publish, then const.
+     */
+    pid_t creator;
+
+    /* The process whose destroy kcall claimed the channel, under
+     * global_channel_slock. The creator's exit takes over a claim of its own,
+     * whose thread is gone by then; a claim of another process's is left to
+     * that destroyer.
+     */
+    pid_t destroyer_pid;
+
     /* Capability gate: 0 for a public channel (connect by chid alone allowed),
      * otherwise the gating cap id minted over this channel in the creator's
      * endpoint_caps at RTMUX_FLG_CHF_CAP_GATED create time. A connect is

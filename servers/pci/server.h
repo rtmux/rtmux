@@ -9,6 +9,8 @@
 #define _PCI_SERVER_H
 
 #include <unistd.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -163,10 +165,19 @@ struct _server_device {
     uint32_t *pba_tab;
 };
 
+/* One open of /dev/pci. A device handle is this OCB's only while it is in
+ * dev_list: detach and attach-by-handle refuse any other handle (EPERM), and
+ * the close releases exactly what the slots record. dev_locks[i] counts the
+ * locks this OCB holds on dev_list[i] (bounded by the device's uint8_t
+ * LockFlg); dev_service[i] marks the attach that set the device's
+ * ServiceAttach, which takes no lock. lockflg is the sum of dev_locks.
+ */
 typedef struct _dev_list {
     unsigned ioflag;
     int num_devices, lockflg;
     pci_device_t *dev_list[NUM_DEVICES];
+    uint8_t dev_locks[NUM_DEVICES];
+    bool dev_service[NUM_DEVICES];
 } pci_dev_list_t;
 
 typedef struct _pdrvr {

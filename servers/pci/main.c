@@ -373,6 +373,14 @@ static int pci_io_msg(ioserv_context_t *ctp,
     case IOM_PCI_DETACH_DEVICE:
         if (ctp->info.msglen < data_off + sizeof(struct _pci_detach))
             return EMSGSIZE;
+
+        /* A device another open holds is not this one's to release. Every
+         * opener that gets this far is euid 0 (PCI_Open), so root is no
+         * override: the handle must be in the caller's OCB.
+         */
+        if (validate_handle((pci_device_t *) data->unlock.handle) &&
+            !PCI_ocb_holds(ocb, data->unlock.handle))
+            return EPERM;
         ret = PCI_detach_device(data->unlock.handle, ocb, 0);
         break;
     default:

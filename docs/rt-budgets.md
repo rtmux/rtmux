@@ -5817,9 +5817,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2672
-p99-count: 2672
-budget-count: 2672
+max-count: 2674
+p99-count: 2674
+budget-count: 2674
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5836,9 +5836,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10856
-p99-count: 10856
-budget-count: 10856
+max-count: 10858
+p99-count: 10858
+budget-count: 10858
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

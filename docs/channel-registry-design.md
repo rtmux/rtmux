@@ -41,9 +41,9 @@ layered defense on top of the namespace
 | --- | --- |
 | create | fails if the name already exists unless replace is explicit |
 | connect/open | returns a normal connection to the registered endpoint |
-| unlink before close | removes the name; existing connections survive |
+| unlink before close | removes the name (only its creator or root may; `EPERM` otherwise); existing connections survive |
 | close before unlink | endpoint remains discoverable until owner unregisters |
-| owner death | roottask unregisters the name and future opens fail |
+| owner death | roottask unregisters the name (`path_object_reap_sticky`) before the parent sees the exit, so the service started again can attach it |
 | detach with `SAVEDPP` | name unlinked, channel and dispatch left to the caller |
 
 Mountability is explicit.  Endpoints that are only service control channels

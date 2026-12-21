@@ -687,6 +687,13 @@ void proc_terminate_pid(pid_t pid)
         if (cwd)
             path_node_detach(cwd);
     }
+
+    /* Its sticky names go before the parent hears of the exit, so a service the
+     * parent starts again finds its name free. No process lock is held: the
+     * walk takes path_mutex.
+     */
+    path_object_reap_sticky(pid);
+
     /* Notify parent */
     {
         pid_t parent_pid;

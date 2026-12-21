@@ -81,6 +81,8 @@ void test_signals(void);
 void test_jobctl_stop_continue(void);
 void test_vfs(void);
 void test_perm(void);
+void test_pci_owner(void);
+void test_name_owner(void);
 void test_vi_save_shm(void);
 void test_vi_save_ext4(void);
 void test_native_file_io(void);
@@ -533,6 +535,8 @@ int capgate_child_record(const char *pid_arg,
                          const char *chid_arg,
                          const char *gchid_arg,
                          const char *mode);
+int capgate_child_global_destroy(const char *chid_arg);
+int capgate_child_global_leak(void);
 int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
 int capgate_child_keydata(void);
@@ -545,6 +549,7 @@ int capgate_child_flag_table(void);
 void test_kcall_flag_table(void);
 void test_kcall_flag_table_private(bool require_private);
 int nvme_raw_child(void);
+int name_owner_child(const char *op, const char *name);
 int sys_log_child(void);
 void test_sys_log_wrap(void);
 int fp_isolation_child(void);
