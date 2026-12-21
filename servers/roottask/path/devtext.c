@@ -590,9 +590,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             return EPERM; /* only roottask binds the terminal */
         if (msg->i.nbytes < (int32_t) sizeof(pid_t) || *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
-        root_mutex_lock(&text_mutex);
         text_sid = text_pgrp = *(pid_t *) data;
-        pthread_mutex_unlock(&text_mutex);
         break;
 
     case DEVCTL_TTY_SET_OWNER:
