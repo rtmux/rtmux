@@ -1137,6 +1137,19 @@ void test_detach_race_laps(int laps)
     (void) close(fd);
 }
 
+void test_exit_unblock(void)
+{
+    int fd = open("/sys/kstats", O_RDONLY);
+
+    if (fd < 0) {
+        test_fail("exit-unblock open /sys/kstats", strerror(errno));
+        return;
+    }
+    test_deferred_exit(fd);
+    test_timed_send_kill(fd, 1);
+    (void) close(fd);
+}
+
 void test_gauges(void)
 {
     int fd = open("/sys/kstats", O_RDONLY);
