@@ -125,6 +125,17 @@ static int trace_add_class(unsigned class)
     return trace_event(cmd);
 }
 
+/* ADDCLASS updates the global mask even without a trace buffer. */
+static int leave_class(unsigned class, const char *name)
+{
+    if (trace_add_class(class) == -1) {
+        printf("tracelogger: FAIL enable %s: %s\n", name, strerror(errno));
+        return 1;
+    }
+    printf("tracelogger: left %s enabled\n", name);
+    return 0;
+}
+
 /* Clear a prior tracer's kcall PID/TID filter. */
 static int trace_clear_kcall_filter(void)
 {
@@ -408,6 +419,11 @@ int main(int argc, char **argv)
     struct drain *d;
     struct timespec nap = {.tv_sec = 0,
                            .tv_nsec = 20 * 1000 * 1000}; /* 20 ms */
+
+    if (argc == 2 && !strcmp(argv[1], "--leave-kcall"))
+        return leave_class(RTMUX_TRACE_KCALLEXIT, "KCALLEXIT");
+    if (argc == 2 && !strcmp(argv[1], "--leave-thread"))
+        return leave_class(RTMUX_TRACE_THREAD, "THREAD");
 
     d = calloc(1, sizeof(*d));
     if (d)
