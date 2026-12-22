@@ -9575,6 +9575,7 @@ static void test_spawn_fault_reports_sigsegv(void)
 static void test_mprotect_none_restore(void)
 {
     char *argv[] = {"syscall_testing", "--mprotect-none-restore", NULL};
+    char *fault[] = {"syscall_testing", "--fault-mprotect-none", NULL};
     pid_t pid;
     int status = 0;
     int rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
@@ -9588,6 +9589,16 @@ static void test_mprotect_none_restore(void)
     check(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "mprotect PROT_NONE restores access and contents",
           "anonymous RW page must retain its value after NONE and back to RW");
+
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, fault, NULL);
+    if (rc != EOK) {
+        test_fail("mprotect PROT_NONE fault fixture", strerror(rc));
+        return;
+    }
+    exited = wait_child_exit(pid, &status, 500);
+    check(exited && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV,
+          "mprotect PROT_NONE rejects read",
+          "a read from a PROT_NONE page must fault with SIGSEGV");
 }
 
 static void test_mprotect_readonly_rejects_write(void)

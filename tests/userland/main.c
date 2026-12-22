@@ -2258,15 +2258,21 @@ static int soak_stale_census(void)
     return soak_census_fixture(1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static int mode_mprotect_none_restore(void)
+static int mode_mprotect_none(int argc, char *argv[])
 {
+    (void) argc;
     volatile uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                                 MAP_ANON | MAP_SHARED, NOFD, 0);
     if (p == MAP_FAILED)
         _exit(41);
     p[0] = 0x9e3779b9U;
-    if (mprotect((void *) p, 4096, PROT_NONE) == -1 ||
-        mprotect((void *) p, 4096, PROT_READ | PROT_WRITE) == -1)
+    if (mprotect((void *) p, 4096, PROT_NONE) == -1)
+        _exit(40);
+    if (!strcmp(argv[1], "--fault-mprotect-none")) {
+        (void) p[0]; /* This read must fault. */
+        _exit(43);
+    }
+    if (mprotect((void *) p, 4096, PROT_READ | PROT_WRITE) == -1)
         _exit(40);
     _exit(p[0] == 0x9e3779b9U ? 0 : 42);
 }
@@ -2992,7 +2998,8 @@ static const struct mode modes[] = {
     CHILD0("--soak-critical", soak_critical),
     CHILD0("--soak-stale-census", soak_stale_census),
     CHILD3("--rt-abuse-server", rt_abuse_server),
-    CHILD0("--mprotect-none-restore", mode_mprotect_none_restore),
+    CHILDV("--mprotect-none-restore", 2, 2, mode_mprotect_none),
+    CHILDV("--fault-mprotect-none", 2, 2, mode_mprotect_none),
     CHILDV("--fault-mprotect-ro", 2, 2, mode_mprotect_ro),
     CHILDV("--mprotect-ro-readable", 2, 2, mode_mprotect_ro),
     CHILDV("--exit-code", 3, 3, mode_exit_code),
