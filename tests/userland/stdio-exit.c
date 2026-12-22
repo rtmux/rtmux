@@ -7,6 +7,12 @@
  * that exits while another thread is blocked first sees that thread blocked on
  * its request, and exits 3 if it never is.
  *
+ * The bulk case's writer is blocked only while its pipe is full. A parent that
+ * drained the pipe at once let the whole write finish between two looks at
+ * the thread, or before exit() began, which then waited for nothing. So that
+ * case's parent drains nothing until the child's main thread is in exit(),
+ * waiting for the stream the writer holds.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -151,9 +157,10 @@ static void se_drain(int fd, char *out, size_t len, size_t *total)
 /* Run one case: its exit status (-1 if it had to be killed) and what it wrote
  * to stdout, the first len - 1 bytes in out and the count in *total. Stdout
  * is drained while the child runs, so a child writing more than a pipe holds
- * is not stopped by the parent.
+ * is not stopped by the parent; in the bulk case, only once the child is in
+ * exit().
  */
-static int se_run(const char *what, char *out, size_t len, size_t *total)
+static int se_run(const char *what, char *out, size_t len, size_t *total, bool *in_exit)
 {
     int in[2], so[2], st = 0;
     posix_spawn_file_actions_t fa;
@@ -163,6 +170,7 @@ static int se_run(const char *what, char *out, size_t len, size_t *total)
 
     out[0] = '\0';
     *total = 0;
+    *in_exit = false;
     if (pipe(in) != 0)
         return -2;
     if (pipe(so) != 0) {
@@ -191,10 +199,15 @@ static int se_run(const char *what, char *out, size_t len, size_t *total)
     }
 
     /* The limit is time, not a count of naps: draining a chunk takes time too,
-     * which a loaded host stretched. Each nap ends early on output.
+     * which a loaded host stretched. Each nap ends early on output. The bulk
+     * case's wait for exit() comes out of the same limit.
      */
+    uint64_t end = test_mono_ns() + SE_EXIT_MS * 1000000ULL;
+
+    if (!strcmp(what, "bulk"))
+        *in_exit = test_child_blocked(pid, STATE_MUTEX, SE_EXIT_MS);
     rc = -1;
-    for (uint64_t end = test_mono_ns() + SE_EXIT_MS * 1000000ULL;;) {
+    for (;;) {
         struct pollfd p = {.fd = so[0], .events = POLLIN};
         pid_t w = waitpid(pid, &st, WNOHANG);
 
@@ -226,14 +239,15 @@ void test_stdio_exit(void)
 {
     char out[128], detail[200];
     size_t total;
+    bool in_exit;
     int rc;
 
-    rc = se_run("setvbuf", out, sizeof out, &total);
+    rc = se_run("setvbuf", out, sizeof out, &total, &in_exit);
     snprintf(detail, sizeof detail, "status %d, stdout \"%s\"", rc, out);
     check(rc == 0 && !strcmp(out, "stdio-exit setvbuf\n"),
           "exit() flushes stdout buffered through setvbuf", detail);
 
-    rc = se_run("held", out, sizeof out, &total);
+    rc = se_run("held", out, sizeof out, &total, &in_exit);
     snprintf(detail, sizeof detail, "status %d (-1: still running after %d ms), stdout \"%s\"",
              rc, SE_EXIT_MS, out);
     check(rc == 0, "exit() returns while another thread is blocked in fgets(stdin)",
@@ -241,13 +255,14 @@ void test_stdio_exit(void)
     check(!strcmp(out, "stdio-exit held\n"),
           "exit() flushes stdout while another thread holds stdin", detail);
 
-    rc = se_run("writer", out, sizeof out, &total);
+    rc = se_run("writer", out, sizeof out, &total, &in_exit);
     snprintf(detail, sizeof detail, "status %d, stdout \"%s\"", rc, out);
     check(rc == 0 && !strcmp(out, "stdio-exit writer\n"),
           "exit() waits for and flushes a held stream with pending output", detail);
 
-    rc = se_run("bulk", out, sizeof out, &total);
-    snprintf(detail, sizeof detail, "status %d, %zu of %d bytes", rc, total, SE_BULK);
-    check(rc == 0 && total == SE_BULK,
+    rc = se_run("bulk", out, sizeof out, &total, &in_exit);
+    snprintf(detail, sizeof detail, "status %d, %zu of %d bytes, %s", rc, total, SE_BULK,
+             in_exit ? "drained once in exit()" : "never seen waiting in exit()");
+    check(rc == 0 && total == SE_BULK && in_exit,
           "exit() waits for a thread in the middle of writing a held stream", detail);
 }
