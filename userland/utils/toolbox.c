@@ -63,6 +63,7 @@
     "imto-arm-is PID | "                                                       \
     "imto-disarmed | check-stall-arm SITE | check-snapshot | "                 \
     "check-arm-contract | alloc-status | "                                     \
+    "defer-exit | exit-status PID | "                                          \
     "fail-sched-set PID COUNT | sched-set-status | "                           \
     "sched-set-displaced MIN | stall-lock PID MS | "                           \
     "stall-lock-early PID MS | stall-lock-propagated PID MS | "                \
@@ -5197,6 +5198,44 @@ static int applet_inject(int argc, char **argv)
                : rc == 0                ? 3
                : rc == SOUL_GROW_FAILED ? 5
                                         : 4;
+    } else if (argc == 2 && !strcmp(argv[1], "defer-exit")) {
+        struct timespec start, now, delay = {.tv_nsec = 1000000L};
+
+        /* Exit only after the system thread has retired. A timeout is a fixture
+         * failure, distinct from an exit that fails to reach the second pass.
+         */
+        if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+            return 1;
+        do {
+            rc = inject_call(INJECT_OP_DEFER_EXIT, 0, 0);
+            if (rc == -ENOTSUP)
+                return 77;
+            if (rc == -EBUSY) {
+                fprintf(stderr,
+                        "inject: an earlier exit hold is still outstanding\n");
+                return 79;
+            }
+            if (rc < 0)
+                return 1;
+            if (rc == 1)
+                return 0;
+            (void) nanosleep(&delay, NULL);
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+                return 1;
+        } while ((now.tv_sec - start.tv_sec) * 1000L +
+                     (now.tv_nsec - start.tv_nsec) / 1000000L <
+                 5000);
+        fprintf(stderr, "inject: system thread retirement timed out\n");
+        return 78;
+    } else if (argc == 3 && !strcmp(argv[1], "exit-status")) {
+        uint64_t pid;
+
+        if (inject_parse_u64(argv[2], &pid) || !pid || pid > INT32_MAX)
+            return 3;
+        rc = inject_call(INJECT_OP_EXIT_STATUS, pid, 0);
+        if (rc < 0)
+            return 3;
+        return rc == 1 ? 0 : rc == 2 ? 2 : 1;
     } else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "alloc-status")) {
         /* With "consumed", also exit nonzero until an armed injection fired. */
         rc = inject_call(INJECT_OP_ALLOC_STATUS, 0, 0);

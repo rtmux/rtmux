@@ -537,6 +537,8 @@ enum inject_take_race_point {
 };
 
 #ifdef CONFIG_DEBUG_INJECT
+void inject_exit_hold(process_t *prp);
+void inject_exit_take(thread_t *thp, channel_t *chp);
 int inject_should_fail_alloc(process_t *prp,
                              soul_t *soulp); /* debug/inject.c */
 void inject_mutex_lock_stall(process_t *prp);
