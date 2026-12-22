@@ -596,7 +596,8 @@ static int timed_send_child(pid_t server, int chid)
 
     if (c < 0)
         return EXIT_FAILURE;
-    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns, NULL);
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns, NULL) == -1)
+        return EXIT_FAILURE;
     (void) msg_send(c, out, sizeof out, in, sizeof in);
     return EXIT_SUCCESS;
 }
@@ -708,13 +709,14 @@ int gauge_child(int argc, char **argv)
 }
 
 /* A server thread: answer every message at once until the channel is destroyed.
- * With held set, answer none: park the first rcvid in *held and fail it once
- * stop is raised.
+ * With held set, park the first rcvid in *held and optionally receive its
+ * UNBLOCK notification. In either mode, wait for stop before answering.
  */
 struct srv {
     int chid;
     atomic_int *held;
     atomic_int stop;
+    int unblock, unblocked;
 };
 
 static void *srv_thread(void *arg)
@@ -737,6 +739,22 @@ static void *srv_thread(void *arg)
         }
         if (sv->held) {
             atomic_store(sv->held, rcvid);
+            if (sv->unblock) {
+                struct _notification n;
+                uint64_t ns = (uint64_t) ACK_TIMEOUT_MS * 1000000;
+
+                if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE,
+                                    NULL, &ns, NULL) == -1) {
+                    sv->unblocked = -1;
+                } else {
+                    sv->unblocked = msg_receive_notification(sv->chid, &n, sizeof n,
+                                                             NULL) == 0 &&
+                                    n.code == _NOTIFICATION_CODE_UNBLOCK &&
+                                    n.value.sival_int == rcvid;
+                    if (__timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL) == -1)
+                        sv->unblocked = -1;
+                }
+            }
             while (!atomic_load(&sv->stop))
                 sleep_ms(1);
             (void) msg_error(rcvid, EINTR);
@@ -949,16 +967,18 @@ static void test_attach_churn(int fd)
 }
 
 /* A process killed while its thread waits in a timed MsgSend (reply timeout
- * armed) must free that timer, not crash or leak it.
+ * armed) must free that timer, not crash or leak it. A live CHF_UNBLOCK
+ * server must still receive the request's UNBLOCK notification during teardown.
  */
-static void test_timed_send_kill(int fd)
+static void test_timed_send_kill(int fd, int unblock)
 {
-    struct srv sv = {.chid = channel_create(0)};
+    int chid = channel_create(unblock ? RTMUX_FLG_CHF_UNBLOCK : 0);
+    struct srv sv = {.chid = chid, .unblock = unblock};
     atomic_int held = 0;
     pthread_t th;
     long timer0, process0;
     pid_t pid;
-    int status, waited = 0;
+    int status, reaped, waited = 0;
 
     if (sv.chid < 0) {
         test_fail("timed-send channel_create", strerror(errno));
@@ -978,13 +998,32 @@ static void test_timed_send_kill(int fd)
         waited += KS_POLL_MS;
     }
     check(atomic_load(&held) != 0, "timed-send child reached the server", "no message arrived");
-    if (pid > 0)
-        (void) kill(pid, SIGKILL);
-    check(pid > 0 && waitpid(pid, &status, 0) == pid, "timed-send child reaped",
-          "child was not reaped after SIGKILL");
+    if (pid > 0 && kill(pid, SIGKILL) != 0)
+        test_fail("timed-send kill", strerror(errno));
+    reaped = pid > 0 && waitpid_bounded(pid, &status) == pid;
+    check(reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "timed-send child reaped", "child was not reaped as SIGKILLed");
     atomic_store(&sv.stop, 1);
+    if (!atomic_load(&held)) {
+        (void) channel_destroy(chid);
+        chid = -1;
+    }
     (void) pthread_join(th, NULL);
-    (void) channel_destroy(sv.chid);
+    if (unblock && atomic_load(&held)) {
+        if (sv.unblocked < 0)
+            test_fail("timed-send fixture", "could not set or clear receive timeout");
+        else
+            check(sv.unblocked, "SIGKILL delivers UNBLOCK to a live server",
+                  "missing UNBLOCK notification for the blocked request");
+    }
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (!reaped && pid > 0 && waitpid_bounded(pid, &status) == pid) {
+        test_fail("timed-send child reaped", "only after the server answered");
+        reaped = 1;
+    }
+    if (!reaped)
+        return;
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.timer.used", timer0);
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.process.used", process0);
 }
@@ -1110,7 +1149,8 @@ void test_gauges(void)
     test_pipe_gauge(fd);
     test_spawn_gauge(fd);
     test_reap_races(fd);
-    test_timed_send_kill(fd);
+    test_timed_send_kill(fd, 0);
+    test_timed_send_kill(fd, 1);
     test_detach_race(fd);
     test_attach_churn(fd);
     (void) close(fd);
