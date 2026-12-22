@@ -782,6 +782,95 @@ static int reaped_clean(pid_t pid)
            WEXITSTATUS(status) == EXIT_SUCCESS;
 }
 
+static pid_t waitpid_bounded(pid_t pid, int *status)
+{
+    errno = ETIMEDOUT;
+    if (test_waitpid_ms(pid, status, ACK_TIMEOUT_MS))
+        return pid;
+    if (errno == EINTR) /* a retried poll, not why it failed */
+        errno = ETIMEDOUT;
+    return -1;
+}
+
+/* A bounded wait failed. Reap the helper before checking the process count. */
+static int reap_inject(pid_t pid)
+{
+    int status;
+
+    (void) kill(pid, SIGKILL);
+    if (waitpid_bounded(pid, &status) == pid)
+        return 1;
+    test_fail("exit-unblock cleanup", strerror(errno));
+    return 0;
+}
+
+/* CONFIG_DEBUG_INJECT holds the child's _PROC_EXIT transfer claim until the
+ * second teardown pass defers it. Reaping must finish once the claim is gone.
+ * The status query makes an ordinary (uninjected) exit fail this fixture.
+ */
+static void test_deferred_exit(int fd)
+{
+    char pidarg[16];
+    char *argv[] = {"inject", "defer-exit", NULL};
+    char *query[] = {"inject", "exit-status", pidarg, NULL};
+    pid_t pid, got = -1;
+    int status = 0, wait_error = 0;
+    long process0;
+
+    if (access("/bin/inject", X_OK) != 0) {
+        if (errno == ENOENT)
+            test_skip("exit-unblock", "needs CONFIG_DEBUG_INJECT");
+        else
+            test_fail("exit-unblock fixture", strerror(errno));
+        return;
+    }
+    process0 = gauge_stable(fd, "soul.process.used");
+    if (posix_spawn(&pid, "/bin/inject", NULL, NULL, argv, NULL) != 0) {
+        test_fail("exit-unblock fixture", "spawn inject");
+        return;
+    }
+    got = waitpid_bounded(pid, &status);
+    wait_error = errno;
+    if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        test_skip("exit-unblock", "needs SMP and SMP_MSGOPT");
+        return;
+    }
+    if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 78) {
+        test_fail("exit-unblock fixture", "system thread retirement timed out");
+    } else if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 79) {
+        test_fail("exit-unblock fixture",
+                  "an earlier exit hold is still outstanding");
+    } else {
+        check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
+              "waitpid after deferred _PROC_EXIT",
+              got == -1 ? strerror(wait_error) : "unexpected child status");
+        if (got != pid && !reap_inject(pid))
+            return;
+        if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) != EXIT_SUCCESS)
+            goto out;
+        snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
+        if (posix_spawn(&pid, "/bin/inject", NULL, NULL, query, NULL) != 0) {
+            test_fail("exit-unblock fixture", "spawn exit-status");
+            goto out;
+        }
+        got = waitpid_bounded(pid, &status);
+        if (got != pid && !reap_inject(pid))
+            return;
+        int rc = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+        if (rc < 0 || rc == 3) {
+            test_fail("exit-unblock fixture", "exit status query failed");
+        } else if (rc == 2) {
+            test_fail("exit-unblock fixture", "hold precondition not met");
+        } else {
+            check(rc == 0, "exit-unblock second pass deferred",
+                  "transfer claim did not defer teardown");
+        }
+    }
+out:
+    gauge_check(fd, "deferred _PROC_EXIT", "soul.process.used", process0);
+}
+
 /* A multi-thread client detaches and re-attaches a coid while its siblings
  * MsgSend on it, against a CHF_DISCONNECT server and a plain one. The last
  * detach of a coid sends the disconnect notice (CHF_DISCONNECT) while a sibling
@@ -1017,6 +1106,7 @@ void test_gauges(void)
         test_fail("gauges open /sys/kstats", strerror(errno));
         return;
     }
+    test_deferred_exit(fd);
     test_pipe_gauge(fd);
     test_spawn_gauge(fd);
     test_reap_races(fd);
