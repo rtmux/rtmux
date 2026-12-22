@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <sys/poll.h>
 #include <termios.h>
 #include <sys/ioserv-tty.h>
@@ -47,8 +48,9 @@ static dev_t text_devno;
 /* Terminal state for /dev/console (minimal termios support for early userland)
  */
 static struct termios text_termios;
-static pid_t text_pgrp;
-static pid_t text_sid; /* leader of the session this is the terminal of, or 0 */
+static _Atomic pid_t text_pgrp;
+/* Leader of the session this is the terminal of, or 0. */
+static _Atomic pid_t text_sid;
 static struct tty_owner text_owner; /* who may read or control it */
 
 /* A copy of the terminal state, taken under text_mutex: tcsetattr writes the
@@ -175,7 +177,8 @@ static void text_pump(void)
             pthread_mutex_unlock(&text_mutex);
             return;
         }
-        sid = text_sid; /* the session the key was typed to */
+        /* The session the key was typed to. */
+        sid = atomic_load_explicit(&text_sid, memory_order_relaxed);
         if (!sid || !(sig = text_signal_char(c))) {
             struct tty_echo output;
             ioserv_ldisc_feed(&text_input, &text_termios, (unsigned char) c,
@@ -231,7 +234,7 @@ static void *text_watcher(void *arg)
         }
         (void) pthread_cond_timedwait(&text_watch_cond, &text_mutex, &until);
         armed = ioserv_notify_armed(text_notify_lists, IOSERV_NOTIFY_INPUT, 1);
-        if (!text_sid && !armed)
+        if (!atomic_load_explicit(&text_sid, memory_order_relaxed) && !armed)
             continue;
         pthread_mutex_unlock(&text_mutex);
         text_pump();
@@ -525,12 +528,13 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         break;
 
     case DEVCTL_TTY_GET_PGRP:
-        *(pid_t *) data = text_pgrp;
+        *(pid_t *) data =
+            atomic_load_explicit(&text_pgrp, memory_order_relaxed);
         nbytes = sizeof(pid_t);
         break;
 
     case DEVCTL_TTY_GET_SID:
-        *(pid_t *) data = text_sid;
+        *(pid_t *) data = atomic_load_explicit(&text_sid, memory_order_relaxed);
         nbytes = sizeof(pid_t);
         break;
 
@@ -547,7 +551,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         if ((err = proc_jobctl_setpgrp(ROOTTASK_PID, ctp->info.pid, pgrp)) !=
             EOK)
             return err;
-        text_pgrp = pgrp;
+        atomic_store_explicit(&text_pgrp, pgrp, memory_order_relaxed);
         break;
     }
 
@@ -559,9 +563,9 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             return EPERM; /* only roottask binds the terminal */
         if (!ioserv_devctl_sent(ctp, msg, sizeof(pid_t)) || *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
-        root_mutex_lock(&text_mutex);
-        text_sid = text_pgrp = *(pid_t *) data;
-        pthread_mutex_unlock(&text_mutex);
+        atomic_store_explicit(&text_sid, *(pid_t *) data, memory_order_relaxed);
+        atomic_store_explicit(&text_pgrp, *(pid_t *) data,
+                              memory_order_relaxed);
         break;
 
     case DEVCTL_TTY_SET_OWNER:
