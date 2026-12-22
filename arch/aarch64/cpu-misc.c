@@ -221,7 +221,7 @@ void cpu_greg_load(thread_t *thp, CPU_REGISTERS *regs)
 {
     uint64_t pstate = thp->reg.pstate;
 
-    thp->reg = *regs;
+    memcpy(&thp->reg, regs, __builtin_offsetof(AARCH64_CPU_REGISTERS, fpu));
     /* NZCV only. The kernel owns the mode, DAIF and remaining bits. */
     thp->reg.pstate = (pstate & ~0xf0000000UL) | (regs->pstate & 0xf0000000UL);
 }
