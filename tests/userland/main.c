@@ -2736,6 +2736,7 @@ static const struct mode modes[] = {
     PROBE("--cap-step", "cap_step", test_cap_step),
     WINDOW("--xfer-resume", "xfer_resume", test_xfer_resume, FI_NONE),
     WINDOW("--slow-reap-kill", "kill_slow_reap", test_kill_slow_reap, FI_NONE),
+    CASE("--exit-unblock", "[exit_unblock]\n", test_exit_unblock),
     WINDOW("--exit-thread-report", "exit_thread_report", test_exit_thread_report, FI_NONE),
     WINDOW("--exit-never-dying", "exit_never_dying", test_exit_never_dying, FI_NONE),
     CHILD0("--exit-hold-child", exit_hold_child),
