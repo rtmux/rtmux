@@ -930,12 +930,13 @@ int serial_serve(const char *name, int vector, bool foreground)
         struct timespec delay = {.tv_nsec = 10000000};
         (void) nanosleep(&delay, NULL);
     }
-    if (__atomic_load_n(&ist_ready, __ATOMIC_ACQUIRE) != 1)
-        return 1;
 
     if (foreground) {
+        if (__atomic_load_n(&ist_ready, __ATOMIC_ACQUIRE) != 1)
+            return 1;
         serial_log("READY");
     } else {
+        /* Keep serving writes even if the interrupt thread failed. */
         rtmux_detach(EXIT_SUCCESS);
     }
 

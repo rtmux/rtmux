@@ -25,8 +25,9 @@ int uart_drain_rx(void);
  */
 void rxbuf_put(uint8_t c);
 
-/* Serve /dev/ser1 on a configured UART. Once the interrupt thread is ready,
- * report READY in the foreground or detach from the parent.
+/* Serve /dev/ser1 on a configured UART. Foreground drivers report READY only
+ * after the interrupt thread is ready. Background drivers still serve writes if
+ * the interrupt thread cannot start receiving.
  *
  * Return 1 on error.
  */
