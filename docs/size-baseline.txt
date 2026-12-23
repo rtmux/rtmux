@@ -1,0 +1,13 @@
+# Footprint baseline checked by `make check-size-budget`
+# (scripts/check-size-budget.py).  See "Binary Size Budget" in docs/rt-budgets.md.
+#
+# config sha256:HEX  (of .config)
+# name  max-growth-percent  text  data  bss   (bytes, from `riscv-none-elf-size`)
+#
+# Recorded from the defconfig build with riscv-none-elf-gcc (xPack GNU RISC-V
+# Embedded GCC x86_64) 15.2.0, the toolchain CI pins, and the system lld
+# that links libc.so; a linker upgrade can move libc.so, so re-baseline then.
+config sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+kernel    2  465704  18784     102184
+roottask  2  435925   5756    5295620
+libc.so   2  254100   6900      17008

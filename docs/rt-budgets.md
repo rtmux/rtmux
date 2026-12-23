@@ -5685,6 +5685,17 @@ is stale and must be updated in the same change. The block's `config-hash`
 or the baseline is refused rather than compared. A row the guest prints that
 has no block, or a block whose row is missing, fails.
 
+The gate has no percentage slack: a count above `max-count` fails, so an
+`ipc-roundtrip` that rises by even one instruction fails, well inside any 2
+percent tolerance (2 percent of 6312 is 126). A count below it fails too, until
+the baseline is lowered. `budget-count` is only the outer
+ceiling and equals `max-count` today. To re-baseline after an intended change,
+run `make check-icount-gate`, copy the printed count into the row's `max-count`
+and `p99-count` (and `budget-count` when the ceiling moves with it), add a line
+to the list above saying what the change cost, and commit both in the same
+change. A rebuilt toolchain or `.config` changes `compiler` or `config-hash`;
+refresh those from the run too.
+
 Every row of the table at the top carries a gate label, either `gated: <class
 of an rt-budget block>` or `observation-only: <why>`;
 `scripts/rt-budgets-check.py` fails a row with neither, and fails a `gated`
@@ -5860,6 +5871,32 @@ p99-count: 4402
 budget-count: 4402
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
+
+## Binary Size Budget
+
+`make check-size-budget` compares `riscv-none-elf-size` text, data and bss of
+the kernel, roottask and `libc.so` with `docs/size-baseline.txt` and fails when
+any section grows by more than its stated percentage. Sections are compared one
+by one, so growth in text is not hidden by a smaller bss. A shrink past the
+same percentage fails too, so the baseline is lowered and a later regression is
+measured from the new floor; a smaller shrink passes with a note.
+
+The baseline was taken from the defconfig build with the CI-pinned xPack GCC
+15.2.0. Two builds, the second a forced full rebuild (`make -Bj`), gave
+byte-identical sizes, so build-to-build noise is zero and the percentage only
+absorbs toolchain or configuration drift. It is 2 percent for the kernel,
+roottask and `libc.so`: about 9.3 KB of kernel text, 8.7 KB of roottask text and
+5.1 KB of `libc.so` text, which a feature-sized addition crosses and a rounding
+change does not. The gate measures the binaries in `build/` and refuses
+them when the sha256 of `.config` is not the baseline's, so a build of another
+configuration is re-baselined or rebuilt, not compared. To re-baseline after an
+intended change, run `make check-size-budget`, copy the sizes from
+`riscv-none-elf-size` into `docs/size-baseline.txt` in the same change, and
+state the reason in the commit message. When the configuration changed, the
+gate stops at the `.config` check before it compares anything: put the new
+`sha256sum .config` in the `config` line and run it again to see the sizes.
+
+The sizes are in `docs/size-baseline.txt`, the one place they are kept.
 
 ## Required Tests
 
