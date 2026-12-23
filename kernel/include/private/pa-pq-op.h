@@ -18,6 +18,11 @@
 
 struct pa_quantum; /* opaque on the roottask side */
 
+/* sizeof(struct pa_quantum), for a caller that steps through the array without
+ * the type (kernel/ext/pa.c checks it).
+ */
+#define PA_PQ_SIZE 24u
+
 /* Whether p is one of the n elements of size sz that start at base: inside the
  * array and on an element boundary. The kernel takes a quantum pointer from
  * roottask only when this holds for its quanta array.
@@ -32,6 +37,39 @@ static inline int pa_pq_in_array(uintptr_t base,
     return off < n * sz && off % sz == 0;
 }
 
+/* Whether the n elements of size sz from p lie inside the array of count
+ * elements at base: p is on an element boundary inside it and n fits in what is
+ * left after p. No sum is formed, so a huge n or p cannot wrap.
+ */
+static inline int pa_pq_range_in_array(uintptr_t base,
+                                       size_t count,
+                                       size_t sz,
+                                       uintptr_t p,
+                                       size_t n)
+{
+    size_t idx;
+
+    if (!pa_pq_in_array(base, count, sz, p))
+        return 0;
+    idx = (p - base) / sz;
+    return n <= count - idx;
+}
+
+/* The most quanta one range call covers. The kernel works a quantum at a time
+ * with interrupts off, so the cap bounds that span; a caller with more asks
+ * again for the rest.
+ */
+#define PA_PQ_RANGE_MAX 256u
+
+/* One quantum's fields a chain walk reads, in one call (PA_PQ_GET_NODE). */
+struct pa_pq_node {
+    uintptr_t next; /* u.inuse.next */
+    uint32_t qpos;  /* u.inuse.qpos */
+    int32_t run;
+    uint16_t flags;
+    uint16_t blk;
+};
+
 enum pa_pq_op_code {
     PA_PQ_GET_FLAGS,    /* result = pq->flags */
     PA_PQ_MODIFY_FLAGS, /* result = old flags; pq->flags = (old & ~clr) | set */
@@ -45,6 +83,24 @@ enum pa_pq_op_code {
     PA_PQ_GET_FAKE_PADDR, /* result = ((pa_quantum_fake *) pq)->paddr (only when
                              blk == PAQ_BLK_FAKE)
                              */
+
+    PA_PQ_GET_NODE, /* node = flags, blk, run, qpos and next of pq, as the
+                       single-field ops give them; works on a fake quantum
+                       too
+                       */
+
+    /* Range ops: pq and the n - 1 quanta after it (1 <= n <= PA_PQ_RANGE_MAX)
+     * must all be in the kernel's quanta array, else EINVAL and nothing is read
+     * or written. A fake quantum is not in the array: use the ops above.
+     */
+    PA_PQ_GET_FLAGS_RANGE,    /* buf[i] = flags of pq[i], buf a user array of n
+                                 uint16_t; EFAULT if it is not all writable
+                                 */
+    PA_PQ_MODIFY_FLAGS_RANGE, /* for each pq[i] whose flags have (flags & tmask)
+                                 == tval: flags = (flags & ~clr) | set;
+                                 result = how many matched the test and
+                                 were written
+                                 */
 };
 
 struct kcall_args_pa_pq_op {
@@ -53,6 +109,14 @@ struct kcall_args_pa_pq_op {
     uintptr_t set;    /* in: bits to set / value to write */
     uintptr_t clr;    /* in: bits to clear (MODIFY ops only) */
     uintptr_t result; /* out */
+
+    struct pa_pq_node node; /* out: GET_NODE only */
+
+    /* Range ops only; the ops above neither read nor write them. */
+    size_t n;        /* in: quanta from pq */
+    uint16_t *buf;   /* in: GET_FLAGS_RANGE destination */
+    uintptr_t tmask; /* in: MODIFY_FLAGS_RANGE: flag bits that are tested */
+    uintptr_t tval;  /* in: ... and the value they must have */
 };
 
 #endif /* _SYS_PA_PQ_OP_H */

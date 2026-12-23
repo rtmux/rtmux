@@ -4150,6 +4150,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
     if [ "$MODE" = "pte-partial" ]; then
         require_log_patterns "$log" "page-table and alias tests" \
+            '^  PASS  pa pq range[[:space:]]*$' \
             '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \
             '^  PASS  page zero disarm remains valid[[:space:]]*$' \
             '^  PASS  slow zero numeric limits[[:space:]]*$' \

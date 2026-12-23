@@ -6274,12 +6274,11 @@ Second, `--mode rcu-lookup-measure` (wall clock, `thread-join-post-store-self`,
 | object free | 23.8 us | 41.5 us |
 | join wake to notify (post-ready) | 33.7 us | not split |
 
-The instrumented destroy phases above are tens of microseconds (they omit
-work before them, such as stack release), against a create+join p50 of about
-4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall clock. The detached
-`thread-create-return-self` row costs the same as create+join (p50 4.9 ms at
-one hart), which points at thread creation and the create-side return more
-than at teardown; this split does not time those phases individually.
+The instrumented destroy phases above are tens of microseconds, against a
+create+join p50 of about 4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall
+clock. They omit the release of the thread's stack, which is not small: see
+"Where create+join time goes, by phase" below, which times it and the stack
+map, and shows that neither the destroy nor the thread create is the cost.
 Removing or batching the reap wait would change create+join by well under 1%,
 so no wait was removed.
 
@@ -6310,6 +6309,184 @@ rollback-threshold: a raw mutex figure at or above the baseline 3640 ns, or a se
 The lock windows these paths keep are in `scripts/preempt-inventory.txt`
 (`kernel/sync/wait.c`); the PI loan update bound, 512 list steps under
 `sync_pi_slock`, is derived in `docs/pi-pc-design.md` "Exit Paths".
+
+#### Where create+join time goes, by phase
+
+The tables of this subsection down to "Batching the page-quantum calls" are
+the profile before roottask read quanta in ranges; that subsection gives the
+figures after.
+
+`syscall_testing --create-phase` splits a create+join into the call that
+creates (`create`: `pthread_create` to its return) and the call that joins
+(`join`). It runs each on the default stack, which the kernel has roottask map
+and later unmap, and on a stack the caller supplies, which takes neither. The
+difference is the stack's map and unmap. One hart on the instruction clock
+(`EMU_ICOUNT=1`, QEMU 11, where `rdinstret` counts instructions; the same run
+on QEMU 8.2.2 gives exactly twice the figures in nanoseconds) and instructions
+per operation, mean of 200, three passes agreeing to within 0.01%:
+
+| Phase | Instructions | Share |
+| --- | --- | --- |
+| Stack map, roottask MAP (in `create`) | 985700 | 71.4% |
+| Stack unmap, roottask UNMAP (in `join`) | 383400 | 27.8% |
+| Everything else (create, first schedule, TLS, exit, join) | 11500 | 0.8% |
+| Create+join, default stack | 1380600 | 100% |
+
+The last row is 2.76 ms at the clock's 2 ns per instruction, the figure of the
+tables above. The remainder is a create of 6400 and a join of 5000
+instructions on the caller's stack. Throwaway `rdinstret` stamps in
+`thread_create` and `thread_specret` (not in the tree) split the kernel part
+of one create, in instructions:
+
+| Kernel phase | Instructions |
+| --- | --- |
+| System call entry to `thread_create` | 237 |
+| `thread_create` to the switch to the new thread | 1882 |
+| First schedule: switch to `thread_specret` | 711 |
+| `thread_specret` once the stack is in place | 138 |
+| TLS setup (`memset` of the TLS block and its fields) | 148 |
+| Waking the creator, and the end of `thread_specret` | 441 |
+| Stack request: checks, park, notify roottask | 1330 |
+| Roottask MAP, notice to the thread's resumption | 992952 |
+
+The first six rows add to 3600 and the rest of the 11500 is the trap in and
+out, the new thread's exit and the join. The stack rows are the default stack
+only. On a caller-supplied stack the kernel create path is under 4000
+instructions, 0.3% of the default total.
+
+A flat profile of 1500 default create+joins (QEMU 11 `hotblocks` plugin,
+boot subtracted, 1364000 instructions per operation) shows where roottask's
+MAP and UNMAP spend it. Roottask cannot read the kernel's page-quantum array,
+so each field it reads or writes is a privileged call (`PA_PQ_OP`), and it
+cannot write the kernel direct map, so zeroing is a kernel call too:
+
+| Where | Instructions | Share |
+| --- | --- | --- |
+| Trap entry and return, per `PA_PQ_OP` call (about 1660 calls) | 890000 | 65% |
+| Kernel `memset` (8-byte stores, about the stack's size in bytes) | 265000 | 19% |
+| `kext_pa_pq_op` itself | 89000 | 7% |
+| Roottask user code | 43000 | 3% |
+
+The same pair on a bare region, from `--create-phase` (instructions per
+call, one store to the top page between them at 17):
+
+| Region | MAP | UNMAP |
+| --- | --- | --- |
+| 4 KiB | 194790 | 129860 |
+| 16 KiB | 213371 | 135887 |
+| 64 KiB | 287711 | 159780 |
+| 256 KiB | 585796 | 255411 |
+| 1 MiB | 1780686 | 638854 |
+
+A MAP is about 189000 plus 6200 per page, an UNMAP about 128000 plus 2000 per
+page. A stack of 512 KiB and a guard page is 129 pages: 990000 and 385000, as
+measured. The per-call part is a quarter of the pair and the per-page part
+three quarters.
+
+The same split on the wall clock, mean of three passes on a host running other
+work, so the nanoseconds move from run to run:
+
+| Harts | Default create | Default join | Caller's stack create | Caller's stack join |
+| --- | --- | --- | --- | --- |
+| 1 | 2.88 ms | 1.33 ms | 25 us | 14 us |
+| 4 | 4.95 ms | 2.43 ms | 43 to 79 us | 17 to 31 us |
+
+Each nanosecond figure holds one clock read (2 us on the instruction clock). `rcu-lookup-measure`
+on the same host reads p50 3.62 ms (1 hart) and 7.11 ms (4 harts) for
+`thread-create-join-self`, 3.58 ms and 6.96 ms for `thread-create-return-self`,
+and 1.15 ms and 2.26 ms for `thread-join-post-store-self`: the join row is the
+stack's unmap, not the destroy. At four harts every phase is slower on the wall
+clock, and the stack map is still 98% of a create.
+
+The dominant phase is therefore roottask's MAP of the thread's stack, 71% of a
+create+join, and with its UNMAP 99%. Thread creation proper (kernel
+`thread_create`, TLS, first schedule) is about 3600 instructions. This is not a
+QEMU or host artefact: the instruction clock counts guest instructions, the
+count differs between QEMU 8.2.2 and 11 (8.2.2 reads about twice per
+instruction, see the config line below), and no idle time is in it (the
+instruction and nanosecond figures differ by exactly the clock's factor of
+two). The milliseconds are scaled by the translator's speed, which is slower on
+trap-heavy code than silicon would be, but the 1660 privileged calls and the
+512 KiB of zeroing are the guest's own work. Earlier text here that put the
+cost in creation as opposed to teardown was half right: the thread's own create
+and destroy are each under 1%, and the stack's map (create side) and unmap
+(join side) are the cost.
+
+#### Batching the page-quantum calls
+
+Roottask cannot read the kernel's page-quantum array, and the profile above
+shows what that cost: about 1660 `PA_PQ_OP` calls per create+join, one for
+each field it read or wrote, six or more for every page of a map and four for
+every page of an unmap, plus a pass down the object's chain for each of the
+phases of a map. Three changes cut them, none of which gives roottask more of
+the array than it had:
+
+- Two range ops of `PA_PQ_OP`, `PA_PQ_GET_FLAGS_RANGE` (the flags of up to 256
+  consecutive quanta into a roottask array) and `PA_PQ_MODIFY_FLAGS_RANGE` (on
+  each of up to 256 quanta whose flags match a test, one read-modify-write of
+  the flags, with the count changed in the result). A map or an unmap reads a
+  window of flags once, decides from it as the single reads did, and marks each
+  stretch of pages it passes with one call.
+- `PA_PQ_GET_NODE`, which gives flags, `blk`, `run`, `qpos` and `next` of one
+  quantum in one call. A walk of an object's chain (insert, walk, delete)
+  asked for three to six of them for each node.
+- The one-quantum ops are unchanged, and roottask goes back to them when a
+  range is refused, which is what a fake quantum (one in roottask's own heap)
+  gets.
+
+The range ops take only quanta of the kernel's array, checked as a whole
+before the first is read or written: a count of 0 or above
+`PA_PQ_RANGE_MAX`, a start that is not on a quantum boundary of the array, and
+a run that ends past its end (no sum of start and count is formed, so a huge
+count cannot wrap) fail with `EINVAL` and change nothing. The destination of a
+read is checked as a user slice (`EFAULT`, with nothing written, when its first
+or last byte is not writable). A range call is a fixed cost of about 1570
+instructions (trap entry and exit, dispatch) and at most about 18 for each
+further quantum, measured with `rdinstret` around the call on one hart of
+QEMU 8.2.2, whose count is about twice QEMU 11's: 1572 for one quantum of a
+modify, 6162 for a modify of 256, the cap, and 5776 for a read of 256. The
+built loop is about 10 instructions a quantum. With interrupts off that is
+at most about 6200 instructions for either op. It is an instruction count on an emulator, not a time on
+hardware, so no claim is made against the 100 us budget; a longer run is
+several calls.
+
+The same one-hart instruction-clock run, QEMU 11, mean of 200, three passes
+agreeing to 0.02%, before and after (instructions per operation):
+
+| Phase | Before | After |
+| --- | --- | --- |
+| Stack map, roottask MAP (in `create`) | 985700 | 331400 |
+| Stack unmap, roottask UNMAP (in `join`) | 383400 | 87800 |
+| Everything else (create, first schedule, TLS, exit, join) | 12500 | 12500 |
+| Create+join, default stack | 1381600 | 431700 |
+
+The before column is a second run of the tree of the first table, which has
+1380600 and 11500 elsewhere: 1000 apart in 1.4 million.
+
+| Region | MAP before | MAP after | UNMAP before | UNMAP after |
+| --- | --- | --- | --- | --- |
+| 4 KiB | 194909 | 105133 | 129826 | 73197 |
+| 16 KiB | 213564 | 110506 | 135860 | 73616 |
+| 64 KiB | 287895 | 131348 | 159733 | 74924 |
+| 256 KiB | 585909 | 216103 | 255403 | 80453 |
+| 1 MiB | 1780578 | 556367 | 638837 | 102155 |
+
+A MAP is now about 103000 plus 1770 per page (6220 before), an UNMAP about
+73000 plus 114 per page (1996 before). What is left of the per-page cost of a
+map is the kernel's zeroing of the page, and the fixed part is the rest of the
+privileged calls of a map and an unmap (the allocation, the chain, the
+page-table work), not touched here. The caller's-stack rows (6447 and 6008) did
+not move, as they take neither path.
+
+```perf-evidence
+claim: roottask reads and marks the quanta of a map or unmap a range at a time, and walks an object's chain a node at a call
+metric: instructions per operation of syscall_testing --create-phase: pthread_create plus pthread_join on the default stack, and mmap plus munmap by size
+command: EMU_ICOUNT=1 CPUS=1 scripts/emu.sh, log in and run syscall_testing --create-phase (interactive, no automated mode), tree before and after the change
+config: RV64 QEMU 11 virt, 1 hart, 256 MiB, single-thread TCG icount shift=1 sleep=off, bundled OpenSBI, defconfig, xPack GCC; on QEMU 8.2.2, where rdinstret counts differently, create+join is 864000 after and 2765000 before
+baseline: create+join 1381600, region MAP 189000 + 6220 per page, UNMAP 128000 + 1996 per page
+result: create+join 431700 (3.2 times fewer), region MAP 103000 + 1770 per page, UNMAP 73000 + 114 per page
+rollback-threshold: a create+join above 700000 instructions, or a per-page UNMAP above 1000, on the same run withdraws the claim
+```
 
 ### Timer vector scan on thread exit
 

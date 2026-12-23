@@ -1285,6 +1285,56 @@ void kext_pa_init(void *data)
     kext_status(NULL, 0);
 }
 
+_Static_assert(sizeof(struct pa_quantum) == PA_PQ_SIZE,
+               "PA_PQ_SIZE disagrees with struct pa_quantum");
+
+/* The range ops of kext_pa_pq_op: flags of up to PA_PQ_RANGE_MAX consecutive
+ * quanta of the kernel's array, read into a user array or changed in place. The
+ * whole range is checked before the first quantum is touched, and the one user
+ * write is the last step, so a refused call has changed nothing.
+ */
+static void pa_pq_range_op(struct kcall_args_pa_pq_op *kap,
+                           thread_t *act,
+                           unsigned op,
+                           struct pa_quantum *pq)
+{
+    size_t n = kap->n;
+    uint16_t tmp[PA_PQ_RANGE_MAX];
+    size_t i;
+
+    kap->result = 0;
+    if (n == 0 || n > PA_PQ_RANGE_MAX ||
+        !pa_pq_range_in_array((uintptr_t) quanta_base, quanta_count,
+                              sizeof(*pq), (uintptr_t) pq, n)) {
+        SETKSTATUS(act, EINVAL);
+        return;
+    }
+
+    if (op == PA_PQ_GET_FLAGS_RANGE) {
+        for (i = 0; i < n; i++)
+            tmp[i] = pq[i].flags;
+        if (user_slice_put(act, kap->buf, tmp, n * sizeof(tmp[0])) != EOK) {
+            SETKSTATUS(act, EFAULT);
+            return;
+        }
+    } else {
+        uint16_t set = (uint16_t) kap->set, clr = (uint16_t) kap->clr;
+        uint16_t tmask = (uint16_t) kap->tmask, tval = (uint16_t) kap->tval;
+        size_t changed = 0;
+
+        for (i = 0; i < n; i++) {
+            uint16_t old = pq[i].flags;
+
+            if ((old & tmask) != tval)
+                continue;
+            pq[i].flags = (uint16_t) ((old & ~clr) | set);
+            changed++;
+        }
+        kap->result = changed;
+    }
+    SETKSTATUS(act, EOK);
+}
+
 /* Get or set one pa_quantum field for roottask, which cannot read the kernel
  * heap.
  *
@@ -1301,7 +1351,12 @@ void kext_pa_pq_op(void *data)
     struct pa_quantum_fake copy;
     uintptr_t result = 0;
     size_t field = 0, field_len = 0; /* the member a set op wrote */
+    unsigned op = kap->op;           /* roottask memory: read once */
 
+    if (op == PA_PQ_GET_FLAGS_RANGE || op == PA_PQ_MODIFY_FLAGS_RANGE) {
+        pa_pq_range_op(kap, act, op, pq);
+        return;
+    }
     if (!pq) {
         kap->result = 0;
         SETKSTATUS(act, EINVAL);
@@ -1309,8 +1364,7 @@ void kext_pa_pq_op(void *data)
     }
     if (!pa_pq_in_array((uintptr_t) quanta_base, quanta_count, sizeof(*pq),
                         (uintptr_t) pq)) {
-        size_t len =
-            kap->op == PA_PQ_GET_FAKE_PADDR ? sizeof(copy) : sizeof(copy.q);
+        size_t len = op == PA_PQ_GET_FAKE_PADDR ? sizeof(copy) : sizeof(copy.q);
 
         if (user_slice_get(act, &copy, pq, len) != EOK) {
             kap->result = 0;
@@ -1321,7 +1375,7 @@ void kext_pa_pq_op(void *data)
         pq = &copy.q;
     }
 
-    switch (kap->op) {
+    switch (op) {
     case PA_PQ_GET_FLAGS:
         result = pq->flags;
         break;
@@ -1359,6 +1413,13 @@ void kext_pa_pq_op(void *data)
         pq->u.inuse.next = (struct pa_quantum *) kap->set;
         field = offsetof(struct pa_quantum, u.inuse.next);
         field_len = sizeof(pq->u.inuse.next);
+        break;
+    case PA_PQ_GET_NODE:
+        kap->node.next = (uintptr_t) pq->u.inuse.next;
+        kap->node.qpos = pq->u.inuse.qpos;
+        kap->node.run = pq->run;
+        kap->node.flags = pq->flags;
+        kap->node.blk = pq->blk;
         break;
     case PA_PQ_GET_FAKE_PADDR:
         if (pq->blk == PAQ_BLK_FAKE) {

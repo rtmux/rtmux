@@ -75,6 +75,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
     struct pa_quantum *pq;
     struct pa_quantum *next;
     struct pa_quantum *tmp;
+    struct pa_pq_node nd; /* the fields of pq as the walk reaches it */
     unsigned qstart;
     unsigned qend;
     unsigned this_end;
@@ -102,7 +103,8 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
     while (pq) {
         struct pa_quantum *advance_pq; /* default: pq for next iter */
 
-        if (!(pa_pq_flags(pq) & PAQ_FLAG_INUSE)) {
+        pa_pq_node(pq, &nd);
+        if (!(nd.flags & PAQ_FLAG_INUSE)) {
             log_stale_pmem(obp, pq, "del_end");
 
             /* U-mode-roottask regression: under the new
@@ -115,10 +117,10 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
              */
             break;
         }
-        run_start = pa_pq_inuse_qpos(pq);
+        run_start = nd.qpos;
         if (run_start >= qend)
             break;
-        run_end = run_start + (unsigned) pa_pq_run(pq);
+        run_end = run_start + (unsigned) nd.run;
         this_start = max_uint(run_start, qstart);
         this_end = min_uint(run_end, qend);
 
@@ -129,17 +131,17 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
         advance_pq = pq;
 
         if (this_start < this_end) {
-            next = pa_pq_inuse_next(pq);
+            next = (struct pa_quantum *) nd.next;
             skip = this_start - run_start;
             num = this_end - this_start;
-            if (pa_pq_blk(pq) == PAQ_BLK_FAKE) {
+            if (nd.blk == PAQ_BLK_FAKE) {
                 /* A kept tail is rebuilt with pa_alloc_fake(), which resets
                  * flags to INUSE|COLOUR_NONE. Carry the original RDB/MODIFIED
                  * state forward so a later free of the tail still releases its
                  * RDB reservation and syncs modified pages.
                  */
                 unsigned fake_flags =
-                    pa_pq_flags(pq) & (PAQ_FLAG_RDB | PAQ_FLAG_MODIFIED);
+                    nd.flags & (PAQ_FLAG_RDB | PAQ_FLAG_MODIFIED);
                 paddr =
                     pa_quantum_to_paddr(pq) + (paddr_t) NQUANTUM_TO_LEN(skip);
                 off = PADDR_TO_SYNC_OFF(paddr);
@@ -199,10 +201,13 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     pa_pq_set_run(pq, (int) skip);
                 }
             } else {
+                struct pa_pq_win w;
+
                 tmp = pq + skip;
                 paddr = pa_quantum_to_paddr(tmp);
+                pa_pq_win_init(&w, tmp, num);
                 for (i = 0; i < num; ++i, ++tmp) {
-                    if (pa_pq_flags(tmp) & PAQ_FLAG_HAS_SYNC) {
+                    if (pa_pq_win_flags(&w, i) & PAQ_FLAG_HAS_SYNC) {
                         pa_pq_and_not_flags(tmp, PAQ_FLAG_HAS_SYNC);
                         off = PADDR_TO_SYNC_OFF(paddr);
                         memobj_destroyed(PADDR_TO_SYNC_OBJ(paddr), off,
@@ -281,6 +286,8 @@ static int pq_insert(path_object_t *obp,
     struct pa_quantum *ins;     /* current insertion point */
     struct pa_quantum *prev;    /* used inside the run-chain build below */
     struct pa_quantum *new;
+    struct pa_pq_node ins_nd = {0}; /* the fields of ins */
+    struct pa_pq_node nd;           /* the fields of the new run's quantum */
     unsigned hole_start;
     unsigned hole_end;
     unsigned this_start;
@@ -304,8 +311,9 @@ static int pq_insert(path_object_t *obp,
     for (;;) {
         ins = (prev_pq) ? pa_pq_inuse_next(prev_pq) : obp->mem.mm.pmem;
         if (ins) {
-            CRASHCHECK(!(pa_pq_flags(ins) & PAQ_FLAG_INUSE));
-            hole_end = pa_pq_inuse_qpos(ins);
+            pa_pq_node(ins, &ins_nd);
+            CRASHCHECK(!(ins_nd.flags & PAQ_FLAG_INUSE));
+            hole_end = ins_nd.qpos;
         } else {
             hole_end = ~0U;
         }
@@ -316,13 +324,16 @@ static int pq_insert(path_object_t *obp,
             new = func(obp, this_end - this_start, d);
             if (!new)
                 return ENOMEM;
-            CRASHCHECK(!(pa_pq_flags(new) & PAQ_FLAG_INUSE));
+            pa_pq_node(new, &nd);
+            CRASHCHECK(!(nd.flags & PAQ_FLAG_INUSE));
             chain_link_after(obp, prev_pq, new);
             do {
                 pa_pq_set_inuse_qpos(new, this_start);
-                this_start += (unsigned) pa_pq_run(new);
+                this_start += (unsigned) nd.run;
                 prev = new;
-                new = pa_pq_inuse_next(new);
+                new = (struct pa_quantum *) nd.next;
+                if (new)
+                    pa_pq_node(new, &nd);
             } while (new);
             pa_pq_set_inuse_next(prev, ins);
             /* prev is now the last quantum in the inserted run. */
@@ -331,7 +342,7 @@ static int pq_insert(path_object_t *obp,
         if (hole_end >= add_end)
             return EOK;
         CRASHCHECK(!ins);
-        hole_start = hole_end + (unsigned) pa_pq_run(ins);
+        hole_start = hole_end + (unsigned) ins_nd.run;
         prev_pq = ins; /* advance past the run we just stepped over */
     }
 }
@@ -447,6 +458,7 @@ int memobj_pmem_walk(
     void *d)
 {
     struct pa_quantum *pq;
+    struct pa_pq_node nd; /* the fields of pq, read in one call */
     size_t qpos;
     size_t qnext;
     size_t qstart;
@@ -485,7 +497,8 @@ int memobj_pmem_walk(
             }
             break;
         }
-        if (!(pa_pq_flags(pq) & PAQ_FLAG_INUSE)) {
+        pa_pq_node(pq, &nd);
+        if (!(nd.flags & PAQ_FLAG_INUSE)) {
             log_stale_pmem(obp, pq, "walk");
 
             /* Stale chain entry: another path (pq_insert / privatize_pages /
@@ -505,8 +518,8 @@ int memobj_pmem_walk(
             }
             break;
         }
-        CRASHCHECK(pa_pq_run(pq) <= 0);
-        qnext = pa_pq_inuse_qpos(pq);
+        CRASHCHECK(nd.run <= 0);
+        qnext = nd.qpos;
         if ((flags & MPW_HOLES) && (qnext > qpos) && (qnext > qstart)) {
             start = max(qpos, qstart);
             end = min(qend, qnext - 1);
@@ -517,11 +530,11 @@ int memobj_pmem_walk(
         if (qnext > qend)
             break;
         qpos = qnext;
-        qnext += (unsigned) pa_pq_run(pq);
+        qnext += (unsigned) nd.run;
         if (qnext > qstart) {
             end = min(qend, qnext - 1);
             r = EOK;
-            if (pa_pq_blk(pq) != PAQ_BLK_FAKE) {
+            if (nd.blk != PAQ_BLK_FAKE) {
                 if (flags & MPW_SYSRAM) {
                     start = max(qpos, qstart);
                     r = func(obp, NQUANTUM_TO_LEN(start), pq + (start - qpos),
