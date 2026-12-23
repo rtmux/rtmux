@@ -256,6 +256,7 @@ static int exec_install(struct loader_context *lcp,
                    lcp->ctx.grant_caps);
     if (rc == EOK) {
         proc_slot_new_image(pid);
+        as_stack_cache_forget(pid);
         exec_adopt_address_space(pid, shell);
 
         /* What the old image told terminal servers about SIGTTIN and SIGTTOU is

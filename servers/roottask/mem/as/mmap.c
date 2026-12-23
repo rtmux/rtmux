@@ -502,19 +502,20 @@ static int maps_phys_direct(const path_object_t *obp, unsigned flags)
  *   sizep           : OUT — receives the mapped size
  * Return value: EOK on success, or an errno on failure.
  */
-int as_mmap(pid_t pid,
-            process_t *prp,
-            uintptr_t vaddr_requested,
-            size_t size_requested,
-            int prot,
-            int flags,
-            path_object_t *obp,
-            uint64_t boff,
-            size_t alignval,
-            size_t preload,
-            int fd,
-            void **vaddrp,
-            size_t *sizep)
+static int as_mmap_map(pid_t pid,
+                       process_t *prp,
+                       uintptr_t vaddr_requested,
+                       size_t size_requested,
+                       int prot,
+                       int flags,
+                       path_object_t *obp,
+                       uint64_t boff,
+                       size_t alignval,
+                       size_t preload,
+                       int fd,
+                       void **vaddrp,
+                       size_t *sizep,
+                       bool *limitedp)
 {
     uintptr_t vaddr;
     size_t size;
@@ -876,6 +877,7 @@ int as_mmap(pid_t pid,
             if (ms_repl.first)
                 map_coalese(&ms_repl);
             r = ENOMEM;
+            *limitedp = true;
             goto fail1;
         }
     }
@@ -1146,6 +1148,40 @@ fail0:
          * range MAP_FIXED had already replaced; it holds no file data.
          */
         (void) as_munmap(pid, prp, (uintptr_t) tail_vaddr, tail_size, 0);
+    }
+    return r;
+}
+
+/* as_mmap_map, and when it is refused by RLIMIT_AS or RLIMIT_DATA in a process
+ * that keeps thread stacks for reuse (stkcache.c), give those back and try once
+ * more: they are the only memory roottask holds for a process that the process
+ * is not using. Other failures are not retried. The caller holds the
+ * address-space write lock, as for any mapping.
+ */
+int as_mmap(pid_t pid,
+            process_t *prp,
+            uintptr_t vaddr_requested,
+            size_t size_requested,
+            int prot,
+            int flags,
+            path_object_t *obp,
+            uint64_t boff,
+            size_t alignval,
+            size_t preload,
+            int fd,
+            void **vaddrp,
+            size_t *sizep)
+{
+    bool limited = false;
+    int r =
+        as_mmap_map(pid, prp, vaddr_requested, size_requested, prot, flags, obp,
+                    boff, alignval, preload, fd, vaddrp, sizep, &limited);
+
+    if (limited && pid != 0 && as_stack_cache_held(pid)) {
+        as_stack_cache_purge(pid, prp);
+        r = as_mmap_map(pid, prp, vaddr_requested, size_requested, prot, flags,
+                        obp, boff, alignval, preload, fd, vaddrp, sizep,
+                        &limited);
     }
     return r;
 }

@@ -114,6 +114,7 @@ void as_mdestroy_pid(pid_t pid)
     root_process_t *tmp = root_proc(pid);
     path_object_t *anon = tmp->anon;
 
+    as_stack_cache_forget(pid);
     if (as_first_mapped(tmp)) {
         struct map_set ms;
 

@@ -48,6 +48,16 @@ enum root_cleanup {
 
 #include "mm-map-head.h"
 
+/* The most default-size thread stacks one process keeps cached: two cover a
+ * create+join loop and a pair of workers, and bound the memory a process holds
+ * for them to two stacks (2 x (512 KiB + guard page)). The cache is a pool of
+ * ROOT_STACK_CACHE_PROCS records, not a field of every slot below: roottask's
+ * image is carved from the kernel heap, and 4096 slots of cache would cost it
+ * 192 KiB.
+ */
+#define ROOT_STACK_CACHE_MAX 2
+#define ROOT_STACK_CACHE_PROCS 64
+
 /* root_process_t
  *
  * Roottask-side per-process state. Fields here used to live in

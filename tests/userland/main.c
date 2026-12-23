@@ -77,6 +77,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(gauges),
     TEST_SUITE_NAMED("kill-busy", kill_busy),
     TEST_SUITE_NAMED("yield-steal", yield_steal),
+    TEST_SUITE_NAMED("stack-cache", stack_cache),
     TEST_SUITE_NAMED("tty-owner", tty_owner),
 #undef TEST_SUITE_NAMED
 #undef TEST_SUITE
@@ -2773,6 +2774,9 @@ static const struct mode modes[] = {
     CASE("--cputime", "[cputime]\n", test_cputime),
     CASE("--sync-path-cost", NULL, sync_path_cost),
     CASE("--create-phase", NULL, create_phase),
+    CASE("--stack-cache", "[stack_cache]\n", test_stack_cache),
+    CHILD0("--stack-cache-child", stack_cache_child),
+    CHILD0("--stack-cache-exit-child", stack_cache_exit_child),
     CHILDV("--named-sem-timedwait", 3, 3, mode_named_sem_timedwait),
     CASE("--mutex-owner-death", NULL, test_mutex_owner_death),
     WINDOW("--mutex-waiting-republish", "mutex_waiting_republish", mutex_waiting_republish,
