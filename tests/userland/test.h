@@ -543,6 +543,8 @@ int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
 int capgate_child_keydata(void);
 int capgate_child_pa_sizes(void);
+int capgate_child_pa_pq_range(void);
+void test_pa_pq_range(void);
 int capgate_child_query_buffer(void);
 void test_query_object_buffer(bool require_private);
 int capgate_child_debug_attach(const char *target_arg);

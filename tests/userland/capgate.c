@@ -1046,6 +1046,310 @@ static void test_pa_sizes_flags(void)
     }
 }
 
+/* PA_PQ_OP range ops, run by a child that fault injection gives the physical
+ * memory capability. The child allocates a contiguous run of quanta, so it has
+ * quanta of the kernel's array to name, and uses the run for every case.
+ */
+#include "../../kernel/include/private/pa-pq-op.h"
+
+/* These private ABIs mirror roottask's pa_alloc and pa_free calls. */
+struct pa_alloc_test_args {
+    uint64_t size, resv_size, align;
+    unsigned color, flags, status;
+    void *restriction;
+    void *alloc;
+    unsigned state, retries, quantum_flags_or;
+};
+_Static_assert(offsetof(struct pa_alloc_test_args, alloc) == 48 &&
+                   sizeof(struct pa_alloc_test_args) == 72,
+               "physical allocation call ABI layout changed");
+/* The restriction list the allocator walks (the kernel takes it from the
+ * caller): one entry that holds all memory.
+ */
+struct pa_restrict_test {
+    void *next, *checker;
+    uint64_t start, end;
+};
+struct pa_free_test_args {
+    void *paq;
+    size_t num;
+    uint64_t resv_size;
+};
+
+/* A flag no mapping reads on a page nobody maps (PAQ_FLAG_HAS_INSTRS), and the
+ * contiguous-run allocation flag (PAA_FLAG_CONTIG).
+ */
+#define PQT_SIZE PA_PQ_SIZE
+#define PQT_FLAG 0x0800u
+#define PQT_FLAG_ALT 0x0400u
+#define PQT_CONTIG 0x01u
+#define PQT_NONE_COLOUR 0x0fu
+
+static int pqt_err(long rc)
+{
+    return (int) (rc < 0 ? -rc : rc);
+}
+
+static long pqt_range(void *pq,
+                      unsigned op,
+                      size_t n,
+                      void *buf,
+                      unsigned set,
+                      unsigned clr,
+                      unsigned tmask,
+                      unsigned tval,
+                      uintptr_t *result)
+{
+    struct kcall_args_pa_pq_op k;
+    long rc;
+
+    memset(&k, 0, sizeof k);
+    k.pq = (struct pa_quantum *) pq;
+    k.op = op;
+    k.set = set;
+    k.clr = clr;
+    k.n = n;
+    k.buf = buf;
+    k.tmask = tmask;
+    k.tval = tval;
+    rc = syscall_priv(__KSYS_PRIV_PA_PQ_OP, &k);
+    if (result)
+        *result = k.result;
+    return pqt_err(rc);
+}
+
+/* The flags of quantum i of the run, by the single-quantum op. */
+static unsigned pqt_flags(char *pq, size_t i)
+{
+    struct kcall_args_pa_pq_op k;
+
+    memset(&k, 0, sizeof k);
+    k.pq = (struct pa_quantum *) (pq + i * PQT_SIZE);
+    k.op = PA_PQ_GET_FLAGS;
+    return syscall_priv(__KSYS_PRIV_PA_PQ_OP, &k) == 0 ? (unsigned) k.result
+                                                       : ~0u;
+}
+
+int capgate_child_pa_pq_range(void)
+{
+    enum { N = PA_PQ_RANGE_MAX };
+    struct pa_alloc_test_args a;
+    struct pa_restrict_test all = {NULL, NULL, 0, ~(uint64_t) 0};
+    struct pa_free_test_args f;
+    uint16_t got[N + 1];
+    unsigned before[N], i;
+    uintptr_t res;
+    char pidarg[16];
+    char *pq, *map, *edge;
+    int ret = EXIT_FAILURE;
+    long rc;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-cap", pidarg, "pa") != 0)
+        return 2;
+
+    memset(&a, 0, sizeof a);
+    a.size = (uint64_t) N * (uint64_t) getpagesize();
+    a.color = PQT_NONE_COLOUR;
+    a.flags = PQT_CONTIG;
+    a.restriction = &all;
+    if (syscall_priv(__KSYS_PRIV_PA_ALLOC_FULL, &a) != 0 || !a.alloc)
+        return 3;
+    pq = a.alloc;
+
+    /* A read of the whole run is what the single reads give, one by one. */
+    memset(got, 0xa5, sizeof got);
+    if (pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, N, got, 0, 0, 0, 0, NULL) != 0) {
+        ret = 4;
+        goto out;
+    }
+    for (i = 0; i < N; i++) {
+        before[i] = pqt_flags(pq, i);
+        if (got[i] != before[i]) {
+            ret = 5;
+            goto out;
+        }
+    }
+    if (got[N] != 0xa5a5) { /* one past the count is not written */
+        ret = 6;
+        goto out;
+    }
+
+    /* A change of all of it, the test matching all, and the count it reports. */
+    if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, N, NULL, PQT_FLAG, 0, 0, 0,
+                  &res) != 0 ||
+        res != N) {
+        ret = 7;
+        goto out;
+    }
+    for (i = 0; i < N; i++)
+        if (pqt_flags(pq, i) != (before[i] | PQT_FLAG)) {
+            ret = 8;
+            goto out;
+        }
+
+    /* A test that holds for one quantum changes that one. Clear the flag on
+     * quantum 5 and 9, then ask for the quanta that lack it, to set the other.
+     */
+    for (i = 5; i <= 9; i += 4)
+        if (pqt_range(pq + i * PQT_SIZE, PA_PQ_MODIFY_FLAGS_RANGE, 1, NULL, 0,
+                      PQT_FLAG, 0, 0, NULL) != 0) {
+            ret = 9;
+            goto out;
+        }
+    if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, 16, NULL, PQT_FLAG_ALT, 0,
+                  PQT_FLAG, 0, &res) != 0 ||
+        res != 2 || !(pqt_flags(pq, 5) & PQT_FLAG_ALT) ||
+        !(pqt_flags(pq, 9) & PQT_FLAG_ALT) || (pqt_flags(pq, 6) & PQT_FLAG_ALT)) {
+        ret = 10;
+        goto out;
+    }
+
+    /* Restore, and put the run in the state the refusals below must leave. */
+    if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, N, NULL, 0,
+                  PQT_FLAG | PQT_FLAG_ALT, 0, 0, NULL) != 0) {
+        ret = 11;
+        goto out;
+    }
+    for (i = 0; i < N; i++)
+        if (pqt_flags(pq, i) != (before[i] & ~(PQT_FLAG | PQT_FLAG_ALT))) {
+            ret = 12;
+            goto out;
+        }
+    for (i = 0; i < N; i++)
+        before[i] = pqt_flags(pq, i);
+
+    /* Refusals: EINVAL, and not one flag changed. A count of 0, over the cap,
+     * or so large that the start plus the count wraps; a start that is no
+     * quantum of the array (NULL, mid-quantum, a user address, which only the
+     * single-quantum ops take as a fake quantum, one far from the array).
+     */
+    {
+        static const size_t counts[] = {0, N + 1, (size_t) -1, (size_t) 1 << 62,
+                                        ((size_t) 1 << 63) + 1};
+        char stack_quantum[64];
+        void *starts[] = {NULL, pq + 1, pq + PQT_SIZE / 2, stack_quantum,
+                          (void *) ~(uintptr_t) 0,
+                          (void *) ((uintptr_t) pq ^ ((uintptr_t) 1 << 40))};
+        unsigned c, st;
+
+        for (c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+            if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, counts[c], NULL,
+                          PQT_FLAG, 0, 0, 0, &res) != EINVAL || res != 0 ||
+                pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, counts[c], got, 0, 0, 0,
+                          0, NULL) != EINVAL) {
+                ret = 13;
+                goto out;
+            }
+        }
+        for (st = 0; st < sizeof starts / sizeof starts[0]; st++) {
+            memset(got, 0xa5, sizeof got);
+            if (pqt_range(starts[st], PA_PQ_MODIFY_FLAGS_RANGE, 4, NULL,
+                          PQT_FLAG, 0, 0, 0, &res) != EINVAL || res != 0 ||
+                pqt_range(starts[st], PA_PQ_GET_FLAGS_RANGE, 4, got, 0, 0, 0,
+                          0, NULL) != EINVAL || got[0] != 0xa5a5) {
+                ret = 14;
+                goto out;
+            }
+        }
+    }
+
+    /* An unwritable destination is EFAULT before anything is written: NULL, an
+     * address of the kernel, and a buffer whose end crosses into an unmapped
+     * page.
+     */
+    map = mmap(NULL, 2 * (size_t) getpagesize(), PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) {
+        ret = 15;
+        goto out;
+    }
+    if (munmap(map + getpagesize(), (size_t) getpagesize()) != 0) {
+        ret = 15;
+        goto out;
+    }
+    edge = map + getpagesize() - 2; /* room for one uint16_t, not four */
+    memset(edge, 0x5a, 2);
+    if (pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, 4, NULL, 0, 0, 0, 0, NULL) !=
+            EFAULT ||
+        pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, 4, (void *) ~(uintptr_t) 0, 0, 0,
+                  0, 0, NULL) != EFAULT ||
+        pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, 4, (void *) ((uintptr_t) 1 << 63),
+                  0, 0, 0, 0, NULL) != EFAULT ||
+        pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, 4, edge, 0, 0, 0, 0, NULL) !=
+            EFAULT ||
+        (unsigned char) edge[0] != 0x5a || (unsigned char) edge[1] != 0x5a) {
+        ret = 16;
+        munmap(map, (size_t) getpagesize());
+        goto out;
+    }
+    /* The same buffer takes the one flag that fits. */
+    rc = pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, 1, edge, 0, 0, 0, 0, NULL);
+    memcpy(got, edge, 2);
+    munmap(map, (size_t) getpagesize());
+    if (rc != 0 || got[0] != before[0]) {
+        ret = 17;
+        goto out;
+    }
+
+    /* The refusals changed nothing. */
+    for (i = 0; i < N; i++)
+        if (pqt_flags(pq, i) != before[i]) {
+            ret = 18;
+            goto out;
+        }
+
+    /* An unknown op is refused. */
+    if (pqt_range(pq, 0x7fff, 1, NULL, 0, 0, 0, 0, NULL) != EINVAL) {
+        ret = 19;
+        goto out;
+    }
+    ret = EXIT_SUCCESS;
+out:
+    f.paq = pq;
+    f.num = N;
+    f.resv_size = 0;
+    (void) syscall_priv(__KSYS_PRIV_PA_FREE, &f);
+    return ret;
+}
+
+void test_pa_pq_range(void)
+{
+    char *argv[] = {"syscall_testing", "--pa-pq-range-cap-child", NULL};
+    pid_t pid;
+    int status, result;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL)) {
+        test_fail("pa pq range fixture", "child did not start");
+        return;
+    }
+    result = cap_child_reap(pid, &status);
+    if (result != 1) {
+        test_fail("pa pq range fixture",
+                  result == 0 ? "child timed out" :
+                  result == -1 ? "waitpid failed" : "killed child not reaped");
+        return;
+    }
+    if (!WIFEXITED(status)) {
+        test_fail("pa pq range fixture", "child did not exit normally");
+        return;
+    }
+    if (WEXITSTATUS(status) == TC_EXIT_SKIP) {
+        test_skip("pa pq range", "fault injection unavailable");
+        return;
+    }
+    if (WEXITSTATUS(status) != EXIT_SUCCESS) {
+        char why[48];
+
+        snprintf(why, sizeof why, "child step %d failed", WEXITSTATUS(status));
+        test_fail("pa pq range", why);
+        return;
+    }
+    check(true, "pa pq range", "");
+}
+
 /* This private ABI mirrors roottask's query_object call. */
 struct query_object_test_args {
     unsigned type;
@@ -4308,6 +4612,7 @@ void test_capgate(void)
     test_keydata_unknown_op();
     test_keydata_cap_holder();
     test_pa_sizes_flags();
+    test_pa_pq_range();
     test_query_object_buffer(false);
     test_debug_attach_flags();
     test_debug_flag_status();
