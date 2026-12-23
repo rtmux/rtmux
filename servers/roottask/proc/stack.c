@@ -7,6 +7,7 @@
 
 #include "externs.h"
 #include "private.h"
+#include "as.h"
 
 /* proc_stack — thread-stack allocation notification handler.
  *
@@ -29,7 +30,7 @@ int proc_stack(message_context_t *ctp, int code, unsigned flags, void *handle)
     int tid;
     struct _thread_attr attr;
     int status;
-
+    uintptr_t kept;
 
     if (stack_wait_info(value, &pid, &tid, &attr) == -1) {
         return 0;
@@ -42,8 +43,20 @@ int proc_stack(message_context_t *ctp, int code, unsigned flags, void *handle)
         process_bind(pid); /* prp->pid was kernel-VA deref; pid is in scope */
 
         if (attr.guardsize == ~0U) {
-            (void) root_vm_ops.munmap(pid, prp, (uintptr_t) attr.stackaddr,
-                                      attr.stacksize, 0);
+            /* A default-size stack stays mapped for the process's next thread
+             * (as_stack_cache_put); any other is unmapped.
+             */
+            if (!as_stack_cache_put(pid, (uintptr_t) attr.stackaddr,
+                                    attr.stacksize))
+                (void) root_vm_ops.munmap(pid, prp, (uintptr_t) attr.stackaddr,
+                                          attr.stacksize, 0);
+            status = EOK;
+        } else if (attr.stacksize == DEF_VIRTUAL_THREAD_STACKSIZE &&
+                   as_stack_cache_take(pid, attr.stacksize + attr.guardsize,
+                                       attr.guardsize, &kept)) {
+            /* The stack and its guard as the last thread left them. */
+            attr.stackaddr = (void *) kept;
+            attr.stacksize += attr.guardsize;
             status = EOK;
         } else {
             unsigned mmap_flags;

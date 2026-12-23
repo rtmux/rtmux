@@ -6278,7 +6278,8 @@ The instrumented destroy phases above are tens of microseconds, against a
 create+join p50 of about 4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall
 clock. They omit the release of the thread's stack, which is not small: see
 "Where create+join time goes, by phase" below, which times it and the stack
-map, and shows that neither the destroy nor the thread create is the cost.
+map, and shows that neither the destroy nor the thread creation proper is the
+cost: the stack map inside pthread_create and its unmap in join are.
 Removing or batching the reap wait would change create+join by well under 1%,
 so no wait was removed.
 
@@ -6398,8 +6399,8 @@ and 1.15 ms and 2.26 ms for `thread-join-post-store-self`: the join row is the
 stack's unmap, not the destroy. At four harts every phase is slower on the wall
 clock, and the stack map is still 98% of a create.
 
-The dominant phase is therefore roottask's MAP of the thread's stack, 71% of a
-create+join, and with its UNMAP 99%. Thread creation proper (kernel
+Without a kept stack (the last subsection of this profile) the dominant phase is therefore
+roottask's MAP of the thread's stack, 71% of a create+join, and with its UNMAP 99%. Thread creation proper (kernel
 `thread_create`, TLS, first schedule) is about 3600 instructions. This is not a
 QEMU or host artefact: the instruction clock counts guest instructions, the
 count differs between QEMU 8.2.2 and 11 (8.2.2 reads about twice per
@@ -6487,6 +6488,106 @@ baseline: create+join 1381600, region MAP 189000 + 6220 per page, UNMAP 128000 +
 result: create+join 431700 (3.2 times fewer), region MAP 103000 + 1770 per page, UNMAP 73000 + 114 per page
 rollback-threshold: a create+join above 700000 instructions, or a per-page UNMAP above 1000, on the same run withdraws the claim
 ```
+
+#### Default stacks kept for reuse
+
+The two phases above are one map and one unmap of the same 129 pages for every
+thread, so roottask now keeps a thread's default stack when the thread exits and
+hands it to the process's next default-stack create (`servers/roottask/mem/as/
+stkcache.c`, called from `proc_stack`). The kernel is unchanged: it still asks
+roottask to map and to unmap, and roottask answers the unmap by keeping the
+mapping and the map by returning a kept one.
+
+What is kept, and for whom:
+
+- Per process, in a record found by the process's full pid, so a stack is only
+  ever reused by the process that held it. The records are a pool of 64
+  (`ROOT_STACK_CACHE_PROCS`), not a field of the 4096 process slots: roottask's
+  image is carved from the kernel heap, and a per-slot cache cost it 192 KiB,
+  which was enough to make `nfds race` and `spawn_concurrent` run out of kernel
+  memory in the full suite. A process that finds the pool full maps and unmaps
+  as before. The record is cleared with the address space, at exit and at
+  exec, and a range that is already in the record is not kept twice.
+- Only a stack of `DEF_VIRTUAL_THREAD_STACKSIZE` (512 KiB) plus its guard, and
+  only one that the address-space map still shows as it was made: a guard entry
+  (flags exactly `MAP_STACK`, no backing) leading writable anonymous `MAP_STACK`
+  entries. The same read-back runs when a stack is taken, so a range the process
+  unmapped or remapped since is dropped and a new stack is mapped. A reused
+  stack therefore has the guard it was made with, and the guard is never unmapped
+  while the stack is kept.
+- At most `ROOT_STACK_CACHE_MAX` = 2 stacks per process, the first two to be
+  given back. Two cover a create+join loop (one) and a pair of workers that are
+  joined and recreated (two). A process that creates more threads at once maps
+  the rest and unmaps them at exit as before. The address space a process holds for
+  the cache is at most 2 x (512 KiB + 4 KiB guard) = 1032 KiB, once it has
+  created a thread. Of that, 1024 KiB is backed memory and counts against
+  `RLIMIT_DATA`; the guard pages have no backing, and all of it counts against
+  `RLIMIT_AS`. A guard larger than one page is not kept. No process holds more,
+  whatever its history, and the system as a whole holds at most 64 x 1032 KiB =
+  64.5 MiB.
+- Access is under the process's address-space write lock, which already
+  serializes the `proc_stack` requests of one process, and the pool has a mutex of
+  its own, a leaf taken for a few loads and stores and never across another lock
+  or a mapping call. A stack leaves the cache
+  before its thread is told of it and enters it only for a thread parked in
+  `STATE_STACK`, which runs no user code on it, so a live thread never has a
+  kept stack and two threads never have one. No kernel lock, rank or
+  interrupt-off window is involved. A concurrent create and exit in one process
+  queue on the address-space lock as they did for the map and unmap.
+- Not zeroed. A new stack is zero from the allocator; a reused one holds the
+  previous thread's frames. The stack only returns to the process that wrote it,
+  so no data crosses a process boundary, and POSIX does not give a thread a
+  zeroed stack.
+  Zeroing would cost the 265000 instructions the profile above attributes to
+  `memset`, most of the map that remains after the range ops.
+- Released under pressure. RTMux does not reclaim memory a process uses
+  (`docs/oom-admission-policy.md`); a kept stack is memory it does not. A
+  mapping that the process's `RLIMIT_AS` or `RLIMIT_DATA` limit refuses unmaps
+  the process's kept stacks and tries once more (`as_mmap`). A mapping that
+  fails for want of physical memory is not retried, so an allocation failure
+  is reported as before. The kernel's `kext_stack_purge`, which reclaims the roottask
+  pool's own stacks, has no caller and cannot reach roottask's per-process state
+  (it is not a global purger, see `thread_init`), so it is not used. Memory
+  that another process holds in its kept stacks is not taken back for this one:
+  that is at most 1032 KiB per process that has created threads.
+
+`syscall_testing --create-phase`, one hart, instruction clock, mean of 200 and
+three passes agreeing to 0.2%. Before is the tree with the range ops above,
+after adds the kept stacks. The harness here is QEMU 8.2.2, whose
+`rdinstret` reads twice the instruction count of the QEMU 11 figures above
+(create+join was 874600 on it before, against 431700 on QEMU 11 for the range
+ops; the two harnesses differ by 1.3% after halving). The table gives QEMU 11
+units, the measured figure halved:
+
+| Phase | Before | After |
+| --- | --- | --- |
+| `pthread_create`, default stack | 341300 | 21200 |
+| `pthread_join`, default stack | 96000 | 21600 |
+| Create+join, default stack | 437300 | 42800 |
+| Create+join, caller's stack (for comparison) | 12500 | 12500 |
+
+Create+join falls to 9.8% of what it was, a factor of 10 (a factor of 32 from
+the 1380600 before the range ops). The 30000 above the caller's-stack pair
+is the two requests to roottask (notification, the address-space lock, the map
+read-back, resuming the thread) that stay. No wall-clock figure at four harts
+is given for the combination: the instruction clock is the measure here.
+
+```perf-evidence
+claim: a thread created with the default stack takes a stack kept by an earlier thread of the process instead of a new mapping from roottask, and a thread that exits keeps its stack for the next
+metric: retired-instruction-clock cost of pthread_create plus pthread_join with the default stack, from syscall_testing --create-phase, in QEMU 11 units (QEMU 8.2.2 reads twice that)
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate, on an image whose init runs syscall_testing --create-phase in place of the gate
+config: QEMU 8.2.2 TCG virt, one hart, instruction-count clock, mean of 200 operations, three passes, tree with the page-quantum range ops
+baseline: 437300 instructions (create 341300, join 96000)
+result: 42800 instructions (create 21200, join 21600)
+rollback-threshold: a create+join at or above 200000 instructions on the same run withdraws the claim
+```
+
+The first create in a process, and each create beyond the two kept stacks,
+still pays the map: about 335000 instructions. The tests are `syscall_testing
+--stack-cache` (reuse, the bound, distinct live stacks, the guard of a reused
+stack, concurrent create and join, the `RLIMIT_AS` release, and the cache
+freed with its process) and the stack-overflow fault children, whose
+overflowing worker now runs on a reused stack.
 
 ### Timer vector scan on thread exit
 

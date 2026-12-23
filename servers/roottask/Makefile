@@ -112,6 +112,7 @@ MEM_OBJECTS = \
 	mem/as/msync.o \
 	mem/as/munmap.o \
 	mem/as/resize.o \
+	mem/as/stkcache.o \
 	mem/as/vaddrinfo.o \
 	mem/as/vaddr-to-memobj.o \
 	mem/as/validate.o \

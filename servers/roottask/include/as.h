@@ -367,6 +367,16 @@ extern int as_mcreate_pid(pid_t);
 extern void as_mdestroy_pid(pid_t);
 extern int munmap_flags_default;
 
+/* Default-size thread stacks kept mapped per process (mem/as/stkcache.c). */
+bool as_stack_cache_put(pid_t pid, uintptr_t base, size_t size);
+bool as_stack_cache_take(pid_t pid,
+                         size_t size,
+                         size_t guard,
+                         uintptr_t *basep);
+void as_stack_cache_purge(pid_t pid, process_t *prp);
+bool as_stack_cache_held(pid_t pid);
+void as_stack_cache_forget(pid_t pid);
+
 /* map_spin (intrspin_t) was replaced with map_mutex (pthread_mutex_t) for
  * U-mode roottask: csrr/csrw sstatus is illegal in U-mode. pthread_mutex_t =
  * sync_t — use the underlying type to avoid pulling in <pthread.h> from this
