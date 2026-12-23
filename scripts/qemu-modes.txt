@@ -190,6 +190,7 @@ toolbox                       run
 trace-negative                run instrumentation
 tracelogger                   run instrumentation timeout=60
 tracelogger-irq               run instrumentation timeout=60
+trace-switch                  run instrumentation debug-inject cpus=4 min-cpus=4 timeout=60
 tracelogger-kcall             run instrumentation timeout=60
 tracelogger-lkl-fsd           run instrumentation lkl-servers timeout=120 fsd-archive
 tracelogger-lkl-netd          run instrumentation lkl-servers timeout=120 netd-archive net-helpers

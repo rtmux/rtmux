@@ -912,7 +912,7 @@ SMP_BRINGUP_MODES = startup-crash boot-guard-split smp-hart-start-fail \
 GUEST_MISC_MODES = posix-cap-boundary sh-posix serial-unblock trace-negative syslog-wrap \
                    shutdown-sync-wedge boot-reserve
 # Each rebuilds the kernel with instrumentation, so they are slower than the others.
-TRACE_MODES = tracelogger tracelogger-irq tracelogger-kcall tracelogger-pi
+TRACE_MODES = tracelogger tracelogger-irq tracelogger-kcall tracelogger-pi trace-switch
 
 # run-qemu-modes MODES TIMEOUT: boot every mode, then fail if any did, so one broken
 # mode does not hide how many of the group are broken.
