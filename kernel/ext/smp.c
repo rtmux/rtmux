@@ -9,7 +9,6 @@
  */
 
 #include <core/globals.h>
-extern long cpu_start_hart(unsigned cpu, uintptr_t start);
 
 extern unsigned hart_ids[];
 

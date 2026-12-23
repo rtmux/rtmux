@@ -1,13 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <startup.h>
+#include <core/globals.h>
 #include <startup-api.h>
-#include <paging.h>
 #include <aarch64-board.h>
 #ifdef CONFIG_ARM64_VIRT
 #include <gicv2.h>
 #include <sys/fdt.h>
 #endif
-#include <arch/pcpu.h>
 #include <runtime.h>
 #include <cpu-inline.h>
 struct kernel_options kopt = KERNEL_OPTIONS_INIT;
