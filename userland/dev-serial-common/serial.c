@@ -937,6 +937,8 @@ int serial_serve(const char *name, int vector, bool foreground)
         serial_log("READY");
     } else {
         /* Keep serving writes even if the interrupt thread failed. */
+        if (__atomic_load_n(&ist_ready, __ATOMIC_ACQUIRE) != 1)
+            serial_log("interrupt thread not ready; serving without RX");
         rtmux_detach(EXIT_SUCCESS);
     }
 
