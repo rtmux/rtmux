@@ -49,7 +49,7 @@ GUEST_DEPS = check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 .PHONY: check-boot-manifest check-loader-negative verify
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
-.PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
+.PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-timer-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
@@ -899,6 +899,8 @@ RT_EXTRA_MODES = ipc-priority-donation ipc-roundtrip logger-restart monotonic-ti
                  preempt-latency ipc-contention rcu-lookup-measure revoke-stress
 IRQ_MODES = irq-notify irq-notify-suppress irq-notify-hold fdt-cpu-status \
             fdt-reserved-memory no-plic no-plic-seip no-plic-k3
+# Timer path modes, a leg of their own so the IRQ leg keeps its budget.
+TIMER_MODES = timebase-24mhz sstc-absent sstc-partial
 HART_WATCHDOG_MODES = debug-inject hart-watchdog hart-watchdog-console \
                       hart-watchdog-idle roottask-wait-watch
 # Bring-up: a crash during startup, a guard page that splits a megapage after
@@ -933,6 +935,10 @@ check-rt-extra: $(GUEST_DEPS)
 check-irq-modes: $(GUEST_DEPS)
 	$(msg) CHECK "interrupt notification modes"
 	$(call run-qemu-modes,$(IRQ_MODES),$(QEMU_BOOT_TIMEOUT))
+
+check-timer-modes: $(GUEST_DEPS)
+	$(msg) CHECK "timer path modes"
+	$(call run-qemu-modes,$(TIMER_MODES),$(QEMU_BOOT_TIMEOUT))
 
 # Debug-inject claim and wake regressions, including the rejected-arm fixture.
 .PHONY: check-reply-claim

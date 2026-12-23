@@ -203,3 +203,19 @@ bound-like macros in tracked subsystems and fails until they have a row here.
 | `VIRTNET_IOMMU_RANGE_MAX` | architectural | Fixed bound from `servers/lkl/host.c:186`; caps the IOMMU allowlist ranges programmed for delegated virtio-net, derived from `VIRTIO_QUEUE_MAX_SIZE` plus the fixed ring and config regions. Overflow would leave a DMA range unmapped, so the netdev must fail rather than proceed. | LKL domain owner | A change to `VIRTIO_QUEUE_MAX_SIZE`, an extra virtio-net ring, or a second delegated device sharing the domain. |
 | `IMAGE_GAP_MAX` | tuning | `servers/roottask/sys/loader-elf.c`: most file bytes between two PT_LOADs (one page) that the loader's bulk read still spans; they land in a shared scratch page nothing reads. Linkers leave less than a page between segments, so an image whose PT_LOADs and gaps fit the `PROC_READV_MAX` buffers of one call, as every image in the boot cpio does today (at most four PT_LOADs), reads them with one message; a wider gap, or more pieces than fit, only costs one more message. | roottask owner | A toolchain that pads segments by more than a page, or a server whose replies make a gap costly. |
 | `PROC_READV_MAX` | architectural | `servers/roottask/include/roottask.h`: buffers one `proc_readv` call fills (16), the size of its on-stack copy of the list. The loader's bulk read takes one buffer per PT_LOAD and one per gap, so an image with more PT_LOADs than fit is read with more messages, never refused. | roottask owner | Images with more than 8 PT_LOADs become common, or the loader thread's stack shrinks. |
+
+## Firmware contracts
+
+These are not bounds, so they carry no row above. Each is an assumption about
+the firmware that a gate cannot check from the kernel.
+
+- Sstc (`timer_use_sstc`, `arch/riscv/startup/arch-init.c`). The one-shot timer
+  is armed with a `stimecmp` write only when every cpu node of the device tree
+  the firmware hands over lists `sstc` in `riscv,isa-extensions` or in the
+  `riscv,isa` string; otherwise it is armed with the SBI timer call. The kernel does not probe the write: an
+  illegal instruction is not delegated to S-mode on every firmware (OpenSBI
+  handles it in M-mode and can fail the hart), so a trap probe cannot be relied
+  on. The assumption is that the firmware lists `sstc` only for a hart where it
+  set `menvcfg.STCE` and drops it otherwise. A platform that lists it without
+  enabling it fails at the first deadline. Revisit when a platform does that,
+  or when an SBI call reports Sstc enablement.

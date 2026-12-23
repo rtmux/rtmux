@@ -319,6 +319,9 @@ void init_hwinfo(void)
 /* Boot time was read by read_rtc_boot_time() before the MMU was on. */
 void init_qtime(void)
 {
+    extern unsigned fdt_cpu_nodes, fdt_cpu_sstc;
+    extern bool timer_use_sstc;
+
     set_syspage_section(&lsp.qtime, sizeof(struct qtime_entry));
     systime_t *qtp = lsp.qtime.p;
     struct timebase tb;
@@ -338,6 +341,15 @@ void init_qtime(void)
     qtp->intr = 5; /* S-mode timer interrupt vector */
     qtp->epoch = 1970;
     qtp->flags = 0;
+
+    /* Sstc listed on every cpu node: the timer deadline is a CSR write, not
+     * an SBI call. The firmware owns the contract: it must list sstc only for
+     * a hart whose menvcfg.STCE it set, and drop it otherwise. The kernel
+     * does not probe, since an illegal instruction need not reach S-mode.
+     */
+    timer_use_sstc = fdt_cpu_nodes && fdt_cpu_sstc == fdt_cpu_nodes;
+    kprintf("%s: timer=%s timebase=%lu\n", __func__,
+            timer_use_sstc ? "sstc" : "sbi", (unsigned long) kopt.timebase_freq);
 
     if (rtc_boot_time) {
         qtp->boot_time = rtc_boot_time;

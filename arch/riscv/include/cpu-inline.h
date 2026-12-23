@@ -130,6 +130,14 @@ static inline uint64_t r_time()
     return x;
 }
 
+/* Sstc: the supervisor timer compare. The timer interrupt is pending while
+ * time >= stimecmp, so the next deadline is one CSR write, no SBI call.
+ */
+static inline void w_stimecmp(uint64_t x)
+{
+    __asm__ volatile("csrw 0x14d, %0" ::"r"(x) : "memory");
+}
+
 /* Counters U-mode may read: bit 0 CY, 1 TM, 2 IR. */
 static inline void w_scounteren(uint64_t x)
 {

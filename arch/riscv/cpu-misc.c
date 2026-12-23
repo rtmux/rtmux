@@ -256,6 +256,27 @@ void halt(void)
 #define SBI_NO_DISPATCH_LOCK() ((void) 0)
 #endif
 
+/* Whether the deadline is a stimecmp write (Sstc) or an SBI call. Set once at
+ * boot, before another hart starts, and only when every cpu node of the device
+ * tree the firmware handed over lists sstc (init_qtime). The kernel does not
+ * probe: a stimecmp write the firmware did not enable is an illegal
+ * instruction that firmware need not delegate to S-mode, so a trap probe
+ * cannot be relied on. The device tree is the contract (see
+ * docs/platform-boundary-contracts.md, PB-TIMER-SBI-SET).
+ */
+bool timer_use_sstc;
+
+/* Arm the next timer interrupt at the absolute time value. */
+static inline void timer_set_next(uint64_t when)
+{
+    if (__atomic_load_n(&timer_use_sstc, __ATOMIC_RELAXED)) {
+        w_stimecmp(when);
+        return;
+    }
+    SBI_NO_DISPATCH_LOCK();
+    sbi_set_timer(when);
+}
+
 /* The SBI call is made unconditionally: an "if old == 0, fire SBI" shortcut
  * races ipi_handler, which clears sip.SSIP before TAS-clearing ipicmds, and
  * would leave bits pending with no hardware notification. cpu is a logical CPU
@@ -807,8 +828,7 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
         /* Overdue: a bounded short delta, not a near-zero one (see below). */
         delta_ns = next > now ? next - now : TIMER_BACKLOG_DELTA_NS;
         atomic_or_64(&qtp->flags, QTIME_FLAG_TICKLESS);
-        SBI_NO_DISPATCH_LOCK();
-        sbi_set_timer(
+        timer_set_next(
             timebase_deadline(r_time(), timer_delta_cycles(qtp, delta_ns)));
         return;
     }
@@ -834,8 +854,7 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
 
     /* qtp->flags is shared by every CPU: atomic RMW, not a plain store. */
     atomic_clr_64(&qtp->flags, QTIME_FLAG_TICKLESS);
-    SBI_NO_DISPATCH_LOCK();
-    sbi_set_timer(
+    timer_set_next(
         timebase_deadline(r_time(), timer_delta_cycles(qtp, delta_ns)));
 }
 

@@ -266,6 +266,11 @@ jobs:
             timeout: 105
             run: make check-irq-modes
             packages: device-tree-compiler # the DTB fixture modes need dtc
+          # Three modes: 3 x 600 s, 30 minutes.
+          - name: timer-modes
+            timeout: 45
+            run: make check-timer-modes
+            packages: device-tree-compiler # each mode builds a DTB fixture
           # Seven modes: 7 x 600 s, 70 minutes.
           - name: smp-bringup
             timeout: 85
