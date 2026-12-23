@@ -5953,7 +5953,7 @@ void create_phase(void)
         if (!done)
             done = 1;
         printf("create-phase: region-%uk n=%u map_instr=%llu touch_instr=%llu "
-               "unmap_instr=%llu map_ns=%llu unmap_ns=%llu\n",
+               "unmap_instr=%llu map_touch_ns=%llu unmap_ns=%llu\n",
                sz / 1024, done, (unsigned long long) (im / done),
                (unsigned long long) (it / done),
                (unsigned long long) (iu / done), (unsigned long long) (nm / done),
