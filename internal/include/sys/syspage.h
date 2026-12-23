@@ -81,16 +81,26 @@ typedef struct qtime_entry {
     unsigned long boot_time; /* UTC seconds when machine booted */
 
     struct _clockadjust adjust; /* unused, kept for the qtime layout */
-    unsigned long timer_rate; /* times 10^timer_scale */
+    /* One counter tick, rounded to a whole timer_scale unit (ns on RISC-V),
+     * at least 1: the resolution clock_getres reports. Not a conversion
+     * factor; use ns_mult/ns_pre for that.
+     */
+    unsigned long timer_rate;
     long timer_scale;
     unsigned long timer_load;
     long intr;
     unsigned long epoch;
     unsigned long flags;
     unsigned int rr_interval_mul;
-    unsigned long spare0;
+    /* Tick/ns conversion, ((value << pre) * mult) >> 64 in 128 bits, set once
+     * at boot from cycles_per_sec when timer_scale is -9 (see core/timebase.h).
+     */
+    unsigned long ns_mult;  /* ticks to ns */
     uint64_t volatile nsec_stable;
-    unsigned long spare[4];
+    unsigned long cyc_mult; /* ns to ticks */
+    unsigned int ns_pre;
+    unsigned int cyc_pre;
+    unsigned long spare[2];
 } systime_t;
 
 struct intrspin;

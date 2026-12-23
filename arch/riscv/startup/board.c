@@ -71,6 +71,38 @@ static inline bool in_resv_child(void)
     return in_resv && fdt_depth == RESV_DEPTH + 1;
 }
 
+/* Sstc is used only when every cpu node lists it, in riscv,isa-extensions or
+ * in the older riscv,isa string: the firmware drops it for a hart where it did
+ * not enable it, and the SBI timer stays the fallback for any hart without it.
+ */
+unsigned fdt_cpu_nodes;
+unsigned fdt_cpu_sstc;
+static bool pending_sstc;
+
+static void fdt_note_sstc(void)
+{
+    if (!pending_sstc) {
+        pending_sstc = true;
+        fdt_cpu_sstc++;
+    }
+}
+
+/* True if the riscv,isa string (rv64..._ext1_ext2) has the multi-letter
+ * extension ext as a whole underscore-delimited word.
+ */
+static bool fdt_isa_has(const void *data, unsigned len, const char *ext)
+{
+    const char *p = data;
+    size_t n = strlen(ext);
+
+    for (unsigned i = 0; i + 1 + n <= len && p[i]; i++) {
+        if (p[i] == '_' && !strncmp(p + i + 1, ext, n) &&
+            (i + 1 + n == len || !p[i + 1 + n] || p[i + 1 + n] == '_'))
+            return true;
+    }
+    return false;
+}
+
 char cpu_isa_string[64]; /* riscv,isa (e.g., "rv64imafdch_zicsr_...") */
 char cpu_compatible[64]; /* compatible (e.g., "riscv" or "sifive,u74-mc") */
 
@@ -276,6 +308,8 @@ static void handle_node_early(const char *name)
                 break;
             p++;
         }
+        fdt_cpu_nodes++;
+        pending_sstc = false;
         pending_hart_valid = 1;
         pending_hart_id = id;
         pending_hart_depth = fdt_depth;
@@ -518,9 +552,15 @@ static void handle_property_early(const char *node,
                          data ? datalen : 0);
             pending_status_ok = !strcmp(pending_status, "okay") ||
                                 !strcmp(pending_status, "ok");
-        } else if (!strcmp(prop, "riscv,isa") && !cpu_isa_string[0] &&
-                   datalen > 0) {
-            fdt_copy_str(cpu_isa_string, sizeof(cpu_isa_string), data, datalen);
+        } else if (!strcmp(prop, "riscv,isa-extensions") && datalen > 0) {
+            if (ns_list_index(data, datalen, "sstc") >= 0)
+                fdt_note_sstc();
+        } else if (!strcmp(prop, "riscv,isa") && datalen > 0) {
+            if (fdt_isa_has(data, datalen, "sstc"))
+                fdt_note_sstc();
+            if (!cpu_isa_string[0])
+                fdt_copy_str(cpu_isa_string, sizeof(cpu_isa_string), data,
+                             datalen);
         } else if (!strcmp(prop, "compatible") && !cpu_compatible[0] &&
                    datalen > 0) {
             fdt_copy_str(cpu_compatible, sizeof(cpu_compatible), data, datalen);

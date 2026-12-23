@@ -171,6 +171,8 @@ soak                          run
 spawn-storm                   run
 # sporadic-budget runs sporadic threads on harts 1 to 3 at once.
 sporadic-budget               run cpus=4
+sstc-absent                   cpus=2
+sstc-partial                  cpus=2
 startup-crash                 debug-inject
 syscall-testing               run
 syscall-testing-disk          run ext4-seed fsd-archive
@@ -181,6 +183,7 @@ syslog-wrap                   run syslog-small
 # The instrumented kernel emits the per-hart [tickless] STIMER-count lines
 # the oracle checks for a quiet hart.
 tickless-idle                 run instrumentation
+timebase-24mhz                cpus=2
 toolbox                       run
 # The trace payload cases (full-width user pointers, payload caps) only run
 # on an instrumented kernel; syscall-testing skips them on a stub.

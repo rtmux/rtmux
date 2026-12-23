@@ -22,6 +22,7 @@
 
 #include <arch/runtime.h>
 #include <sys/syspage.h>
+#include <core/timebase.h>
 
 #include <stdlib.h>
 #include <stddef.h>

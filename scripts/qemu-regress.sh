@@ -80,6 +80,8 @@ FDT_RESV_DTB=
 FDT_RESV_DTS=
 FDT_INITRD_DTB=
 FDT_INITRD_DTS=
+FDT_TB_DTB=
+FDT_TB_DTS=
 K3_CONFIG_TMP=
 FDT_CPU_SEEN=
 FDT_CPU_BASE_OPTS=
@@ -91,7 +93,8 @@ cleanup()
     rm -f "${IOMMU_METADATA_DTB:-}" "${IOMMU_METADATA_DTS:-}" \
         "${IOMMU_METADATA_ERR:-}" "${FDT_CPU_DTB:-}" "${FDT_CPU_DTS:-}" \
         "${FDT_RESV_DTB:-}" "${FDT_RESV_DTS:-}" "${FDT_INITRD_DTB:-}" \
-        "${FDT_INITRD_DTS:-}" "${K3_CONFIG_TMP:-}" \
+        "${FDT_INITRD_DTS:-}" "${FDT_TB_DTB:-}" "${FDT_TB_DTS:-}" \
+        "${K3_CONFIG_TMP:-}" \
         "${K3_CONFIG_TMP:+$K3_CONFIG_TMP.old}"
     if [ "$RESTORE_CONFIG" -eq 1 ]; then
         if [ "$HAD_CONFIG" -eq 1 ]; then
@@ -805,6 +808,14 @@ Options:
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
+                    timebase-24mhz (a DTB timebase of 24 MHz, which does not
+                    divide 10^9: the kernel must boot to login with the
+                    multiply-shift conversion),
+                    sstc-absent (a CPU without Sstc and the DTB QEMU generates
+                    for it, which does not list sstc: the kernel must choose
+                    the SBI timer and boot to login),
+                    sstc-partial (a DTB that lists sstc on hart 0 only: the
+                    kernel must choose the SBI timer and boot to login),
                     no-plic (QEMU virt with aia=aplic-imsic, which has no PLIC;
                     the kernel must say so and start init, and dev-nvme's
                     interrupt attach must fail with EINVAL),
@@ -1461,6 +1472,7 @@ build_patched_dtb()
     "${QEMU_HEADLESS_ENV[@]}" "${QEMU:-qemu-system-riscv64}" \
         -machine "virt,graphics=off,dumpdtb=$dtb.raw" \
         -m "${FDT_DUMP_MEM_MB:-256}M" -smp "${CPUS:-1}" \
+        ${FDT_DUMP_CPU:+-cpu "$FDT_DUMP_CPU"} \
         -nographic -serial none -monitor none -S >/dev/null 2>&1 &&
         dtc -I dtb -O dts "$dtb.raw" >"$dts.raw" 2>/dev/null &&
         "$patch" "$dts.raw" "$dts" "$@" &&
@@ -1481,6 +1493,85 @@ setup_fdt_cpu_status_or_skip()
     build_patched_dtb "$FDT_CPU_DTB" "$FDT_CPU_DTS" patch_fdt_cpu_status_dts \
         1 "$where" || fixture_unsupported "cannot build cpu status DTB fixture"
     export EMU_QEMU_OPTS="${base:+$base }-dtb $FDT_CPU_DTB"
+}
+
+# patch_fdt_timebase_dts IN OUT HZ: set timebase-frequency to HZ. QEMU's counter
+# still runs at 10 MHz, so the kernel's clock runs slow by the ratio; the check
+# is that the conversion and the timers work at a rate that does not divide 10^9.
+patch_fdt_timebase_dts()
+{
+    local hz
+    hz="$(printf '0x%x' "$3")"
+    sed -E "s/^([[:space:]]*timebase-frequency = <)0x[0-9a-f]+(>;)/\1${hz}\2/" \
+        "$1" >"$2" && grep -q "timebase-frequency = <${hz}>" "$2"
+}
+
+# setup_fdt_timebase_or_skip HZ: point the guest at a DTB with that timebase.
+setup_fdt_timebase_or_skip()
+{
+    FDT_TB_DTB="$(mktemp /tmp/rtmux-fdt-tb-dtb.XXXXXX)"
+    FDT_TB_DTS="$(mktemp /tmp/rtmux-fdt-tb-dts.XXXXXX)"
+    build_patched_dtb "$FDT_TB_DTB" "$FDT_TB_DTS" patch_fdt_timebase_dts "$1" ||
+        fixture_unsupported "cannot build timebase DTB fixture"
+    export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_TB_DTB"
+}
+
+# setup_sstc_absent_or_skip: a CPU without Sstc (-cpu rv64,sstc=off) and the DTB
+# QEMU generates for that CPU, which does not list sstc, as firmware that did
+# not enable it would leave the device tree. The kernel must choose the SBI
+# timer. The kernel does not probe for a stimecmp write the firmware did not
+# enable: the illegal instruction is not delegated to S-mode on every firmware.
+setup_sstc_absent_or_skip()
+{
+    FDT_TB_DTB="$(mktemp /tmp/rtmux-fdt-sstc-dtb.XXXXXX)"
+    FDT_TB_DTS="$(mktemp /tmp/rtmux-fdt-sstc-dts.XXXXXX)"
+    FDT_DUMP_CPU=rv64,sstc=off build_patched_dtb "$FDT_TB_DTB" "$FDT_TB_DTS" cp ||
+        fixture_unsupported "cannot build sstc DTB fixture"
+    grep -q 'sstc' "$FDT_TB_DTS" &&
+        fixture_unsupported "sstc is still listed in the sstc=off DTB"
+    export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-cpu rv64,sstc=off -dtb $FDT_TB_DTB"
+}
+
+# patch_fdt_sstc_partial_dts IN OUT: drop "sstc" from the extension list and the
+# riscv,isa string of cpu@1 only, as firmware that enabled Sstc on hart 0 but
+# not on hart 1 would.
+patch_fdt_sstc_partial_dts()
+{
+    awk '
+        /^[[:space:]]*cpu@1[[:space:]]*{/ { in_cpu = 1; found++ }
+        in_cpu && /riscv,isa-extensions/ {
+            dropped += gsub(/\\0sstc\\0/, "\\0")
+        }
+        in_cpu && /riscv,isa =/ {
+            dropped += gsub(/_sstc_/, "_")
+            dropped += gsub(/_sstc"/, "\"")
+        }
+        in_cpu && /^\t\t};/ { in_cpu = 0 }
+        { print }
+        END { exit(found == 1 && dropped >= 1 ? 0 : 1) }
+    ' "$1" >"$2"
+}
+
+# setup_sstc_partial_or_skip: Sstc on hart 0 and not on hart 1 in the device
+# tree. Not every cpu node lists it, so the kernel must choose the SBI timer
+# for all harts, and both harts must keep taking timer interrupts.
+setup_sstc_partial_or_skip()
+{
+    FDT_TB_DTB="$(mktemp /tmp/rtmux-fdt-sstcp-dtb.XXXXXX)"
+    FDT_TB_DTS="$(mktemp /tmp/rtmux-fdt-sstcp-dts.XXXXXX)"
+    build_patched_dtb "$FDT_TB_DTB" "$FDT_TB_DTS" patch_fdt_sstc_partial_dts ||
+        fixture_unsupported "cannot build partial sstc DTB fixture"
+    export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_TB_DTB"
+}
+
+# check_timer_path LOG PATH [HZ]: the boot log names the timer path (and the
+# timebase) the kernel chose.
+check_timer_path()
+{
+    local log="$1" path="$2" hz="${3:-}"
+
+    require_log_patterns "$log" "timer path" \
+        "init_qtime: timer=${path} timebase=${hz:-[0-9]+}[[:space:]]*\$"
 }
 
 # patch_fdt_resv_dts IN OUT: add a /memreserve/ entry and a /reserved-memory
@@ -2289,6 +2380,40 @@ case "$MODE" in
         CPUS=10
         export CPUS
         [ "$MODE" = "smp-sparse-harts" ] && setup_fdt_sparse_harts_or_skip
+        ;;
+    timebase-24mhz)
+
+        # T5.7: a timebase of 24 MHz, which does not divide 10^9. The tick to
+        # nanosecond conversion and the timer deadlines must still boot.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='^login:'
+        PASS_GREP=-E
+        FAIL_MARKER='=== END CRASH DUMP ==='
+        MODE_ARG=''
+        setup_fdt_timebase_or_skip 24000000
+        ;;
+    sstc-absent)
+
+        # No Sstc and no sstc in the device tree: the kernel must use the SBI
+        # timer and boot to login.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='^login:'
+        PASS_GREP=-E
+        FAIL_MARKER='=== END CRASH DUMP ==='
+        MODE_ARG=''
+        setup_sstc_absent_or_skip
+        ;;
+    sstc-partial)
+
+        # Sstc listed on hart 0 only: the kernel must use the SBI timer.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='^login:'
+        PASS_GREP=-E
+        FAIL_MARKER='=== END CRASH DUMP ==='
+        MODE_ARG=''
+        CPUS=2
+        export CPUS
+        setup_sstc_partial_or_skip
         ;;
     fdt-reserved-memory)
 
@@ -4349,6 +4474,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             tail -n 160 "$log"
             return 1
         fi
+    fi
+
+    if [ "$MODE" = "timebase-24mhz" ]; then
+        check_timer_path "$log" sstc 24000000 || return 1
+    fi
+    if [ "$MODE" = "sstc-absent" ] || [ "$MODE" = "sstc-partial" ]; then
+        check_timer_path "$log" sbi || return 1
     fi
 
     if [ "$MODE" = "fdt-reserved-memory" ]; then

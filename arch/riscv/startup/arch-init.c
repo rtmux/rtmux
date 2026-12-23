@@ -7,6 +7,7 @@
 
 #include <startup.h>
 #include <startup-api.h>
+#include <core/timebase.h>
 
 int cpu_handle_common_option(int opt)
 {
@@ -318,17 +319,37 @@ void init_hwinfo(void)
 /* Boot time was read by read_rtc_boot_time() before the MMU was on. */
 void init_qtime(void)
 {
+    extern unsigned fdt_cpu_nodes, fdt_cpu_sstc;
+    extern bool timer_use_sstc;
+
     set_syspage_section(&lsp.qtime, sizeof(struct qtime_entry));
     systime_t *qtp = lsp.qtime.p;
+    struct timebase tb;
     memset(qtp, 0, sizeof(*qtp));
 
     qtp->cycles_per_sec = kopt.timebase_freq;
-    /* timer_rate x 10^timer_scale = seconds per tick: ns per tick. */
-    qtp->timer_rate = 1000000000UL / kopt.timebase_freq;
+    /* Conversions use the multiplier and shift pair; timer_rate is only the
+     * rounded one-tick resolution (ns) that clock_getres reports.
+     */
+    timebase_init(&tb, kopt.timebase_freq);
+    qtp->ns_mult = tb.ns_mult;
+    qtp->ns_pre = tb.ns_pre;
+    qtp->cyc_mult = tb.cyc_mult;
+    qtp->cyc_pre = tb.cyc_pre;
+    qtp->timer_rate = tb.res_ns;
     qtp->timer_scale = -9;
     qtp->intr = 5; /* S-mode timer interrupt vector */
     qtp->epoch = 1970;
     qtp->flags = 0;
+
+    /* Sstc listed on every cpu node: the timer deadline is a CSR write, not
+     * an SBI call. The firmware owns the contract: it must list sstc only for
+     * a hart whose menvcfg.STCE it set, and drop it otherwise. The kernel
+     * does not probe, since an illegal instruction need not reach S-mode.
+     */
+    timer_use_sstc = fdt_cpu_nodes && fdt_cpu_sstc == fdt_cpu_nodes;
+    kprintf("%s: timer=%s timebase=%lu\n", __func__,
+            timer_use_sstc ? "sstc" : "sbi", (unsigned long) kopt.timebase_freq);
 
     if (rtc_boot_time) {
         qtp->boot_time = rtc_boot_time;

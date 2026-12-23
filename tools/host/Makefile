@@ -81,6 +81,10 @@ HOST_TESTS += elf-range-test
 elf-range-test_DEPS = ../../lib/common/elf-range.h
 elf-range-test_FLAGS = $(HOST_CPPFLAGS) -I../../lib/common $(HOST_CFLAGS)
 
+HOST_TESTS += timebase-test
+timebase-test_DEPS = ../../kernel/include/core/timebase.h
+timebase-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
+
 HOST_TESTS += ldso-hash-test
 ldso-hash-test_SRCS = ../../lib/ldso/hash.c
 ldso-hash-test_DEPS = ../../lib/ldso/hash.h
