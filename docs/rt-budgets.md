@@ -1232,6 +1232,98 @@ budget-ns: 30000000
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log
 ```
 
+A MAP hold and an UNMAP hold now carry a numeric ceiling. Every hold is one
+kernel call, at most 2 MiB: `pte_manipulate` (`servers/roottask/mem/mm-pte.c`)
+splits each range, `PTE_OP_PREALLOC` included (`pte_prealloc` goes through it),
+and `ksys_manipulate` refuses a call without `PTE_OP_PREEMPT` or across a 2 MiB
+boundary before it takes `as_slock`. The tables a call needs are counted under
+the lock and then filled with it dropped (`cpu_pte_reserve_fill`), so the
+allocation never runs under `as_slock`; only the count and the install do. The
+probe confirms it: the longest call, the longest reserve and the system-wide
+longest call were all 2,097,152 bytes. The ceiling is twice the worst MAP hold
+below (51.4 us, 102.8 us), the same for both rows; the UNMAP hold was 26.4 us.
+The figures are QEMU TCG on a lightly loaded host (load average 1.8 to 2.8 on
+64 cores); the `rt-conditions` blocks record that.
+
+What checks the ceiling: `make check-rt-budgets` refuses a block whose maximum
+exceeds its `budget-ns`, so the recorded figures stay under it. The probe does
+not fail a run on a hold, because a hold here is mostly host scheduling. Older
+runs on hosts running many guests (load average 37 to 47 on 64 cores) gave an
+UNMAP of 110.6 us and a MAP of 554.9 us, and the table reserve rows above, a
+part of one MAP hold, show 107.9 us from the same kind of host. The load rule
+follows: a figure counts against the ceiling only when the host's one-minute
+load average is below an eighth of its core count (8 on 64 cores). Above that
+it is a host-load result, repeated on a quieter host before it is read as a
+kernel regression. The load average is necessary, not sufficient: it does not
+show a host vCPU being descheduled, so the ceiling is provisional until it has
+been confirmed over repeated quiet runs. The `rt-instr` CI leg that takes the
+measurement is experimental, so no pull request is blocked on it.
+
+The table reserve holds are separate holds of `as_slock`: the count that
+precedes each fill is timed on its own and is not part of the MAP figure, so
+the MAP ceiling does not bound it. No quiet-host figure was recorded for it;
+the 107.9 us above is from a loaded host, and the reserve has no ceiling until
+one is. A per-512 KiB figure (a quarter of a hold) would sit below the observed
+maximum and is not used.
+
+```rt-budget
+class: pte span, as_slock hold of one MAP call, ceiling
+command: CPUS=4 scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:18be9e0fa0ea9f9b707a85fe2723ad64b537b2a2771edc938d0e4aba6cc2cfdf
+target: qemu-system-riscv64 11.0.2 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 807000ed
+samples: 160
+max-ns: 51400
+p99-ns: 51400
+p99-method: upper bound from the observed maximum
+budget-ns: 102800
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-conditions
+class: pte span, as_slock hold of one MAP call, ceiling
+board: qemu-system-riscv64 11.0.2 virt, multi-threaded TCG
+harts: 4
+load: the pte-span probe alone in the guest; host load average 1.8 to 2.8 on 64 cores
+duration: 160 MAP calls of 2 MiB (five rounds of 64 MiB)
+method: kernel clock read before the as_slock acquire and at the accounting sample before the unlock of each call, so the tail of the critical section is omitted (pte_span_begin, pte_span_note in kernel/ext/manipulate.c); max over all calls
+instrumentation: CONFIG_INSTRUMENTATION=y
+max-ns: 51400
+p99-ns: 51400
+budget-ns: 102800
+```
+
+```rt-budget
+class: pte span, as_slock hold of one UNMAP call, ceiling
+command: CPUS=4 scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:18be9e0fa0ea9f9b707a85fe2723ad64b537b2a2771edc938d0e4aba6cc2cfdf
+target: qemu-system-riscv64 11.0.2 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 807000ed
+samples: 160
+max-ns: 26400
+p99-ns: 26400
+p99-method: upper bound from the observed maximum
+budget-ns: 102800
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-conditions
+class: pte span, as_slock hold of one UNMAP call, ceiling
+board: qemu-system-riscv64 11.0.2 virt, multi-threaded TCG
+harts: 4
+load: the pte-span probe alone in the guest; host load average 1.8 to 2.8 on 64 cores
+duration: 160 UNMAP calls of 2 MiB (five rounds of 64 MiB)
+method: kernel clock read before the as_slock acquire and at the accounting sample before the unlock of each call, so the tail of the critical section is omitted (pte_span_begin, pte_span_note in kernel/ext/manipulate.c); max over all calls
+instrumentation: CONFIG_INSTRUMENTATION=y
+max-ns: 26400
+p99-ns: 26400
+budget-ns: 102800
+```
+
 The pending-send lend (`channel_lend_pending`, run when a message send or a
 notification queues with no receiver waiting, and by a priority walk that
 reaches a SEND-blocked thread) walks the channel process's thread vector
@@ -5685,6 +5777,17 @@ is stale and must be updated in the same change. The block's `config-hash`
 or the baseline is refused rather than compared. A row the guest prints that
 has no block, or a block whose row is missing, fails.
 
+The gate has no percentage slack: a count above `max-count` fails, so an
+`ipc-roundtrip` that rises by even one instruction fails, well inside any 2
+percent tolerance (2 percent of 6312 is 126). A count below it fails too, until
+the baseline is lowered. `budget-count` is only the outer
+ceiling and equals `max-count` today. To re-baseline after an intended change,
+run `make check-icount-gate`, copy the printed count into the row's `max-count`
+and `p99-count` (and `budget-count` when the ceiling moves with it), add a line
+to the list above saying what the change cost, and commit both in the same
+change. A rebuilt toolchain or `.config` changes `compiler` or `config-hash`;
+refresh those from the run too.
+
 Every row of the table at the top carries a gate label, either `gated: <class
 of an rt-budget block>` or `observation-only: <why>`;
 `scripts/rt-budgets-check.py` fails a row with neither, and fails a `gated`
@@ -5860,6 +5963,32 @@ p99-count: 4402
 budget-count: 4402
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
+
+## Binary Size Budget
+
+`make check-size-budget` compares `riscv-none-elf-size` text, data and bss of
+the kernel, roottask and `libc.so` with `docs/size-baseline.txt` and fails when
+any section grows by more than its stated percentage. Sections are compared one
+by one, so growth in text is not hidden by a smaller bss. A shrink past the
+same percentage fails too, so the baseline is lowered and a later regression is
+measured from the new floor; a smaller shrink passes with a note.
+
+The baseline was taken from the defconfig build with the CI-pinned xPack GCC
+15.2.0. Two builds, the second a forced full rebuild (`make -Bj`), gave
+byte-identical sizes, so build-to-build noise is zero and the percentage only
+absorbs toolchain or configuration drift. It is 2 percent for the kernel,
+roottask and `libc.so`: about 9.3 KB of kernel text, 8.7 KB of roottask text and
+5.1 KB of `libc.so` text, which a feature-sized addition crosses and a rounding
+change does not. The gate measures the binaries in `build/` and refuses
+them when the sha256 of `.config` is not the baseline's, so a build of another
+configuration is re-baselined or rebuilt, not compared. To re-baseline after an
+intended change, run `make check-size-budget`, copy the sizes from
+`riscv-none-elf-size` into `docs/size-baseline.txt` in the same change, and
+state the reason in the commit message. When the configuration changed, the
+gate stops at the `.config` check before it compares anything: put the new
+`sha256sum .config` in the `config` line and run it again to see the sizes.
+
+The sizes are in `docs/size-baseline.txt`, the one place they are kept.
 
 ## Required Tests
 
@@ -6102,8 +6231,48 @@ state saves about 15000 (the 128 chain locks it no longer takes); a blocking
 wait saves about 40 (one SCHED lock round trip); each sync kernel call saves
 about 82 (the second fault-armed probe); each wake of a waiter bound to no
 turnstile saves about 38 (one `sync_pi_slock` round trip). The create+join
-figure is dominated by the RCU grace period the reap waits for, so its 1%
-understates the share of the exit path itself.
+figure is not dominated by the RCU grace period the reap waits for, so its 1%
+is not an understatement from that wait (see "Where create+join time goes"
+below).
+
+#### Where create+join time goes
+
+Reap's grace period (`rcu_sched_try_synchronize` with `THREAD_REAP_WAIT_NS`)
+was suspected of the 2.9 ms. Two measurements show it is not. First, with the
+`--sync-path-cost` command above, the same kernel was run with that wait
+skipped (an experiment only; it is unsafe) and unmodified, on the instruction
+clock, on the current base, which includes the later dispatch changes, so
+its kept-wait figures differ from the earlier tables by about 5%. Thread
+create+join, ns per operation:
+
+| Harts | Wait kept | Wait skipped |
+| --- | --- | --- |
+| 1 | 2745878 | 2745566 |
+| 4 | 2881328 | 2918796 |
+
+At one hart the two differ by 0.01%. At four the skipped run is not faster, so
+the difference is run-to-run noise. A hart that is idle or in user mode is
+quiescent, so the grace period finds no reader to wait for.
+
+Second, `--mode rcu-lookup-measure` (wall clock, `thread-join-post-store-self`,
+1000 destroys) splits the instrumented destroy. Per destroy:
+
+| Phase | 1 hart | 4 harts |
+| --- | --- | --- |
+| RCU grace period | 3.1 us | 7.1 us (0.9 us waited, 13 of 1000 destroys) |
+| pin drain | 2.2 us | 3.7 us (none waited) |
+| active-hart scan | 0.6 us | 1.1 us |
+| object free | 23.8 us | 41.5 us |
+| join wake to notify (post-ready) | 33.7 us | not split |
+
+The instrumented destroy phases above are tens of microseconds (they omit
+work before them, such as stack release), against a create+join p50 of about
+4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall clock. The detached
+`thread-create-return-self` row costs the same as create+join (p50 4.9 ms at
+one hart), which points at thread creation and the create-side return more
+than at teardown; this split does not time those phases individually.
+Removing or batching the reap wait would change create+join by well under 1%,
+so no wait was removed.
 
 The rows above were measured before the series was rebased onto build 15,
 which added the K65a dispatch changes. Measured again on that base, with one

@@ -49,7 +49,7 @@ GUEST_DEPS = check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 .PHONY: check-boot-manifest check-loader-negative verify
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
-.PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
+.PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
@@ -585,6 +585,14 @@ check-kcall-layouts: all
 	$(msg) CHECK "kernel-call argument layouts"
 	$(Q)$(PYTHON) scripts/check-kcall-layouts.py --self-test
 	$(Q)$(PYTHON) scripts/check-kcall-layouts.py --kernel "$(KERNEL_BIN)" --roottask "$(OUT)/servers/roottask/roottask"
+
+# Text, data and bss of the kernel, roottask and libc.so against
+# docs/size-baseline.txt; any section growing past its percentage fails.
+check-size-budget: all
+	$(msg) CHECK "binary size budget"
+	$(Q)$(PYTHON) scripts/check-size-budget.py --self-test
+	$(Q)$(PYTHON) scripts/check-size-budget.py --size "$(SIZE)" \
+	    --kernel "$(KERNEL_BIN)" --roottask "$(ROOTTASK_BIN)" --libc "$(LIBC_SO)"
 
 check-make-target-names:
 	$(msg) CHECK "make target naming"
