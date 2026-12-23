@@ -6231,8 +6231,48 @@ state saves about 15000 (the 128 chain locks it no longer takes); a blocking
 wait saves about 40 (one SCHED lock round trip); each sync kernel call saves
 about 82 (the second fault-armed probe); each wake of a waiter bound to no
 turnstile saves about 38 (one `sync_pi_slock` round trip). The create+join
-figure is dominated by the RCU grace period the reap waits for, so its 1%
-understates the share of the exit path itself.
+figure is not dominated by the RCU grace period the reap waits for, so its 1%
+is not an understatement from that wait (see "Where create+join time goes"
+below).
+
+#### Where create+join time goes
+
+Reap's grace period (`rcu_sched_try_synchronize` with `THREAD_REAP_WAIT_NS`)
+was suspected of the 2.9 ms. Two measurements show it is not. First, with the
+`--sync-path-cost` command above, the same kernel was run with that wait
+skipped (an experiment only; it is unsafe) and unmodified, on the instruction
+clock, on the current base, which includes the later dispatch changes, so
+its kept-wait figures differ from the earlier tables by about 5%. Thread
+create+join, ns per operation:
+
+| Harts | Wait kept | Wait skipped |
+| --- | --- | --- |
+| 1 | 2745878 | 2745566 |
+| 4 | 2881328 | 2918796 |
+
+At one hart the two differ by 0.01%. At four the skipped run is not faster, so
+the difference is run-to-run noise. A hart that is idle or in user mode is
+quiescent, so the grace period finds no reader to wait for.
+
+Second, `--mode rcu-lookup-measure` (wall clock, `thread-join-post-store-self`,
+1000 destroys) splits the instrumented destroy. Per destroy:
+
+| Phase | 1 hart | 4 harts |
+| --- | --- | --- |
+| RCU grace period | 3.1 us | 7.1 us (0.9 us waited, 13 of 1000 destroys) |
+| pin drain | 2.2 us | 3.7 us (none waited) |
+| active-hart scan | 0.6 us | 1.1 us |
+| object free | 23.8 us | 41.5 us |
+| join wake to notify (post-ready) | 33.7 us | not split |
+
+The instrumented destroy phases above are tens of microseconds (they omit
+work before them, such as stack release), against a create+join p50 of about
+4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall clock. The detached
+`thread-create-return-self` row costs the same as create+join (p50 4.9 ms at
+one hart), which points at thread creation and the create-side return more
+than at teardown; this split does not time those phases individually.
+Removing or batching the reap wait would change create+join by well under 1%,
+so no wait was removed.
 
 The rows above were measured before the series was rebased onto build 15,
 which added the K65a dispatch changes. Measured again on that base, with one
