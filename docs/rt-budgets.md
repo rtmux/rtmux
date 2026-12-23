@@ -1232,6 +1232,98 @@ budget-ns: 30000000
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log
 ```
 
+A MAP hold and an UNMAP hold now carry a numeric ceiling. Every hold is one
+kernel call, at most 2 MiB: `pte_manipulate` (`servers/roottask/mem/mm-pte.c`)
+splits each range, `PTE_OP_PREALLOC` included (`pte_prealloc` goes through it),
+and `ksys_manipulate` refuses a call without `PTE_OP_PREEMPT` or across a 2 MiB
+boundary before it takes `as_slock`. The tables a call needs are counted under
+the lock and then filled with it dropped (`cpu_pte_reserve_fill`), so the
+allocation never runs under `as_slock`; only the count and the install do. The
+probe confirms it: the longest call, the longest reserve and the system-wide
+longest call were all 2,097,152 bytes. The ceiling is twice the worst MAP hold
+below (51.4 us, 102.8 us), the same for both rows; the UNMAP hold was 26.4 us.
+The figures are QEMU TCG on a lightly loaded host (load average 1.8 to 2.8 on
+64 cores); the `rt-conditions` blocks record that.
+
+What checks the ceiling: `make check-rt-budgets` refuses a block whose maximum
+exceeds its `budget-ns`, so the recorded figures stay under it. The probe does
+not fail a run on a hold, because a hold here is mostly host scheduling. Older
+runs on hosts running many guests (load average 37 to 47 on 64 cores) gave an
+UNMAP of 110.6 us and a MAP of 554.9 us, and the table reserve rows above, a
+part of one MAP hold, show 107.9 us from the same kind of host. The load rule
+follows: a figure counts against the ceiling only when the host's one-minute
+load average is below an eighth of its core count (8 on 64 cores). Above that
+it is a host-load result, repeated on a quieter host before it is read as a
+kernel regression. The load average is necessary, not sufficient: it does not
+show a host vCPU being descheduled, so the ceiling is provisional until it has
+been confirmed over repeated quiet runs. The `rt-instr` CI leg that takes the
+measurement is experimental, so no pull request is blocked on it.
+
+The table reserve holds are separate holds of `as_slock`: the count that
+precedes each fill is timed on its own and is not part of the MAP figure, so
+the MAP ceiling does not bound it. No quiet-host figure was recorded for it;
+the 107.9 us above is from a loaded host, and the reserve has no ceiling until
+one is. A per-512 KiB figure (a quarter of a hold) would sit below the observed
+maximum and is not used.
+
+```rt-budget
+class: pte span, as_slock hold of one MAP call, ceiling
+command: CPUS=4 scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:18be9e0fa0ea9f9b707a85fe2723ad64b537b2a2771edc938d0e4aba6cc2cfdf
+target: qemu-system-riscv64 11.0.2 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 807000ed
+samples: 160
+max-ns: 51400
+p99-ns: 51400
+p99-method: upper bound from the observed maximum
+budget-ns: 102800
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-conditions
+class: pte span, as_slock hold of one MAP call, ceiling
+board: qemu-system-riscv64 11.0.2 virt, multi-threaded TCG
+harts: 4
+load: the pte-span probe alone in the guest; host load average 1.8 to 2.8 on 64 cores
+duration: 160 MAP calls of 2 MiB (five rounds of 64 MiB)
+method: kernel clock read before the as_slock acquire and at the accounting sample before the unlock of each call, so the tail of the critical section is omitted (pte_span_begin, pte_span_note in kernel/ext/manipulate.c); max over all calls
+instrumentation: CONFIG_INSTRUMENTATION=y
+max-ns: 51400
+p99-ns: 51400
+budget-ns: 102800
+```
+
+```rt-budget
+class: pte span, as_slock hold of one UNMAP call, ceiling
+command: CPUS=4 scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:18be9e0fa0ea9f9b707a85fe2723ad64b537b2a2771edc938d0e4aba6cc2cfdf
+target: qemu-system-riscv64 11.0.2 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 807000ed
+samples: 160
+max-ns: 26400
+p99-ns: 26400
+p99-method: upper bound from the observed maximum
+budget-ns: 102800
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-conditions
+class: pte span, as_slock hold of one UNMAP call, ceiling
+board: qemu-system-riscv64 11.0.2 virt, multi-threaded TCG
+harts: 4
+load: the pte-span probe alone in the guest; host load average 1.8 to 2.8 on 64 cores
+duration: 160 UNMAP calls of 2 MiB (five rounds of 64 MiB)
+method: kernel clock read before the as_slock acquire and at the accounting sample before the unlock of each call, so the tail of the critical section is omitted (pte_span_begin, pte_span_note in kernel/ext/manipulate.c); max over all calls
+instrumentation: CONFIG_INSTRUMENTATION=y
+max-ns: 26400
+p99-ns: 26400
+budget-ns: 102800
+```
+
 The pending-send lend (`channel_lend_pending`, run when a message send or a
 notification queues with no receiver waiting, and by a priority walk that
 reaches a SEND-blocked thread) walks the channel process's thread vector
