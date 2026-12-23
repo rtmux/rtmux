@@ -34,6 +34,7 @@ struct cpu_local_syspage {
     SYSPAGE_TYPED_SECTION(paddr_t, pgdir);
 };
 
+void aarch64_switch_ttbr1(paddr_t empty, paddr_t upper);
 extern uintptr_t aarch64_map(uintptr_t va,
                              paddr_t pa,
                              size_t sz,
