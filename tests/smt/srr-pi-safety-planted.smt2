@@ -36,12 +36,12 @@
 (pop 1)
 
 ; Invariant 3 broken: the walk drops the visited-stamp / depth cap, so a cyclic
-; wait chain does not return EDEADLK (it would spin forever).
+; wait chain does not stop the walk (it would spin forever).
 (push 1)
 (declare-const revisit Bool)
 (declare-const result (_ BitVec 2))
 (assert revisit)               ; a cycle exists
-(assert (not (= result #b01))) ; but EDEADLK was not returned
+(assert (not (= result #b01))) ; but the walk did not stop
 (check-sat) ; expect sat
 (pop 1)
 

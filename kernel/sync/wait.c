@@ -503,6 +503,30 @@ static turnstile_t *sync_thread_blocked_ts_ref(thread_t *thp);
 static void sync_turnstile_unref_deferred(turnstile_t *ts);
 static thread_t *sync_turnstile_owner_pin(turnstile_t *ts);
 
+/* Whether the mutex-only chain a walk from `waiter` read, visited[0] to
+ * visited[depth - 1] with the last owned by `waiter`, holds now. Each link,
+ * thp->blocked_on_turnstile and ts->owner, is written under sync_pi_slock, so
+ * one hold reads them all at a single instant; at most SYNC_PI_MAX_DEPTH steps.
+ * The walk's references keep each turnstile, and each turnstile's pin its
+ * owner, valid here.
+ */
+static bool prio_cycle_confirmed(const thread_t *waiter,
+                                 turnstile_t *const *visited,
+                                 unsigned depth)
+{
+    const thread_t *thp = waiter;
+    bool cycle = true;
+
+    kspinlock_lock(&sync_pi_slock);
+    for (unsigned i = 0; i < depth && cycle; i++) {
+        cycle = thp && thp->blocked_on_turnstile == visited[i];
+        thp = cycle ? visited[i]->owner : NULL;
+    }
+    cycle = cycle && thp == waiter;
+    kspinlock_unlock(&sync_pi_slock);
+    return cycle;
+}
+
 /* Carry a priority change along the wait-for chain, starting at turnstile `ts`
  * that `waiter` binds to, or at pinned thread `cur` (the caller's reference or
  * pin is consumed). A turnstile boosts its owner and continues from what the
@@ -511,9 +535,16 @@ static thread_t *sync_turnstile_owner_pin(turnstile_t *ts);
  * thread raises its channel's servers' pending loan and stops.
  *
  * Steps continue even when nothing changes, so a cycle back to `waiter` is
- * found. A revisit, SYNC_PI_MAX_DEPTH turnstiles, or an IPC hop reaching
- * `waiter` returns EDEADLK; past CONFIG_PRIO_REPLY_DEPTH IPC hops the walk
- * stops and counts prio_reply_depth_overflow. No spinlock is held across steps.
+ * found. No spinlock is held across steps, so each link is read at its own
+ * moment and the chain as read may never have existed at once: an owner may
+ * release a mutex after its link was read and then block on one `waiter` holds.
+ * Only a mutex-only cycle that prio_cycle_confirmed() still sees returns
+ * EDEADLK. A revisit, SYNC_PI_MAX_DEPTH turnstiles, an IPC hop back to `waiter`
+ * or an unconfirmed cycle stops the walk with EOK, which does not fail the
+ * lock: the waiter goes on to take the mutex or queue for it, and a real cycle
+ * through IPC ends only when a member's timeout, signal or exit breaks it. Past
+ * CONFIG_PRIO_REPLY_DEPTH IPC hops the walk stops and counts
+ * prio_reply_depth_overflow.
  */
 static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
 {
@@ -530,13 +561,13 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
 
         if (ts) {
             thread_t *owner;
+            bool owns;
             bool stop = depth == SYNC_PI_MAX_DEPTH;
 
             for (unsigned i = 0; i < depth && !stop; i++)
-                stop = visited[i] == ts; /* revisit: a cycle */
+                stop = visited[i] == ts; /* revisit: not closed at waiter */
             if (stop) {
                 sync_turnstile_unref_deferred(ts);
-                result = EDEADLK;
                 break;
             }
             visited[depth++] = ts;
@@ -547,13 +578,29 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
                 break;
             if (owner == waiter) {
                 tthread_unpin(owner);
-                result = EDEADLK;
+                if (hops == 0) { /* a chain of mutexes alone */
+                    inject_pi_cycle_confirm_window(waiter);
+                    if (prio_cycle_confirmed(waiter, visited, depth))
+                        result = EDEADLK;
+                }
                 break;
             }
+            if (waiter)
+                inject_pi_walk_owner_window(waiter);
 
+            /* Lend only while the turnstile still names owner: one that
+             * released it since had its loan recomputed by that release, and
+             * would keep a floor lent now.
+             */
             kspinlock_lock(&sync_pi_slock);
-            (void) sync_pi_target_locked(owner, floor);
+            owns = visited[depth - 1]->owner == owner;
+            if (owns)
+                (void) sync_pi_target_locked(owner, floor);
             kspinlock_unlock(&sync_pi_slock);
+            if (!owns) {
+                tthread_unpin(owner);
+                break;
+            }
             (void) prio_apply(owner, owner->dpp, 1, NULL);
 
             ts = sync_thread_blocked_ts_ref(owner);
@@ -586,7 +633,6 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
         if (hop.srv == waiter) {
             tthread_unpin(hop.srv);
             tthread_unpin(cur);
-            result = EDEADLK;
             break;
         }
 

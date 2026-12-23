@@ -22,8 +22,7 @@ struct _pool_context {
 /* inline_lock inherits priority (pi-lock.h). */
 static void pool_lock(struct _pool_properties *props)
 {
-    while (__libc_pi_lock_again(__mutex_lock(&props->inline_lock),
-                                &props->inline_lock))
+    while (__libc_pi_lock_again(__mutex_lock(&props->inline_lock)))
         ;
 }
 

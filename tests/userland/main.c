@@ -2817,6 +2817,8 @@ static const struct mode modes[] = {
     WINDOW("--mutex-handoff-loan", "mutex_handoff_loan", mutex_handoff_loan, FI_NONE),
     WINDOW("--mutex-waiting-withdrawn", "mutex_waiting_withdrawn", mutex_waiting_withdrawn,
            FI_NONE),
+    WINDOW("--pi-stale-cycle", "pi_stale_cycle", pi_stale_cycle, FI_TWO),
+    WINDOW("--pi-gone-cycle", "pi_gone_cycle", pi_gone_cycle, FI_TWO),
     CASE("--intr-before-switch", NULL, intr_before_switch),
     CHILDV("--intr-after-select", 2, 2, mode_intr_after_select),
     WINDOW_QUIET("--sync-kill-handoff", "sync kill handoff", sync_kill_handoff, FI_THREE),

@@ -426,8 +426,9 @@ static void test_schedset_keeps_loan(void)
 
 /* Case 4: a cycle through IPC. X holds M and is REPLY-blocked on Y; Y then
  * locks M. Y can never be granted M, and the walk that would boost X comes
- * back to Y through X's REPLY, so the lock fails with EDEADLK instead of
- * blocking.
+ * back to Y through X's REPLY. The walk reads the IPC links without a common
+ * lock, so it cannot tell this cycle from one already gone: Y stays queued
+ * and its own timeout ends the wait.
  */
 struct case4 {
     pthread_mutex_t *m;
@@ -479,12 +480,80 @@ static void test_reply_cycle_deadlock(void)
         return;
     (void) pthread_join(ty, NULL);
     (void) pthread_join(tx, NULL);
-    snprintf(detail, sizeof detail, "lock returned %d, want EDEADLK (%d)", k.rc,
-             EDEADLK);
-    check(k.rc == EDEADLK, "prio loan: a mutex/REPLY cycle returns EDEADLK",
+    snprintf(detail, sizeof detail, "lock returned %d, want ETIMEDOUT (%d)",
+             k.rc, ETIMEDOUT);
+    check(k.rc == ETIMEDOUT,
+          "prio loan: a mutex/REPLY cycle waits until the lock times out",
           detail);
     chan_close(k.chid, coid);
     (void) pthread_mutex_destroy(&m);
+}
+
+/* Case 4b: a cycle of mutexes alone. O holds M0 and waits on M1; the caller
+ * holds M1 and locks M0. The cycle holds when the walk looks again under the
+ * lock its links are written under, so the lock fails with EDEADLK.
+ */
+struct case4b {
+    pthread_mutex_t m0, m1;
+    atomic_int holds_m0;
+    int rc;
+};
+
+static void *case4b_owner(void *raw)
+{
+    struct case4b *k = raw;
+    struct timespec dl;
+
+    if (pthread_mutex_lock(&k->m0) != EOK)
+        return NULL;
+    set_flag(&k->holds_m0);
+    abs_deadline(&dl, 10 * POLL_MS); /* outlasts a slow host's setup */
+    k->rc = pthread_mutex_timedlock(&k->m1, &dl);
+    if (k->rc == EOK)
+        (void) pthread_mutex_unlock(&k->m1);
+    (void) pthread_mutex_unlock(&k->m0);
+    return NULL;
+}
+
+static void test_mutex_cycle_deadlock(void)
+{
+    static struct case4b k;
+    pthread_t to;
+    struct timespec dl;
+    int rc;
+    char detail[96];
+
+    memset(&k, 0, sizeof k);
+    k.rc = -1;
+    if (pi_mutex_init(&k.m0) != 0 || pi_mutex_init(&k.m1) != 0 ||
+        pthread_mutex_lock(&k.m1) != EOK) {
+        test_fail("prio loan: mutex cycle setup", "PI mutex init or lock");
+        return;
+    }
+    if (!spawn(&to, case4b_owner, &k, "prio loan: mutex cycle owner")) {
+        (void) pthread_mutex_unlock(&k.m1);
+        return;
+    }
+    (void) wait_flag(&k.holds_m0);
+    if (!test_thread_blocked(to, STATE_MUTEX)) {
+        test_fail("prio loan: mutex cycle setup", "owner did not wait on M1");
+        rc = -1;
+    } else {
+        /* Timed, so a regression fails the case instead of hanging the suite. */
+        abs_deadline(&dl, POLL_MS);
+        rc = pthread_mutex_timedlock(&k.m0, &dl);
+        if (rc == EOK)
+            (void) pthread_mutex_unlock(&k.m0);
+    }
+    (void) pthread_mutex_unlock(&k.m1);
+    (void) pthread_join(to, NULL);
+    snprintf(detail, sizeof detail,
+             "lock returned %d, want EDEADLK (%d); owner's lock %d", rc,
+             EDEADLK, k.rc);
+    check(rc == EDEADLK && k.rc == EOK,
+          "prio loan: a cycle of mutexes alone returns EDEADLK", detail);
+    (void) pthread_mutex_destroy(&k.m0);
+    (void) pthread_mutex_destroy(&k.m1);
 }
 
 /* Case 5: the REPLY depth bound. A client holding M sends down a chain of
@@ -2230,6 +2299,7 @@ void test_prio_loan(void)
     test_loan_through_reply();
     test_schedset_keeps_loan();
     test_reply_cycle_deadlock();
+    test_mutex_cycle_deadlock();
     test_reply_depth_bound();
     test_loan_after_client_timeout();
     test_loan_ends_at_msg_current_zero();
@@ -2243,4 +2313,212 @@ void test_prio_loan(void)
     test_create_starts_at_creator_prio(CS_LOAN);
     test_create_starts_at_creator_prio(CS_ABOVE);
     (void) __sched_set(0, 0, policy, &saved);
+}
+
+/* pi_stale_cycle and pi_gone_cycle: a contended PI lock's priority walk reads
+ * each link of the wait-for chain at its own moment, so the chain it reads may
+ * not hold by the time it acts on it. W holds M1 and locks M0, which O holds;
+ * the walk is held at a stall site while O changes the chain, and W must then
+ * take M0, not fail with EDEADLK.
+ *
+ * stale: the walk is held once it has read M0's owner, O; meanwhile O releases
+ * M0 and blocks on M1, which W holds. Read on from O, the chain would come back
+ * to W, though M0 is already free. The walk must see that M0 no longer names O
+ * and stop there, lending O nothing.
+ *
+ * gone: O waits on M1 with a short timeout first, so W's walk reads a cycle
+ * that holds. The walk is held before it checks the cycle again, while O's wait
+ * times out and O releases M0. Checked then, the cycle is gone.
+ *
+ * A try counts only if the release made after O's move ended the hold
+ * (site-ended). Needs /bin/inject and two harts; otherwise the case is skipped.
+ */
+#define PIC_STALL_MS 10000L
+#define PIC_O_WAIT_MS POLL_MS /* gone: O's timed lock of M1, inside the stall */
+#define PIC_LOW 10
+#define PIC_HIGH 30
+
+static struct {
+    pthread_mutex_t m0, m1;
+    pthread_t o;
+    bool gone;
+    atomic_int o_holds, o_go, o_done, w_holds, w_go;
+    int o_rc, w_rc, o_prio; /* O's priority as W's lock of M0 returns */
+} pic;
+
+static void *pic_owner(void *raw)
+{
+    struct timespec dl;
+
+    (void) raw;
+    if (test_pin_mask(1U) == -1 || set_fifo(PIC_LOW) == -1 ||
+        (pic.o_rc = pthread_mutex_lock(&pic.m0)) != EOK)
+        return NULL;
+    set_flag(&pic.o_holds);
+    while (!atomic_load(&pic.o_go))
+        sleep_ms(1);
+    if (!pic.gone)
+        (void) pthread_mutex_unlock(&pic.m0);
+    abs_deadline(&dl, pic.gone ? PIC_O_WAIT_MS : PIC_STALL_MS + POLL_MS);
+    pic.o_rc = pthread_mutex_timedlock(&pic.m1, &dl);
+    if (pic.o_rc == EOK)
+        (void) pthread_mutex_unlock(&pic.m1);
+    if (pic.gone)
+        (void) pthread_mutex_unlock(&pic.m0);
+    set_flag(&pic.o_done);
+    return NULL;
+}
+
+static void *pic_waiter(void *raw)
+{
+    (void) raw;
+    if (test_pin_mask(2U) == -1 || set_fifo(PIC_HIGH) == -1 ||
+        (pic.w_rc = pthread_mutex_lock(&pic.m1)) != EOK)
+        return NULL;
+    set_flag(&pic.w_holds);
+    while (!atomic_load(&pic.w_go))
+        sleep_ms(1);
+    pic.w_rc = pthread_mutex_lock(&pic.m0);
+    pic.o_prio = prio_of(pic.o, NULL);
+    if (pic.w_rc == EOK)
+        (void) pthread_mutex_unlock(&pic.m0);
+    (void) pthread_mutex_unlock(&pic.m1);
+    return NULL;
+}
+
+/* O changes the chain while W's walk is held: stale, O frees M0 and blocks on
+ * M1; gone, O's wait on M1 times out and O frees M0.
+ */
+static bool pic_move_owner(const char *name)
+{
+    if (pic.gone) {
+        if (wait_flag(&pic.o_done))
+            return true;
+        test_fail(name, "O's timed lock did not end");
+        return false;
+    }
+    set_flag(&pic.o_go);
+    if (test_thread_blocked(pic.o, STATE_MUTEX))
+        return true;
+    test_fail(name, "O did not block on M1");
+    return false;
+}
+
+static int pi_cycle_run(bool gone, const char *site)
+{
+    const char *name = gone ? "pi_gone_cycle fixture" : "pi_stale_cycle fixture";
+    struct stall_watch watch = {.pid = -1};
+    struct sched_param saved;
+    pthread_t w;
+    bool have_o = false, have_w = false, ended = false;
+    char arm[48], pid[16], ms[16], detail[128];
+    int policy = __sched_get(0, 0, &saved);
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(arm, sizeof arm, "stall-%s", site);
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(ms, sizeof ms, "%ld", PIC_STALL_MS);
+    memset(&pic, 0, sizeof pic);
+    pic.gone = gone;
+    pic.o_rc = pic.w_rc = pic.o_prio = -1;
+    if (policy == -1 || set_fifo(OBSERVER_PRIO) == -1 ||
+        test_pin_mask(1U) == -1 || pi_mutex_init(&pic.m0) != 0) {
+        test_fail(name, "setup");
+        goto restore;
+    }
+    if (pi_mutex_init(&pic.m1) != 0) {
+        test_fail(name, "setup");
+        goto destroy_m0;
+    }
+    have_o = spawn(&pic.o, pic_owner, NULL, "pi_cycle owner");
+    have_w = have_o && spawn(&w, pic_waiter, NULL, "pi_cycle waiter");
+    if (!have_w || !wait_flag(&pic.o_holds) || !wait_flag(&pic.w_holds)) {
+        test_fail(name, "O or W did not take its mutex");
+        goto out;
+    }
+    /* Armed once O and W hold their mutexes, so only W's lock of M0 can take
+     * the stall: in stale no other lock contends, and in gone O's lock of M1
+     * reads no cycle, W waiting on nothing yet. Gone arms before O's short
+     * timed wait starts, so that wait cannot end during the arming.
+     */
+    if (inject_run(arm, pid, ms) != 0 || stall_watch_start(&watch, site) != 0) {
+        (void) inject_run(arm, INJECT_PID_NONE, "1");
+        test_fail(name, "inject refused");
+        goto out;
+    }
+    if (gone) { /* O waits on M1, which W holds: the cycle holds */
+        set_flag(&pic.o_go);
+        if (!test_thread_blocked(pic.o, STATE_MUTEX)) {
+            (void) inject_run(arm, INJECT_PID_NONE, "1");
+            test_fail(name, "O did not block on M1");
+            goto out;
+        }
+    }
+    set_flag(&pic.w_go);
+    if (!stall_watch_entered(&watch)) { /* blocks until the watcher reports */
+        (void) inject_run(arm, INJECT_PID_NONE, "1");
+        test_fail(name, "the walk stall was not taken");
+        goto out;
+    }
+    if (!pic_move_owner(name))
+        goto out;
+    stall_watch_release(&watch);
+    (void) pthread_join(w, NULL);
+    have_w = false;
+    ended = inject_run("site-ended", site, NULL) == 0;
+    if (!ended) {
+        test_fail(name, "the hold ended before its release");
+        goto out;
+    }
+    snprintf(detail, sizeof detail,
+             "W's lock of M0 returned %d; O at %d as it returned (want %d)",
+             pic.w_rc, pic.o_prio, PIC_LOW);
+    check(pic.w_rc == EOK,
+          gone ? "a PI lock whose cycle is gone when checked again takes the "
+                 "mutex"
+               : "a PI lock whose walk read a cycle that is gone takes the "
+                 "mutex",
+          detail);
+    if (!gone)
+        check(pic.o_prio == PIC_LOW,
+              "a walk lends nothing to an owner that released the mutex",
+              detail);
+out:
+    set_flag(&pic.w_go);
+    set_flag(&pic.o_go);
+    stall_watch_finish(&watch);
+    if (have_w)
+        (void) pthread_join(w, NULL);
+    if (have_o) {
+        (void) pthread_join(pic.o, NULL);
+        if (ended) {
+            int want = gone ? ETIMEDOUT : EOK;
+
+            snprintf(detail, sizeof detail,
+                     "O's lock of M1 returned %d (want %d)", pic.o_rc, want);
+            check(pic.o_rc == want,
+                  gone ? "O's timed lock of M1 times out"
+                       : "O takes M1 once W is done",
+                  detail);
+        }
+    }
+    (void) pthread_mutex_destroy(&pic.m1);
+destroy_m0:
+    (void) pthread_mutex_destroy(&pic.m0);
+restore:
+    (void) test_pin_mask(~0U);
+    (void) __sched_set(0, 0, policy, &saved);
+    return 0;
+}
+
+int pi_stale_cycle(void)
+{
+    return pi_cycle_run(false, "pi-walk-owner");
+}
+
+int pi_gone_cycle(void)
+{
+    return pi_cycle_run(true, "pi-cycle-confirm");
 }

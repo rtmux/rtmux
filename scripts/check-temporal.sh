@@ -11,7 +11,7 @@
 #                          both block forever with a partner available (the
 #                          under-lock re-probe prevents the lost wakeup).
 #   pi-walk-terminate.pml -- the PI boost walk terminates over any chain shape
-#                          (unblocked owner => EOK, else EDEADLK).
+#                          (unblocked owner, else a stop at a cycle or the cap).
 #
 # For each model the LTL property must hold (Spin reports errors: 0).  Each also
 # has a committed non-vacuity witness: rebuilt with the guard removed

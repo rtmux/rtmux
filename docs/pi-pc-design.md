@@ -9,10 +9,13 @@ realtime POSIX mutex protocol compliance.
 `kernel/sync/wait.c` uses FreeBSD umtx-style hashed wait queues keyed by the
 user `sync_t *`.  Contended `PTHREAD_PRIO_INHERIT` mutexes now allocate a
 per-key turnstile, record the observed owner, propagate bounded inherited
-priority through nested wait chains, and return `EDEADLK` on cycle/depth-cap
-detection.  `PTHREAD_PRIO_PROTECT` mutexes store their ceiling in
-`sync_t.count` while unlocked, enter through the kernel lock path, reject
-callers above the ceiling, and boost/deboost the owner while held.
+priority through nested wait chains, and return `EDEADLK` on a mutex-only
+cycle that still holds when checked under `sync_pi_slock`; any other stop
+(depth cap, revisit, IPC cycle) does not fail the lock: the waiter goes on to
+take the mutex or queue for it.
+`PTHREAD_PRIO_PROTECT` mutexes store their ceiling in `sync_t.count` while
+unlocked, enter through the kernel lock path, reject callers above the
+ceiling, and boost/deboost the owner while held.
 
 ## Turnstile Object
 
@@ -89,9 +92,10 @@ Boost propagation walks:
 `waiter -> blocked_on_turnstile -> owner -> blocked_on_turnstile`
 
 The walk uses a visited stamp and a hard depth cap.  Default cap: 16.  On a
-cycle or cap hit, stop propagation, emit a trace/log record, and return
-`EDEADLK` to the topmost contender.  Unbounded propagation under a spinlock is
-a realtime bug.
+cycle or cap hit, stop propagation.  Only a cycle of mutexes that closes at
+the contender and still holds when every link is read again under
+`sync_pi_slock` returns `EDEADLK`; otherwise the contender stays queued.
+Unbounded propagation under a spinlock is a realtime bug.
 
 On unlock, timeout, signal/cancel, force-ready, owner death, or mutex destroy:
 
@@ -340,12 +344,25 @@ Bounds and policies:
   `prio.reply_depth_overflow` counts the stop. No error is returned: the thread
   whose change started the walk is not deadlocked. `prio-loan` case 5 builds a
   chain one longer than the bound and checks both.
-- Cycles: an explicit mutex lock that encounters a mutex-only cycle returns `EDEADLK`. An IPC hop that comes
-  back to the contending waiter (it holds the request its mutex's owner waits
-  on) is also a cycle and returns `EDEADLK` to that waiter instead of blocking
-  forever (`prio-loan` case 4). The failed lock then walks the owner's chain
-  again unconditionally (`sync_pi_recompute_chain`), taking the contender's
-  floor back out of every thread it reached. A condition waiter has already
+- Cycles: the walk reads each link at its own moment with no lock held across
+  steps, so the chain it reads may never have held at once: an owner can
+  release a mutex after its link was read and then block on one the contender
+  holds. A mutex-only cycle that closes at the contender is checked again by
+  `prio_cycle_confirmed()`, which reads every link (`blocked_on_turnstile`,
+  `ts->owner`, both written under `sync_pi_slock`) in one hold of that lock; a
+  cycle that still holds returns `EDEADLK` (`prio-loan` case 4b); for one that
+  is gone the lock goes on as for any other stop: it takes the mutex if it is
+  free by then, else queues (`--pi-gone-cycle`). A step lends the contender's
+  floor only while the turnstile still names the owner it read, and stops
+  otherwise, so an owner that released the mutex since keeps no loan
+  (`--pi-stale-cycle`). A revisit, the depth cap
+  or an IPC hop back to the contender cannot be confirmed that way, so the
+  contender stays queued and a real cycle through IPC ends at a member's
+  timeout, signal or exit (`prio-loan` case 4): an untimed lock in such a
+  cycle does not return, so a caller that can meet one uses a timed lock. A lock that fails with
+  `EDEADLK` then walks the owner's chain again unconditionally
+  (`sync_pi_recompute_chain`), taking the contender's floor back out of every
+  thread it reached. A condition waiter has already
   released its mutex before its reacquire encounters the cycle. The walk stops
   at the same bound, and the waiter stays queued for handoff. The
   `--cond-pi-cycle` fixture times out another participant and verifies that
@@ -386,7 +403,7 @@ point, and the runtime probe that covers the lock-free C the model does not:
 | --- | --- | --- |
 | No priority leak: effective priority returns to base once the last waiter leaves | `sync_pi_recompute_owner()` refreshes `pi_loan` from the owner's remaining owned turnstiles (`sync_pi_target_locked`) and `prio_apply()` reapplies `max(base, loans)` on the unlock / timeout / cancel / owner-death path (`kernel/sync/wait.c`); linearizes at the `pi_loan` store under `sync_pi_slock` when the waiter set empties | `rt-check` PI rows in `docs/rt-budgets.md`; the `pi-inversion` test; `prio-loan` cases 1 and 2 |
 | A boost never lowers the owner below its waiter | `prio_chain_walk()` turnstile step: `sync_pi_target_locked(owner, floor)` with `floor = waiter->priority` folds the waiter into `pi_loan` (`kernel/sync/wait.c`); linearizes at that store under `sync_pi_slock` | `pi-inversion` / `pi-inversion-xfail`; `rt-check` |
-| Bounded PI walk: a cycle or over-deep chain returns `EDEADLK` (no unbounded spinlock work) | `prio_chain_walk()` visited-stamp + `SYNC_PI_MAX_DEPTH` cap + self-cycle check, the last also on an IPC hop back to the waiter (`kernel/sync/wait.c`); linearizes at the revisit / cap / self test at each iteration head | `CONFIG_LOCK_DEBUG` bounded chain-lock hold; `rt-check`; `prio-loan` case 4 |
+| Bounded PI walk: a cycle or over-deep chain stops the walk (no unbounded spinlock work); only a confirmed mutex-only cycle returns `EDEADLK` | `prio_chain_walk()` visited-stamp + `SYNC_PI_MAX_DEPTH` cap + self-cycle check, also on an IPC hop back to the waiter; `prio_cycle_confirmed()` rereads a mutex-only self-cycle under `sync_pi_slock` (`kernel/sync/wait.c`); linearizes at the revisit / cap / self test at each iteration head, and a confirmed cycle at that hold | `CONFIG_LOCK_DEBUG` bounded chain-lock hold; `rt-check`; `prio-loan` cases 4 and 4b; `--pi-stale-cycle`; `--pi-gone-cycle` |
 | No thread runs on two harts | the locked ready-list unlink in `select_thread_default()` / `dispatch_unlink_ready()` (`kernel/sched/dispatch.c:206,257`; `runcpu`/`STATE_RUNNING` are published afterward, not the claim); linearizes at the ready-node unlink under the dispatch lock | `CONFIG_LOCK_DEBUG` under SMP; the `thread_destroy` "stuck active on hart" FATAL guard; reference-host `CPUS=8` `rt-check` |
 | No transition acts on a stale (recycled `pid`,`tid`) receiver | `sync_lookup_owner_pin()` process-vector resolve + `tid` recheck + `tthread_pin()`, plus the stale-owner guard that refuses an already-cleared owner word (`kernel/sync/wait.c`); linearizes at the `tid` recheck and pin before first use | the RCU litmus (`tests/litmus/rcu-sched-qs-publish.litmus`); the `blocked_on`/`rcvid` UAF regression; `rt-check` |
 | Base and loans are separate: a base change keeps every live loan, and the base returns once the loans end | `thread_effective_prio()` = `max(real_priority, pi_loan, msg_loan, pend_loan)` (`kernel/include/thread-prio.h`); `sched_thread()` and the sporadic drop/return write only `thread_set_base_prio()`; linearizes at `prio_apply()`'s adjust after the base or loan store | `prio-loan` cases 1, 3 and 6; `make check-prio-writes` |

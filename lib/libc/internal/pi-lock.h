@@ -27,21 +27,17 @@
 #define LIBC_PI_MUTEX_INITIALIZER \
     {RTMUX_SYNC_NONRECURSIVE | RTMUX_SYNC_PRIOINHERIT, RTMUX_SYNC_INITIALIZER}
 
-/* Whether to try lock m again after it returned err. Callers have no way on
+/* Whether to try a lock again after it returned err. Callers have no way on
  * without the lock, so a contended inheriting lock keeps waiting where a plain
- * one would have blocked:
- *   EAGAIN : the kernel had no turnstile to give.
- *   EDEADLK: its priority walk met a cycle, unless the caller owns m itself.
- *            The walk reads each owner and wait in turn, unlocked, so the
- *            cycle can be one that is already gone.
+ * one would have blocked: EAGAIN means the kernel had no turnstile to give.
  * Sleep, letting a lower-priority owner run and release it, as roottask's
- * root_mutex_lock does, keeping the caller's errno. Any other error, or a
- * re-lock by the owner, would leave the caller going on unlocked: trap.
+ * root_mutex_lock does, keeping the caller's errno. Any other error would leave
+ * the caller going on unlocked: trap. That includes EDEADLK, a re-lock by the
+ * owner or a cycle of mutexes the kernel saw hold at once, both bugs here.
  */
-static inline bool __libc_pi_lock_again(int err, const pthread_mutex_t *m)
+static inline bool __libc_pi_lock_again(int err)
 {
-    if (err == EAGAIN || (err == EDEADLK && (m->owner & ~RTMUX_SYNC_WAITING) !=
-                                                LIBC_TLS()->__owner)) {
+    if (err == EAGAIN) {
         struct timespec delay = {.tv_nsec = 1000000};
         int saved = errno;
 
@@ -57,7 +53,7 @@ static inline bool __libc_pi_lock_again(int err, const pthread_mutex_t *m)
 /* Take m, an inheriting lock, as __libc_pi_lock_again says. */
 static inline void __libc_pi_lock(pthread_mutex_t *m)
 {
-    while (__libc_pi_lock_again(pthread_mutex_lock(m), m))
+    while (__libc_pi_lock_again(pthread_mutex_lock(m)))
         ;
 }
 #else
