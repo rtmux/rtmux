@@ -114,7 +114,6 @@ void kernel_init(int argc, char *argv[], char *env[])
     init_cpu();
 
     /* After init_cpu(), which sets up the interrupt tables. */
-    extern void cpu_board_interrupt_init(void);
     cpu_board_interrupt_init();
 
     /* Remaining arguments are for roottask. */

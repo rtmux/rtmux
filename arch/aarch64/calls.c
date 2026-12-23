@@ -11,7 +11,6 @@
 
 #define _RTMUX_NO_SYSCALL_PROTOS
 #include <core/globals.h>
-extern void cpu_console_write(const char *, unsigned long);
 
 /* ksys_dbgprint — kcall handler for __KSYS_DBGPRINT (slot 3).
  *

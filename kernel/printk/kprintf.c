@@ -12,7 +12,6 @@
 #include <bitops.h>
 #include <core/globals.h>
 #include <cpu-inline.h>
-extern void cpu_console_write(const char *, unsigned long);
 
 atomic_uint kprintf_slock;
 static int at_bol = 1; /* at beginning of line: print [cpu] prefix */
