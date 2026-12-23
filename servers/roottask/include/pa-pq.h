@@ -17,6 +17,8 @@
 #ifndef _ROOTTASK_PA_PQ_H
 #define _ROOTTASK_PA_PQ_H
 
+#include <stdbool.h>
+#include <string.h>
 #include <sys/types.h>
 #include <private/priv-calls.h>
 #include <private/pa-pq-op.h>
@@ -110,6 +112,157 @@ static inline void pa_pq_set_inuse_next(struct pa_quantum *pq,
                                         struct pa_quantum *next)
 {
     (void) _pa_pq_op(pq, PA_PQ_SET_INUSE_NEXT, (uintptr_t) next, 0);
+}
+
+/* Flags, blk, run, qpos and next of pq in one call, for a walk of the chain
+ * that would read three or more of them. The values are as of one moment. Only
+ * the fields a quantum in use holds are meaningful (qpos and next).
+ */
+static inline void pa_pq_node(struct pa_quantum *pq, struct pa_pq_node *out)
+{
+    struct kcall_args_pa_pq_op kap;
+
+    /* A refused call leaves *out zero: not in use, so a stale entry. */
+    memset(&kap, 0, sizeof kap);
+    kap.pq = pq;
+    kap.op = PA_PQ_GET_NODE;
+    (void) syscall_priv(__KSYS_PRIV_PA_PQ_OP, &kap);
+    *out = kap.node;
+}
+
+/* Range accessors: one privileged call for a run of up to PA_PQ_RANGE_MAX
+ * quanta where the single-quantum accessors above take one call for each. They
+ * cover only quanta of the kernel's array; a fake quantum, or a run that leaves
+ * the array, is refused (EINVAL), and the callers below then go a quantum at a
+ * time as before.
+ */
+
+/* Read the flags of n quanta from pq into out. 0, or an errno. */
+static inline int pa_pq_flags_range(struct pa_quantum *pq,
+                                    unsigned n,
+                                    uint16_t *out)
+{
+    struct kcall_args_pa_pq_op kap;
+
+    memset(&kap, 0, sizeof kap);
+    kap.pq = pq;
+    kap.op = PA_PQ_GET_FLAGS_RANGE;
+    kap.n = n;
+    kap.buf = out;
+    return (int) syscall_priv(__KSYS_PRIV_PA_PQ_OP, &kap);
+}
+
+/* On each of the n quanta from pq whose flags have (flags & tmask) == tval, set
+ * flags = (flags & ~clr) | set.
+ *
+ * Returns how many matched the test and were written. A tmask of 0 and tval of
+ * 0 changes every one. n is at most PA_PQ_RANGE_MAX.
+ */
+static inline unsigned pa_pq_modify_flags_range(struct pa_quantum *pq,
+                                                unsigned n,
+                                                unsigned set,
+                                                unsigned clr,
+                                                unsigned tmask,
+                                                unsigned tval)
+{
+    struct kcall_args_pa_pq_op kap;
+    unsigned i, changed;
+
+    memset(&kap, 0, sizeof kap);
+    kap.pq = pq;
+    kap.op = PA_PQ_MODIFY_FLAGS_RANGE;
+    kap.set = set;
+    kap.clr = clr;
+    kap.n = n;
+    kap.tmask = tmask;
+    kap.tval = tval;
+    if (syscall_priv(__KSYS_PRIV_PA_PQ_OP, &kap) == 0)
+        return (unsigned) kap.result;
+
+    /* Not a run of the array: a quantum at a time. A fake quantum is one record
+     * for its whole run, so it is the one to change.
+     */
+    if (pa_pq_blk(pq) == PAQ_BLK_FAKE)
+        n = 1;
+    for (changed = 0, i = 0; i < n; i++) {
+        if ((pa_pq_flags(pq + i) & tmask) == tval) {
+            (void) pa_pq_modify_flags(pq + i, set, clr);
+            changed++;
+        }
+    }
+    return changed;
+}
+
+/* The quanta of the next call over n left: at most PA_PQ_RANGE_MAX. */
+static inline unsigned pa_pq_chunk(size_t n)
+{
+    return n < PA_PQ_RANGE_MAX ? (unsigned) n : PA_PQ_RANGE_MAX;
+}
+
+/* Modify the flags of any number of quanta, PA_PQ_RANGE_MAX to a call. */
+static inline void pa_pq_modify_flags_all(struct pa_quantum *pq,
+                                          size_t n,
+                                          unsigned set,
+                                          unsigned clr,
+                                          unsigned tmask,
+                                          unsigned tval)
+{
+    while (n) {
+        unsigned c = pa_pq_chunk(n);
+
+        (void) pa_pq_modify_flags_range(pq, c, set, clr, tmask, tval);
+        pq += c;
+        n -= c;
+    }
+}
+
+/* A window onto the flags of the quanta from one start, read PA_PQ_RANGE_MAX at
+ * a time as the walk moves along. The values are a snapshot: another thread's
+ * change to a quantum after its window was read is not seen, as one a moment
+ * after a single read was not.
+ */
+struct pa_pq_win {
+    struct pa_quantum *base; /* quantum 0 of the window's walk */
+    size_t count;            /* quanta in the walk */
+    size_t first;            /* index of f[0] */
+    unsigned have;           /* valid entries in f */
+    bool single;             /* the range call was refused: one at a time */
+    bool fake;               /* ... and base is a fake run: one record */
+    uint16_t f[PA_PQ_RANGE_MAX];
+};
+
+static inline void pa_pq_win_init(struct pa_pq_win *w,
+                                  struct pa_quantum *base,
+                                  size_t count)
+{
+    w->base = base;
+    w->count = count;
+    w->first = 0;
+    w->have = 0;
+    w->single = false;
+    w->fake = false;
+}
+
+/* Flags of quantum i of the walk, i < count; a window is read when i is not in
+ * the one held. i may move in either direction.
+ */
+static inline unsigned pa_pq_win_flags(struct pa_pq_win *w, size_t i)
+{
+    if (i < w->first || i - w->first >= w->have) {
+        unsigned n = pa_pq_chunk(w->count - i);
+
+        w->first = i;
+        if (w->single || pa_pq_flags_range(w->base + i, n, w->f) != 0) {
+            if (!w->single) {
+                w->single = true;
+                w->fake = pa_pq_blk(w->base) == PAQ_BLK_FAKE;
+            }
+            w->f[0] = (uint16_t) pa_pq_flags(w->fake ? w->base : w->base + i);
+            n = 1;
+        }
+        w->have = n;
+    }
+    return w->f[i - w->first];
 }
 
 #endif /* _ROOTTASK_PA_PQ_H */

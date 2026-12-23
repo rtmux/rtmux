@@ -155,14 +155,18 @@ static int pq_init_run(void *dst, size_t len, void *d)
         } else {
             void *endp;
             void *run = NULL; /* the first page of a run still to zero */
+            struct pa_pq_win zw;
+            size_t zi = 0;
             int rc;
+
+            pa_pq_win_init(&zw, pq, (len + QUANTUM_SIZE - 1) >> QUANTUM_BITS);
 
             /* The run is physically contiguous, so consecutive pages that need
              * zeroing go to the kernel as one range; it bounds each call.
              */
             endp = (uint8_t *) dst + len;
             do {
-                if (pa_pq_flags(pq) & PAQ_FLAG_ZEROED) {
+                if (pa_pq_win_flags(&zw, zi) & PAQ_FLAG_ZEROED) {
                     if (run && (rc = pq_zero(mm->obj_ref->pid, PIECE_PA(run),
                                              (size_t) ((uint8_t *) dst -
                                                        (uint8_t *) run),
@@ -182,7 +186,7 @@ static int pq_init_run(void *dst, size_t len, void *d)
                      * in the OBJECT_MEM_FD case.
                      */
                 }
-                ++pq;
+                ++zi;
                 dst = (uint8_t *) dst + QUANTUM_SIZE;
             } while (dst < endp);
             if (run &&
@@ -283,16 +287,19 @@ static int pq_init_run(void *dst, size_t len, void *d)
  * the page is inited or not. RUSH1: Can only do the MAP_NOINIT if _all_ mmap's
  * to this RUSH1: page are MAP_NOINIT.
  */
-#define INIT_REQUIRED(mmf, pq)                    \
-    (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED) && \
-     ((pa_pq_flags(pq) & PAQ_FLAG_INIT_REQUIRED) || !((mmf) & MAP_NOINIT)))
+static inline bool init_required(unsigned mmf, unsigned f)
+{
+    return !(f & PAQ_FLAG_INITIALIZED) &&
+           ((f & PAQ_FLAG_INIT_REQUIRED) || !(mmf & MAP_NOINIT));
+}
 
 
 /* pmem-walk callback that initializes runs of pages needing init.
  *
  * Skips pages already initialized or not requiring init, then maps and
  * initializes each contiguous run that does, marking the quanta
- * PAQ_FLAG_INITIALIZED. Parameters:
+ * PAQ_FLAG_INITIALIZED. The flags are read a window of quanta at a time and
+ * each skipped or initialized stretch is marked by one call. Parameters:
  *   obp : object being walked (unused here)
  *   off : object offset of this quantum range (unused here)
  *   pq  : first quantum of the range
@@ -309,8 +316,9 @@ static int pq_init(path_object_t *obp,
     struct data *data = d;
     int r;
     struct mm_map *mm;
+    struct pa_pq_win w;
+    size_t at = 0; /* quanta of the range passed */
     size_t i;
-    size_t j;
 
 #ifndef NDEBUG
     /* Check to make sure we've allocated pmem for the whole range */
@@ -320,46 +328,48 @@ static int pq_init(path_object_t *obp,
 #define INIT_MPW_FLAGS (MPW_HOLES | MPW_SYSRAM)
 #endif
     mm = data->mm;
+    pa_pq_win_init(&w, pq, num);
 
     for (;;) {
         /* skip over pages that don't need initialization */
-        for (;;) {
-            if (num == 0)
-                return EOK;
-            if (INIT_REQUIRED(mm->mmap_flags, pq))
-                break;
-            if (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED)) {
-                (void) pa_pq_modify_flags(pq, PAQ_FLAG_INITIALIZED,
-                                          PAQ_FLAG_INIT_REQUIRED);
-            }
-            ++pq;
-            data->va += QUANTUM_SIZE;
-            --num;
+        size_t skip_start = at;
+
+        while (at < num &&
+               !init_required(mm->mmap_flags, pa_pq_win_flags(&w, at)))
+            at++;
+
+        /* Mark those not yet initialized: the test is on the flags as they are
+         * now, so a page another thread marked meanwhile keeps its own.
+         */
+        if (at > skip_start) {
+            pa_pq_modify_flags_all(
+                pq + skip_start, at - skip_start, PAQ_FLAG_INITIALIZED,
+                PAQ_FLAG_INIT_REQUIRED,
+                PAQ_FLAG_INITIALIZED | PAQ_FLAG_INIT_REQUIRED, 0);
+            data->va += (at - skip_start) << QUANTUM_BITS;
         }
+        if (at == num)
+            return EOK;
+
         /* find the run of pages that need initialization; */
-        data->pq = pq;
+        data->pq = pq + at;
         data->init_run_start = data->va;
-        i = 0;
-        for (;;) {
-            ++pq;
-            ++i;
-            if (i >= num)
-                break;
-            if (!INIT_REQUIRED(mm->mmap_flags, pq))
-                break;
-        }
+        i = 1;
+        while (at + i < num &&
+               init_required(mm->mmap_flags, pa_pq_win_flags(&w, at + i)))
+            i++;
+
         /* do the initialization */
         r = pte_temp_map(mm->obj_ref->adp, data->va, data->pq, mm,
                          i << QUANTUM_BITS, pq_init_run, d);
         if (r != EOK)
             return r;
         data->fresh = 1;
-        pq = data->pq;
-        for (j = 0; j < i; ++j, ++pq) {
-            (void) pa_pq_modify_flags(pq, PAQ_FLAG_INITIALIZED,
-                                      PAQ_FLAG_INIT_REQUIRED);
-        }
-        num -= i;
+        pa_pq_modify_flags_all(pq + at, i, PAQ_FLAG_INITIALIZED,
+                               PAQ_FLAG_INIT_REQUIRED, 0, 0);
+        at += i;
+        /* The init may have waited on a server: read the rest afresh. */
+        pa_pq_win_init(&w, pq, num);
     }
 }
 
@@ -473,45 +483,53 @@ static int pq_map(path_object_t *obp,
             }
         }
     } else {
+        struct pa_pq_win w;
+        size_t at = 0; /* quanta of the range passed */
+
+        pa_pq_win_init(&w, pq, num);
         data->va = start + NQUANTUM_TO_LEN(num);
         curr = start;
         for (;;) {
+            size_t skip_start = at;
+
             /* Skip over non-initialized regions */
-            for (;;) {
-                if (num == 0)
-                    return EOK;
-                if (pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED)
-                    break;
-                if (mmap_flags & PROT_EXEC) {
-                    pa_pq_or_flags(pq, PAQ_FLAG_HAS_INSTRS);
-                }
-                ++pq;
-                curr += QUANTUM_SIZE;
-                paddr += QUANTUM_SIZE;
-                --num;
-            }
+            while (at < num &&
+                   !(pa_pq_win_flags(&w, at) & PAQ_FLAG_INITIALIZED))
+                at++;
+            if ((mmap_flags & PROT_EXEC) && at > skip_start)
+                pa_pq_modify_flags_all(pq + skip_start, at - skip_start,
+                                       PAQ_FLAG_HAS_INSTRS, 0, 0, 0);
+            curr += (at - skip_start) << QUANTUM_BITS;
+            paddr += (at - skip_start) << QUANTUM_BITS;
+            if (at == num)
+                return EOK;
+
             paq_flag_intersection = ~0U;
             start = curr;
             /* Find run of init'd pages */
             i = 0;
-            for (;;) {
-                unsigned cur_flags = pa_pq_flags(pq);
-                paq_flag_intersection &= cur_flags;
-                if ((data->flags & MR_WRITE) && !file_shared) {
-                    pa_pq_or_flags(pq, PAQ_FLAG_MODIFIED);
-                }
+            {
+                unsigned any_instrs = 0;
+
+                do {
+                    unsigned cur_flags = pa_pq_win_flags(&w, at + i);
+
+                    paq_flag_intersection &= cur_flags;
+                    any_instrs |= cur_flags & PAQ_FLAG_HAS_INSTRS;
+                    ++i;
+                } while (at + i < num &&
+                         (pa_pq_win_flags(&w, at + i) & PAQ_FLAG_INITIALIZED));
+                curr += (size_t) i << QUANTUM_BITS;
+                if ((data->flags & MR_WRITE) && !file_shared)
+                    pa_pq_modify_flags_all(pq + at, i, PAQ_FLAG_MODIFIED, 0, 0,
+                                           0);
                 if (!(mmap_flags & PROT_EXEC) && data->icache_check &&
-                    (cur_flags & PAQ_FLAG_HAS_INSTRS)) {
-                    pa_pq_and_not_flags(pq, PAQ_FLAG_HAS_INSTRS);
+                    any_instrs) {
+                    pa_pq_modify_flags_all(pq + at, i, 0, PAQ_FLAG_HAS_INSTRS,
+                                           PAQ_FLAG_HAS_INSTRS,
+                                           PAQ_FLAG_HAS_INSTRS);
                     need_dcache_flush_for_icache = 1;
                 }
-                curr += QUANTUM_SIZE;
-                ++pq;
-                ++i;
-                if (i == num)
-                    break;
-                if (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED))
-                    break;
             }
             if ((data->flags & MR_WRITE) || file_shared) {
                 mask = ~0U;
@@ -532,7 +550,7 @@ static int pq_map(path_object_t *obp,
             if (r != EOK)
                 break;
             paddr += i << QUANTUM_BITS;
-            num -= i;
+            at += i;
             if (data->icache_check) {
                 unsigned cache_flags = 0;
 

@@ -6312,6 +6312,10 @@ The lock windows these paths keep are in `scripts/preempt-inventory.txt`
 
 #### Where create+join time goes, by phase
 
+The tables of this subsection down to "Batching the page-quantum calls" are
+the profile before roottask read quanta in ranges; that subsection gives the
+figures after.
+
 `syscall_testing --create-phase` splits a create+join into the call that
 creates (`create`: `pthread_create` to its return) and the call that joins
 (`join`). It runs each on the default stack, which the kernel has roottask map
@@ -6398,7 +6402,8 @@ The dominant phase is therefore roottask's MAP of the thread's stack, 71% of a
 create+join, and with its UNMAP 99%. Thread creation proper (kernel
 `thread_create`, TLS, first schedule) is about 3600 instructions. This is not a
 QEMU or host artefact: the instruction clock counts guest instructions, the
-count is the same on QEMU 8.2.2 and 11, and no idle time is in it (the
+count differs between QEMU 8.2.2 and 11 (8.2.2 reads about twice per
+instruction, see the config line below), and no idle time is in it (the
 instruction and nanosecond figures differ by exactly the clock's factor of
 two). The milliseconds are scaled by the translator's speed, which is slower on
 trap-heavy code than silicon would be, but the 1660 privileged calls and the
@@ -6406,6 +6411,82 @@ trap-heavy code than silicon would be, but the 1660 privileged calls and the
 cost in creation as opposed to teardown was half right: the thread's own create
 and destroy are each under 1%, and the stack's map (create side) and unmap
 (join side) are the cost.
+
+#### Batching the page-quantum calls
+
+Roottask cannot read the kernel's page-quantum array, and the profile above
+shows what that cost: about 1660 `PA_PQ_OP` calls per create+join, one for
+each field it read or wrote, six or more for every page of a map and four for
+every page of an unmap, plus a pass down the object's chain for each of the
+phases of a map. Three changes cut them, none of which gives roottask more of
+the array than it had:
+
+- Two range ops of `PA_PQ_OP`, `PA_PQ_GET_FLAGS_RANGE` (the flags of up to 256
+  consecutive quanta into a roottask array) and `PA_PQ_MODIFY_FLAGS_RANGE` (on
+  each of up to 256 quanta whose flags match a test, one read-modify-write of
+  the flags, with the count changed in the result). A map or an unmap reads a
+  window of flags once, decides from it as the single reads did, and marks each
+  stretch of pages it passes with one call.
+- `PA_PQ_GET_NODE`, which gives flags, `blk`, `run`, `qpos` and `next` of one
+  quantum in one call. A walk of an object's chain (insert, walk, delete)
+  asked for three to six of them for each node.
+- The one-quantum ops are unchanged, and roottask goes back to them when a
+  range is refused, which is what a fake quantum (one in roottask's own heap)
+  gets.
+
+The range ops take only quanta of the kernel's array, checked as a whole
+before the first is read or written: a count of 0 or above
+`PA_PQ_RANGE_MAX`, a start that is not on a quantum boundary of the array, and
+a run that ends past its end (no sum of start and count is formed, so a huge
+count cannot wrap) fail with `EINVAL` and change nothing. The destination of a
+read is checked as a user slice (`EFAULT`, with nothing written, when its first
+or last byte is not writable). A range call is a fixed cost of about 1570
+instructions (trap entry and exit, dispatch) and at most about 18 for each
+further quantum, measured with `rdinstret` around the call on one hart of
+QEMU 8.2.2, whose count is about twice QEMU 11's: 1572 for one quantum of a
+modify, 6162 for a modify of 256, the cap, and 5776 for a read of 256. The
+built loop is about 10 instructions a quantum. With interrupts off that is
+at most about 6200 instructions for either op. It is an instruction count on an emulator, not a time on
+hardware, so no claim is made against the 100 us budget; a longer run is
+several calls.
+
+The same one-hart instruction-clock run, QEMU 11, mean of 200, three passes
+agreeing to 0.02%, before and after (instructions per operation):
+
+| Phase | Before | After |
+| --- | --- | --- |
+| Stack map, roottask MAP (in `create`) | 985700 | 331400 |
+| Stack unmap, roottask UNMAP (in `join`) | 383400 | 87800 |
+| Everything else (create, first schedule, TLS, exit, join) | 12500 | 12500 |
+| Create+join, default stack | 1381600 | 431700 |
+
+The before column is a second run of the tree of the first table, which has
+1380600 and 11500 elsewhere: 1000 apart in 1.4 million.
+
+| Region | MAP before | MAP after | UNMAP before | UNMAP after |
+| --- | --- | --- | --- | --- |
+| 4 KiB | 194909 | 105133 | 129826 | 73197 |
+| 16 KiB | 213564 | 110506 | 135860 | 73616 |
+| 64 KiB | 287895 | 131348 | 159733 | 74924 |
+| 256 KiB | 585909 | 216103 | 255403 | 80453 |
+| 1 MiB | 1780578 | 556367 | 638837 | 102155 |
+
+A MAP is now about 103000 plus 1770 per page (6220 before), an UNMAP about
+73000 plus 114 per page (1996 before). What is left of the per-page cost of a
+map is the kernel's zeroing of the page, and the fixed part is the rest of the
+privileged calls of a map and an unmap (the allocation, the chain, the
+page-table work), not touched here. The caller's-stack rows (6447 and 6008) did
+not move, as they take neither path.
+
+```perf-evidence
+claim: roottask reads and marks the quanta of a map or unmap a range at a time, and walks an object's chain a node at a call
+metric: instructions per operation of syscall_testing --create-phase: pthread_create plus pthread_join on the default stack, and mmap plus munmap by size
+command: EMU_ICOUNT=1 CPUS=1 scripts/emu.sh, log in and run syscall_testing --create-phase (interactive, no automated mode), tree before and after the change
+config: RV64 QEMU 11 virt, 1 hart, 256 MiB, single-thread TCG icount shift=1 sleep=off, bundled OpenSBI, defconfig, xPack GCC; on QEMU 8.2.2, where rdinstret counts differently, create+join is 864000 after and 2765000 before
+baseline: create+join 1381600, region MAP 189000 + 6220 per page, UNMAP 128000 + 1996 per page
+result: create+join 431700 (3.2 times fewer), region MAP 103000 + 1770 per page, UNMAP 73000 + 114 per page
+rollback-threshold: a create+join above 700000 instructions, or a per-page UNMAP above 1000, on the same run withdraws the claim
+```
 
 ### Timer vector scan on thread exit
 

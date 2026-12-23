@@ -60,14 +60,14 @@ static int clean_pmem(path_object_t *obp,
         }
         data->flags |= PAQ_FLAG_INITIALIZED | PAQ_FLAG_INUSE;
     } else {
-        vaddr = mm->start + (uintptr_t) (off - mm->offset);
-        do {
-            unsigned pq_flags;
+        struct pa_pq_win w;
+        size_t at;
 
-            pq_flags = pa_pq_flags(pq);
-            if (data->unmap_flags & MM_UNMAP_INIT_REQUIRED) {
-                pa_pq_or_flags(pq, PAQ_FLAG_INIT_REQUIRED);
-            }
+        vaddr = mm->start + (uintptr_t) (off - mm->offset);
+        pa_pq_win_init(&w, pq, num);
+        for (at = 0; at < num; at++) {
+            unsigned pq_flags = pa_pq_win_flags(&w, at);
+
             data->flags |= pq_flags | PAQ_FLAG_INUSE;
             if (pq_flags & PAQ_FLAG_HAS_SYNC) {
                 process_t *prp = data->prp;
@@ -80,8 +80,9 @@ static int clean_pmem(path_object_t *obp,
             }
             vaddr += QUANTUM_SIZE;
             paddr += QUANTUM_SIZE;
-            ++pq;
-        } while (--num != 0);
+        }
+        if (data->unmap_flags & MM_UNMAP_INIT_REQUIRED)
+            pa_pq_modify_flags_all(pq, num, PAQ_FLAG_INIT_REQUIRED, 0, 0, 0);
     }
     return EOK;
 }
