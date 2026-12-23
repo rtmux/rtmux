@@ -896,6 +896,22 @@ if test "$rtmux_run" = "gpio-latency"; then
     exec /bin/sh -i
 fi
 
+if test "$rtmux_run" = "trace-switch"; then
+    /sbin/logger
+    /sbin/virtio-mmio
+    /sbin/virtio-mmio --register-boot
+    echo "RTMux trace-switch: BEGIN"
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && /bin/irq-latency --switch-kcall; then
+        echo "RTMux trace-switch: PASS"
+    else
+        echo "RTMux trace-switch: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Hard-IRQ to IST-dispatch span probe: drives the goldfish-rtc IST while
 # draining the kernel trace ring so rt-trace-sched can report the IRQ_CLAIM to
 # IST_DISPATCH span. Needs the instrumented build and the virtio-mmio bus for

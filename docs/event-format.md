@@ -206,6 +206,12 @@ and waits for one RTC interrupt. It rejects any record other than a buffer
 sequence record. The second IRQ run uses `--no-raw` to repeat the checks
 without adding another set of samples to the latency report.
 
+The four-hart `trace-switch` mode holds a worker in the nanosleep handler
+while tracing kcall exits. It stops tracing, clears the ring and starts an
+INT-only capture before releasing the worker. The IRQ probe checks that no
+kcall exit reached the new capture. This mode needs debug injection and
+runs separately from the IRQ latency measurement.
+
 Use a single trace controller in a disposable guest. The trace API has no
 controller ownership. If `SETLINEARMODE` fails, the capture retains the
 buffer. On a later setup failure before tracing starts, the normal modes

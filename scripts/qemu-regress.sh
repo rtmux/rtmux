@@ -2355,7 +2355,7 @@ case "$MODE" in
         fi
         exit 0
         ;;
-    tracelogger|tracelogger-kcall|tracelogger-irq|tracelogger-pi|tracelogger-lkl-fsd|tracelogger-lkl-netd|tracelogger-lkl-netd-default)
+    trace-switch|tracelogger|tracelogger-kcall|tracelogger-irq|tracelogger-pi|tracelogger-lkl-fsd|tracelogger-lkl-netd|tracelogger-lkl-netd-default)
 
         # Drains the kernel instrumentation ring to userland (CTF-exporter first
         # increment); requires a CONFIG_INSTRUMENTATION=y build. Drop the "-T"
@@ -4628,6 +4628,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^irq-notify: PASS hook vectors refused[[:space:]]*$' || return 1
     fi
 
+    if [ "$MODE" = "trace-switch" ]; then
+        require_log_patterns_in_order "$log" "kcall across a class change" \
+            '^irq-latency: switched from KCALLEXIT to INT during nanosleep' \
+            '^irq-latency: PASS ' || return 1
+    fi
     if [ "$MODE" = "tracelogger-irq" ]; then
         local irq_run=(
             '^irq-latency: seed=[0-9]+ '

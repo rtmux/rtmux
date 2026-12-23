@@ -29,7 +29,10 @@
  */
 
 #include <errno.h>
+#include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +47,8 @@
 
 #include <arch/plic-vector.h>
 
+#include "../inject-serve.h"
+#include "probe-util.h"
 #include "rtc-probe.h"
 
 #define LAT_ITERS 50
@@ -130,12 +135,65 @@ static int drain_ring(volatile tracebuf_t *ring, struct drain *d)
     return 0;
 }
 
+static void *trace_sleeper(void *arg)
+{
+    atomic_int *go = arg;
+
+    if (pin_to_cpu(1) == -1)
+        return arg;
+    while (!atomic_load(go))
+        sched_yield();
+    return sleep_ms(1) == 0 ? NULL : arg;
+}
+
+/* The trap records a kcall exit before switching threads. Hold the sleeper
+ * inside its handler so the call enters under KCALLEXIT and returns under
+ * INT. SETLINEARMODE discards the first capture after STOP.
+ */
+static int switch_capture(void)
+{
+    unsigned calls[] = {RTMUX_TRACE_ADDCLASS, RTMUX_TRACE_KCALLEXIT};
+    unsigned irq[] = {RTMUX_TRACE_ADDCLASS, RTMUX_TRACE_INT};
+    struct inject_serve srv;
+    atomic_int go = 0;
+    pthread_t t;
+    void *result;
+    bool armed, ok = false;
+
+    if (pin_to_cpu(0) == -1 || inject_serve_start_on(&srv, 1) != 0)
+        return -1;
+    if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
+        trace_event(calls) == -1 || trace_cmd(RTMUX_TRACE_START) == -1 ||
+        pthread_create(&t, NULL, trace_sleeper, &go) != 0)
+        goto out;
+
+    armed = inject_serve_cmd(&srv, "stall-timeout-start %d %d 5000",
+                             (int) getpid(), (int) t) == 0;
+    atomic_store(&go, 1);
+    if (armed) {
+        ok = inject_serve_cmd(&srv, "site-wait timeout-start") == 0 &&
+             trace_cmd(RTMUX_TRACE_STOP) != -1 &&
+             trace_cmd(RTMUX_TRACE_SETLINEARMODE) != -1 &&
+             trace_cmd(RTMUX_TRACE_DELALLCLASSES) != -1 &&
+             trace_event(irq) != -1 && trace_cmd(RTMUX_TRACE_START) != -1;
+        if (inject_serve_cmd(&srv, "site-release timeout-start") != 0)
+            ok = false;
+    }
+    if (pthread_join(t, &result) != 0 || result ||
+        inject_serve_cmd(&srv, "site-ended timeout-start") != 0)
+        ok = false;
+out:
+    inject_serve_stop(&srv);
+    return ok ? 0 : -1;
+}
+
 static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
 
 int main(int argc, char **argv)
 {
     unsigned long phys = 0;
     int irq = -1, vector, iid = -1;
+    int switch_kcall = 0;
     int have_ring = 0, complete = 0, ret = 1;
     uint64_t paddr = 0, seed = 0, ist_p50_ns, ist_max_ns;
     uint64_t lat[LAT_ITERS];
@@ -153,14 +211,21 @@ int main(int argc, char **argv)
             seed = strtoull(argv[i] + 7, NULL, 0);
         } else if (!strcmp(argv[i], "--check-empty")) {
             d.check_empty = 1;
+        } else if (!strcmp(argv[i], "--switch-kcall")) {
+            switch_kcall = 1;
         } else if (!strcmp(argv[i], "--no-raw")) {
             d.no_raw = 1;
         } else {
             puts(
                 "irq-latency: usage: irq-latency [--seed=N] [--check-empty] "
-                "[--no-raw]");
+                "[--no-raw] [--switch-kcall]");
             return 1;
         }
+    }
+
+    if (switch_kcall && d.check_empty) {
+        puts("irq-latency: --switch-kcall requires an INT capture");
+        return 1;
     }
 
     /* Run at a realtime priority so the wake is not queued behind other
@@ -224,7 +289,13 @@ int main(int argc, char **argv)
      * the ring with IPC/scheduler events across all harts and overwrite the
      * sparse IRQ_CLAIM/IST_DISPATCH records before the drain below reads them.
      */
-    {
+    if (switch_kcall) {
+        if (switch_capture() == -1) {
+            puts("irq-latency: FAIL switch capture during nanosleep");
+            goto out;
+        }
+        puts("irq-latency: switched from KCALLEXIT to INT during nanosleep");
+    } else {
         unsigned addint[2] = {RTMUX_TRACE_ADDCLASS, RTMUX_TRACE_INT};
 
         /* Leave the previous mask untouched for the cleanup check. */
