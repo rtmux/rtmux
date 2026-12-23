@@ -162,6 +162,11 @@ static void *worker_overflow(void *arg)
     return (void *) (intptr_t) stack_guard_overflow("worker", arg != NULL);
 }
 
+static void *worker_prime(void *arg)
+{
+    return arg;
+}
+
 /* quiet: leave out the guard line, for a storm that runs the child many times. */
 int stack_guard_child(int worker, int quiet)
 {
@@ -170,6 +175,14 @@ int stack_guard_child(int worker, int quiet)
 
     if (!worker)
         return stack_guard_overflow("main", quiet);
+    /* A worker that exits first leaves its default stack to be reused (see
+     * stack-cache.c): the overflowing worker runs on that kept stack, whose
+     * guard must fault as a fresh stack's does.
+     */
+    if (pthread_create(&tid, NULL, worker_prime, NULL) != EOK)
+        return GUARD_THREAD;
+    (void) pthread_join(tid, NULL);
+
     /* Default attributes: the guard is the one pthread_attr_init sets. */
     if (pthread_create(&tid, NULL, worker_overflow, quiet ? &tid : NULL) != EOK)
         return GUARD_THREAD;
