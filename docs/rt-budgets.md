@@ -1947,6 +1947,11 @@ still create workers with inherited scheduling. A new worker can keep the
 priority of the client whose request grew the pool and delay a periodic task
 for the duration of an unrelated request.
 
+Open: a named semaphore worker can exhaust its RR quantum after replying
+to the waiter but before replying to the poster. A FIFO waiter at the same
+priority can then spin waiting for the poster and keep it blocked indefinitely.
+Pair the replies or finish both before the worker can be rescheduled.
+
 Open: every thread exit, not only a process's last, overwrites the process's
 termination priority with what the exiting thread would pass to a new thread
 (its client's priority while it serves a request, else its base). A high-based
