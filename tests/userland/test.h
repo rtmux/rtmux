@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include "inject-serve.h"
 #include "outcome.h"
 
 int loader_fd_baseline(void);
@@ -141,21 +142,9 @@ int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
 int inject_xfer_stat(unsigned counter);
 int inject_rcu_stall_waits(int hart, bool reset);
 int inject_rcu_stall_waits_all(bool reset);
-struct inject_serve {
-    pid_t pid;
-    int to, from;
-};
-int inject_serve_start(struct inject_serve *);
-/* The same helper, confined to the harts of runmask (0: any). */
-int inject_serve_start_on(struct inject_serve *, unsigned runmask);
-void inject_serve_send(struct inject_serve *, const char *line);
-bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
-int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
-int inject_serve_stat(struct inject_serve *, const char *cmd, const char *key);
 bool inject_serve_release_ended(struct inject_serve *,
                                 const char *site,
                                 unsigned ms);
-void inject_serve_stop(struct inject_serve *);
 /* Wait (up to 3 s) until thread tid of this process is in state (a STATE_*
  * of sys/states.h).
  */
