@@ -6274,12 +6274,11 @@ Second, `--mode rcu-lookup-measure` (wall clock, `thread-join-post-store-self`,
 | object free | 23.8 us | 41.5 us |
 | join wake to notify (post-ready) | 33.7 us | not split |
 
-The instrumented destroy phases above are tens of microseconds (they omit
-work before them, such as stack release), against a create+join p50 of about
-4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall clock. The detached
-`thread-create-return-self` row costs the same as create+join (p50 4.9 ms at
-one hart), which points at thread creation and the create-side return more
-than at teardown; this split does not time those phases individually.
+The instrumented destroy phases above are tens of microseconds, against a
+create+join p50 of about 4.9 ms (1 hart) and 6.6 ms (4 harts) on that wall
+clock. They omit the release of the thread's stack, which is not small: see
+"Where create+join time goes, by phase" below, which times it and the stack
+map, and shows that neither the destroy nor the thread create is the cost.
 Removing or batching the reap wait would change create+join by well under 1%,
 so no wait was removed.
 
@@ -6310,6 +6309,103 @@ rollback-threshold: a raw mutex figure at or above the baseline 3640 ns, or a se
 The lock windows these paths keep are in `scripts/preempt-inventory.txt`
 (`kernel/sync/wait.c`); the PI loan update bound, 512 list steps under
 `sync_pi_slock`, is derived in `docs/pi-pc-design.md` "Exit Paths".
+
+#### Where create+join time goes, by phase
+
+`syscall_testing --create-phase` splits a create+join into the call that
+creates (`create`: `pthread_create` to its return) and the call that joins
+(`join`). It runs each on the default stack, which the kernel has roottask map
+and later unmap, and on a stack the caller supplies, which takes neither. The
+difference is the stack's map and unmap. One hart on the instruction clock
+(`EMU_ICOUNT=1`, QEMU 11, where `rdinstret` counts instructions; the same run
+on QEMU 8.2.2 gives exactly twice the figures in nanoseconds) and instructions
+per operation, mean of 200, three passes agreeing to within 0.01%:
+
+| Phase | Instructions | Share |
+| --- | --- | --- |
+| Stack map, roottask MAP (in `create`) | 985700 | 71.4% |
+| Stack unmap, roottask UNMAP (in `join`) | 383400 | 27.8% |
+| Everything else (create, first schedule, TLS, exit, join) | 11500 | 0.8% |
+| Create+join, default stack | 1380600 | 100% |
+
+The last row is 2.76 ms at the clock's 2 ns per instruction, the figure of the
+tables above. The remainder is a create of 6400 and a join of 5000
+instructions on the caller's stack. Throwaway `rdinstret` stamps in
+`thread_create` and `thread_specret` (not in the tree) split the kernel part
+of one create, in instructions:
+
+| Kernel phase | Instructions |
+| --- | --- |
+| System call entry to `thread_create` | 237 |
+| `thread_create` to the switch to the new thread | 1882 |
+| First schedule: switch to `thread_specret` | 711 |
+| `thread_specret` once the stack is in place | 138 |
+| TLS setup (`memset` of the TLS block and its fields) | 148 |
+| Waking the creator, and the end of `thread_specret` | 441 |
+| Stack request: checks, park, notify roottask | 1330 |
+| Roottask MAP, notice to the thread's resumption | 992952 |
+
+The first six rows add to 3600 and the rest of the 11500 is the trap in and
+out, the new thread's exit and the join. The stack rows are the default stack
+only. On a caller-supplied stack the kernel create path is under 4000
+instructions, 0.3% of the default total.
+
+A flat profile of 1500 default create+joins (QEMU 11 `hotblocks` plugin,
+boot subtracted, 1364000 instructions per operation) shows where roottask's
+MAP and UNMAP spend it. Roottask cannot read the kernel's page-quantum array,
+so each field it reads or writes is a privileged call (`PA_PQ_OP`), and it
+cannot write the kernel direct map, so zeroing is a kernel call too:
+
+| Where | Instructions | Share |
+| --- | --- | --- |
+| Trap entry and return, per `PA_PQ_OP` call (about 1660 calls) | 890000 | 65% |
+| Kernel `memset` (8-byte stores, about the stack's size in bytes) | 265000 | 19% |
+| `kext_pa_pq_op` itself | 89000 | 7% |
+| Roottask user code | 43000 | 3% |
+
+The same pair on a bare region, from `--create-phase` (instructions per
+call, one store to the top page between them at 17):
+
+| Region | MAP | UNMAP |
+| --- | --- | --- |
+| 4 KiB | 194790 | 129860 |
+| 16 KiB | 213371 | 135887 |
+| 64 KiB | 287711 | 159780 |
+| 256 KiB | 585796 | 255411 |
+| 1 MiB | 1780686 | 638854 |
+
+A MAP is about 189000 plus 6200 per page, an UNMAP about 128000 plus 2000 per
+page. A stack of 512 KiB and a guard page is 129 pages: 990000 and 385000, as
+measured. The per-call part is a quarter of the pair and the per-page part
+three quarters.
+
+The same split on the wall clock, mean of three passes on a host running other
+work, so the nanoseconds move from run to run:
+
+| Harts | Default create | Default join | Caller's stack create | Caller's stack join |
+| --- | --- | --- | --- | --- |
+| 1 | 2.88 ms | 1.33 ms | 25 us | 14 us |
+| 4 | 4.95 ms | 2.43 ms | 43 to 79 us | 17 to 31 us |
+
+Each nanosecond figure holds one clock read (2 us on the instruction clock). `rcu-lookup-measure`
+on the same host reads p50 3.62 ms (1 hart) and 7.11 ms (4 harts) for
+`thread-create-join-self`, 3.58 ms and 6.96 ms for `thread-create-return-self`,
+and 1.15 ms and 2.26 ms for `thread-join-post-store-self`: the join row is the
+stack's unmap, not the destroy. At four harts every phase is slower on the wall
+clock, and the stack map is still 98% of a create.
+
+The dominant phase is therefore roottask's MAP of the thread's stack, 71% of a
+create+join, and with its UNMAP 99%. Thread creation proper (kernel
+`thread_create`, TLS, first schedule) is about 3600 instructions. This is not a
+QEMU or host artefact: the instruction clock counts guest instructions, the
+count is the same on QEMU 8.2.2 and 11, and no idle time is in it (the
+instruction and nanosecond figures differ by exactly the clock's factor of
+two). The milliseconds are scaled by the translator's speed, which is slower on
+trap-heavy code than silicon would be, but the 1660 privileged calls and the
+512 KiB of zeroing are the guest's own work. Earlier text here that put the
+cost in creation as opposed to teardown was half right: the thread's own create
+and destroy are each under 1%, and the stack's map (create side) and unmap
+(join side) are the cost.
 
 ### Timer vector scan on thread exit
 

@@ -2772,6 +2772,7 @@ static const struct mode modes[] = {
     CASE("--rlimit-kill-stall", "[rlimit_kill_stall]\n", test_rlimit_cpu_kill_stall),
     CASE("--cputime", "[cputime]\n", test_cputime),
     CASE("--sync-path-cost", NULL, sync_path_cost),
+    CASE("--create-phase", NULL, create_phase),
     CHILDV("--named-sem-timedwait", 3, 3, mode_named_sem_timedwait),
     CASE("--mutex-owner-death", NULL, test_mutex_owner_death),
     WINDOW("--mutex-waiting-republish", "mutex_waiting_republish", mutex_waiting_republish,

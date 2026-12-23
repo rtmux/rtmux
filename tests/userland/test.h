@@ -58,6 +58,7 @@ int rlimit_inherit_grandchild(void);
 void test_mutex_owner_death(void);
 void named_sem_timedwait_loop(int n);
 void sync_path_cost(void);
+void create_phase(void);
 void test_sync(void);
 void test_pi_owned_turnstiles(void);
 void test_pi_two_mutex_cycle_detects_deadlock(void);

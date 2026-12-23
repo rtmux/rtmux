@@ -5801,6 +5801,167 @@ void sync_path_cost(void)
           "kernel lock or unlock of a free mutex failed");
 }
 
+/* --create-phase: split the cost of creating a thread. Boot with the
+ * instruction-count clock (EMU_ICOUNT=1, one hart) and rdinstret is open to
+ * user mode, so each figure is retired instructions; on the wall clock only
+ * the nanosecond figures are filled. Every figure is a mean per operation over
+ * 200 operations, and each case runs three passes after a warm one.
+ *
+ *   default  : pthread_create with the default stack, so the kernel asks
+ *              roottask to map it, then pthread_join;
+ *   ustack   : the same on a stack the caller supplies, so roottask maps
+ *              nothing and unmaps nothing;
+ *   region   : an mmap, a store to its top page and a munmap of one region by
+ *              the caller, over sizes. Roottask serves these as it serves the
+ *              stack; the slope with size is the cost per page.
+ *
+ * create is what pthread_create takes to return and join what pthread_join
+ * takes. The stack's unmap shows in join, where the dying thread's stack is
+ * handed back to roottask.
+ */
+static int phase_have_instret(void)
+{
+    static int have = -1;
+    char buf[512];
+    FILE *f;
+
+    if (have < 0) {
+        have = 0;
+        f = fopen("/sys/cmdline", "r");
+        if (f) {
+            have = fgets(buf, (int) sizeof buf, f) &&
+                   strstr(buf, "rtmux.icount=") != NULL;
+            fclose(f);
+        }
+    }
+    return have;
+}
+
+static inline uint64_t phase_instret(void)
+{
+    uint64_t t = 0;
+
+    if (phase_have_instret())
+        __asm__ volatile("rdinstret %0" : "=r"(t)::"memory");
+    return t;
+}
+
+struct phase_sum {
+    uint64_t ci, cn, ji, jn; /* create and join: instructions, ns */
+    unsigned n;
+};
+
+static void phase_create_join(const pthread_attr_t *attr, struct phase_sum *r)
+{
+    enum { N = 200 };
+    pthread_t t;
+    uint64_t i0, i1, i1b, i2, n0, n1, n2;
+
+    memset(r, 0, sizeof *r);
+    for (unsigned i = 0; i < N; i++) {
+        /* The clock reads sit outside the instruction brackets, so the
+         * instruction figures hold no probe code; the nanosecond figures hold
+         * one clock read each.
+         */
+        n0 = path_cost_now();
+        i0 = phase_instret();
+        if (pthread_create(&t, attr, path_cost_nop, NULL) != EOK)
+            return;
+        i1 = phase_instret();
+        n1 = path_cost_now();
+        i1b = phase_instret();
+        if (pthread_join(t, NULL) != EOK)
+            return;
+        i2 = phase_instret();
+        n2 = path_cost_now();
+        r->ci += i1 - i0;
+        r->cn += n1 - n0;
+        r->ji += i2 - i1b;
+        r->jn += n2 - n1;
+        r->n++;
+    }
+}
+
+static void phase_print(const char *what, const struct phase_sum *r)
+{
+    unsigned n = r->n ? r->n : 1;
+
+    printf("create-phase: %s n=%u create_instr=%llu join_instr=%llu "
+           "create_ns=%llu join_ns=%llu\n",
+           what, r->n, (unsigned long long) (r->ci / n),
+           (unsigned long long) (r->ji / n), (unsigned long long) (r->cn / n),
+           (unsigned long long) (r->jn / n));
+}
+
+void create_phase(void)
+{
+    enum { N = 200, STACK = 524288 };
+    struct phase_sum r;
+    pthread_attr_t attr;
+    char *stk;
+
+    phase_create_join(NULL, &r); /* warm */
+    for (int pass = 0; pass < 3; pass++) {
+        phase_create_join(NULL, &r);
+        phase_print("default", &r);
+        check(r.n == N, "create-phase default stack", "create or join failed");
+    }
+
+    stk = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1,
+               0);
+    check(stk != MAP_FAILED, "create-phase stack map", "mmap failed");
+    if (stk == MAP_FAILED)
+        return;
+    pthread_attr_init(&attr);
+    pthread_attr_setstack(&attr, stk, STACK);
+    phase_create_join(&attr, &r); /* warm */
+    for (int pass = 0; pass < 3; pass++) {
+        phase_create_join(&attr, &r);
+        phase_print("ustack", &r);
+        check(r.n == N, "create-phase user stack", "create or join failed");
+    }
+    (void) munmap(stk, STACK);
+
+    for (unsigned sz = 4096; sz <= 2 * STACK; sz *= 4) {
+        uint64_t im = 0, it = 0, iu = 0, nm = 0, nu = 0;
+        unsigned done = 0;
+
+        for (unsigned i = 0; i < N; i++) {
+            uint64_t a0, a1, a2, a2b, a3, b0, b1, b3;
+
+            b0 = path_cost_now();
+            a0 = phase_instret();
+            stk = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+            a1 = phase_instret();
+            if (stk == MAP_FAILED)
+                break;
+            stk[sz - 1] = 1;
+            a2 = phase_instret();
+            b1 = path_cost_now();
+            a2b = phase_instret();
+            (void) munmap(stk, sz);
+            a3 = phase_instret();
+            b3 = path_cost_now();
+            im += a1 - a0;
+            it += a2 - a1;
+            iu += a3 - a2b;
+            nm += b1 - b0;
+            nu += b3 - b1;
+            done++;
+        }
+        if (!done)
+            done = 1;
+        printf("create-phase: region-%uk n=%u map_instr=%llu touch_instr=%llu "
+               "unmap_instr=%llu map_ns=%llu unmap_ns=%llu\n",
+               sz / 1024, done, (unsigned long long) (im / done),
+               (unsigned long long) (it / done),
+               (unsigned long long) (iu / done), (unsigned long long) (nm / done),
+               (unsigned long long) (nu / done));
+        check(done == N, "create-phase region", "mmap failed");
+    }
+}
+
 void test_mutex_owner_death(void)
 {
     test_robust_mutexattr();
