@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/poll.h>
 #include <sys/rtmux-core.h>
 #include <sys/trace.h>
 
@@ -261,6 +262,15 @@ static int udp_echo_fd(int fd)
     if (write(fd, tx, sizeof(tx) - 1) != (ssize_t) (sizeof(tx) - 1))
         return -1;
     for (int attempt = 0; attempt < 3; attempt++) {
+        /* A blocking read of a UDP data file waits for a datagram, so a lost
+         * echo is bounded here; EAGAIN is the admission lock being busy.
+         */
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+
+        if (poll(&pfd, 1, 3000) <= 0) {
+            errno = EAGAIN;
+            return -1;
+        }
         n = read(fd, rx, sizeof(rx));
         if (n > 0)
             return 0;

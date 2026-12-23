@@ -855,7 +855,8 @@ Options:
                     lkl-netd-crash, lkl-netd-direct-denied, lkl-netd-http,
                     lkl-netd-http-split, lkl-netd-http-isolated, lkl-netd-revoke,
                     lkl-netd-stale, lkl-netd-poll (poll() on lkl-netd data
-                    sockets, against a host peer on 127.0.0.1:8004-8008),
+                    sockets, and blocking reads and writes of them, against
+                    a host peer on 127.0.0.1:8004-8010),
                     lkl-netd-poll-spent (the same with no notify retries
                     left, so every arm takes the last-attempt path),
                     lkl-multi (boots lkl-fsd and lkl-netd together and
@@ -4920,9 +4921,10 @@ PY
 fi
 
 # The poll peer of lkl-netd-poll: a TCP server per behaviour (see
-# tests/userland/rt-latency/lkl-netd-poll-test.c). 8004 is idle, 8005 sends
-# "hello" a second after accept, 8006 resets after a second, 8007 closes after
-# a second, 8008 sends "hello" after two seconds.
+# tests/userland/rt-latency/lkl-netd-poll-test.c and lkl-netd-block-test.c).
+# 8004 is idle, 8005 sends "hello" a second after accept, 8006 resets after a
+# second, 8007 closes after a second, 8008 sends "hello" after two seconds,
+# 8009 after ten, and 8010 never reads.
 if mode_has poll-helper; then
     "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-poll.log 2>&1 &
 import socket
@@ -4942,6 +4944,9 @@ def peer(conn, delay, action):
             return
         elif action == "fin":
             conn.close()
+            return
+        elif action == "sink":
+            time.sleep(120)
             return
         conn.settimeout(60)
         while conn.recv(4096):
@@ -4967,7 +4972,8 @@ def serve(s, delay, action):
 # Bind every port here, so that one already taken ends the helper at once.
 for port, delay, action in ((8004, 0, "idle"), (8005, 1, "send"),
                             (8006, 1, "reset"), (8007, 1, "fin"),
-                            (8008, 2, "send")):
+                            (8008, 2, "send"), (8009, 10, "send"),
+                            (8010, 0, "sink")):
     threading.Thread(target=serve, args=(listener(port), delay, action),
                      daemon=True).start()
 while True:
@@ -4976,7 +4982,7 @@ PY
     poll_pid=$!
     sleep 1
     if ! kill -0 "$poll_pid" 2>/dev/null; then
-        echo "qemu-regress: failed to start poll helper on 127.0.0.1:8004-8008" >&2
+        echo "qemu-regress: failed to start poll helper on 127.0.0.1:8004-8010" >&2
         cat /tmp/rtmux-lkl-poll.log >&2
         exit 1
     fi

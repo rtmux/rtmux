@@ -567,7 +567,9 @@ dispatch:
 The inversion is structural, not a missing PI hook: the worker services one
 request to completion while holding the LKL admission lock.  Handlers call
 blocking LKL syscalls synchronously (`lkl_sys_pread64`/`pwrite64`/`fsync` in
-`lkl-fsd`, `lkl_sys_poll`/`recvfrom` in `lkl-netd`), so an LKL client that races
+`lkl-fsd`, the ICMP ping's `lkl_sys_poll`/`recvfrom` in `lkl-netd`; a data
+socket read or write does not wait in LKL, and parks a blocking client
+instead), so an LKL client that races
 with an in-flight handler is rejected with `EAGAIN` rather than silently extending
 an unbounded sender queue.  The per-message priority boost cannot shorten the
 in-flight handler, because it only applies once a worker receives a message.
@@ -941,6 +943,24 @@ applet accepts the common BusyBox-style `-4`, `-c COUNT`, and `-W SEC` options
 and `nc` applets open `/net/tcp/clone`, connect through the returned
 `/net/tcp/N/ctl`, write a request to `/net/tcp/N/data`, and read the response
 from the same data file.
+A read or write of a data file never waits for the socket inside LKL: lkl-netd
+calls LKL with `MSG_DONTWAIT`. An `O_NONBLOCK` open (set at open or with
+`fcntl(F_SETFL)`) gets `EAGAIN` at once when no data is queued or the send
+buffer is full. A blocking one is parked instead: the server keeps the client
+reply-blocked, releases the admission lock and answers it from its parker
+thread once the watcher's poll sees the socket readable or writable, so
+`/net/stats` and the other sockets are served while it waits. A parked read gets
+the bytes, 0 at end of stream, or the socket's error; a parked write gets its
+count once the rest is sent. A signal or timeout ends a parked request with
+`EINTR`, or a write's count so far; a `close` or reconnect of the slot ends it
+with `ENOTCONN`, and closing the open it came on with `EBADF`. A blocking read
+has no deadline of its own (the 3 s `SO_RCVTIMEO` it used to have returned
+`EAGAIN` to a blocking client): the toolbox DNS exchange and `nc -u` wait for a
+UDP reply with `poll()` for 3 s instead. A parked request is finished by the
+parker thread at its own priority, not the client's.
+`lkl-netd-block-test` (in `--mode lkl-netd-poll`) checks a read that blocks ten
+seconds and then gets the host's bytes, with `/net/stats`, a second connection
+and an `O_NONBLOCK` read answering within 50 ms meanwhile.
 `nc -u` does the same for connected UDP slots.  `nc --probe-clones` proves the
 fixed four-slot TCP and UDP clone allocators hand out distinct IDs.  Both `nc`
 paths send the slot `close` command after the transfer.  Each clone slot records
@@ -1207,11 +1227,11 @@ Three `scripts/qemu-regress.sh` modes exercise that:
   mounted, and the native monotonic clock still answers.  Domain crash isolation
   is a boundary property, not an assumption.
 - `--mode lkl-multi --stress` runs 50 back-to-back net->fs cycles under load to
-  guard the dual-LKL timer path.  Under real multi-hart SMP the non-blocking LKL
-  socket read transiently returns `EAGAIN` when the single `lkl-netd` worker
-  lags the reader; `lkl-multi-test` treats a would-block as a bounded
-  yield-and-retry, so a healthy system makes progress and a genuine stall still
-  fails closed.
+  guard the dual-LKL timer path.  A read of a TCP data file parks until data
+  arrives (see the `/net` data files above), but one that races with another
+  request in flight still gets `EAGAIN` from the admission lock;
+  `lkl-multi-test` treats that as a bounded yield-and-retry, so a healthy
+  system makes progress and a genuine stall still fails closed.
 
 Validated on the reference host (`CPUS=8`, real 8-hart SMP): all three modes pass.  Negative
 control for the stress guard: dropping the kernel per-interrupt timer-fire cap

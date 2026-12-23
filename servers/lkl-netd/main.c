@@ -19,6 +19,7 @@ struct netd_ocb;
 #define IOSERV_OCB_T struct netd_ocb
 #define IOSERV_HANDLE_T void
 
+#include <devctl/common.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -48,6 +49,11 @@ struct netd_ocb;
 #include <ioserv-reply.h>
 
 #define NETD_SLOTS 4
+
+/* Linux MSG_DONTWAIT, which the LKL user headers do not carry: a data socket
+ * stays blocking for connect(), and each read or write asks not to wait.
+ */
+#define NETD_MSG_DONTWAIT 0x40
 
 extern char **environ;
 
@@ -102,6 +108,33 @@ static bool crash_on_ping;
 static dispatch_t *netd_dpp;
 static int netd_path_id = -1;
 
+/* A blocking read or write of a data socket that found it not ready: the client
+ * is left reply-blocked and the entry waits on its slot until the watcher sees
+ * the socket ready and the parker finishes it, so no request holds the
+ * admission lock while a socket is quiet. A read keeps its length and uses data
+ * as its buffer; a write keeps the bytes still to send in data[off..len) and
+ * the count already sent before it parked in base. ocb is the open the request
+ * came on, and scoid and coid the client connection, used only to fail its
+ * entries when that open or that descriptor closes.
+ */
+struct netd_park {
+    struct netd_park *next;
+    const struct netd_ocb *ocb;
+    int scoid;
+    int coid;
+    int rcvid;
+    int dir;     /* NETD_PARK_RD or NETD_PARK_WR */
+    int err;     /* the answer, once finished and waiting to be sent */
+    bool cancel; /* unblock asked (netd_watch_lock): the parker answers EINTR */
+    size_t len;
+    size_t off;
+    size_t base;
+    char data[];
+};
+
+#define NETD_PARK_RD 0
+#define NETD_PARK_WR 1
+
 /* Readiness notifications (_IO_NOTIFY) for the data sockets, one set of lists
  * per slot. The watcher thread polls the LKL sockets that have a poller armed
  * and wakes it once the socket is ready. A poll with no events arms the OBAND
@@ -111,7 +144,8 @@ static int netd_path_id = -1;
  * watcher that what it polled is still what is armed. set is what the watcher's
  * poll holds for the socket now, as NETD_WATCH_* bits. All are guarded by
  * netd_watch_lock: the slot tables are owned by the dispatch threads, so the
- * watcher never reads them.
+ * watcher's poll never reads them; the parker thread reads a slot's socket with
+ * the admission lock held, as the dispatch threads do.
  */
 struct netd_watch {
     int fd;
@@ -120,6 +154,13 @@ struct netd_watch {
     pthread_mutex_t
         pin; /* PI donation from a writer to the last notify check */
     ioserv_notify_t lists[IOSERV_NOTIFY_COUNT];
+
+    /* The parked reads and writes, oldest first: changed with the admission
+     * lock held and netd_watch_lock taken too, so the watcher may look at the
+     * heads under netd_watch_lock alone.
+     */
+    struct netd_park *park[2];
+    bool serve; /* handed to the parker; the watcher leaves it out till then */
 };
 
 #define NETD_WATCH_IN 0x1
@@ -132,12 +173,29 @@ static struct netd_watch udp_watch[NETD_SLOTS];
 static pthread_mutex_t netd_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t netd_watch_cond = PTHREAD_COND_INITIALIZER;
 
+/* The parker thread finishes the parked requests of the slots the watcher saw
+ * ready (serve set), under the admission lock: the watcher itself never waits
+ * for that lock, so a long request cannot hold up the pollers' wakeups.
+ */
+static pthread_cond_t netd_park_cond = PTHREAD_COND_INITIALIZER;
+static bool netd_park_pending;
+
 /* An LKL eventfd in the watcher's poll set: an arm that adds to what the
  * watcher polls (a socket, or a condition of one) writes it, so the watcher
  * takes it into its set at once. -1 when LKL has no eventfd; the watcher then
  * looks for new arms every NETD_WATCH_MS.
  */
 static int netd_watch_kick = -1;
+
+/* Have the watcher take its poll set again now. */
+static void netd_kick(void)
+{
+    uint64_t one = 1;
+
+    if (netd_watch_kick >= 0)
+        (void) lkl_sys_write((unsigned int) netd_watch_kick, (char *) &one,
+                             sizeof one);
+}
 
 /* Armed notifications, and the kicks they needed, as /net/stats shows them. */
 static unsigned long long netd_poll_arms;
@@ -284,6 +342,12 @@ static struct netd_watch *watch_for(const int *slots, int slot)
     return &(slots == tcp_fd ? tcp_watch : udp_watch)[slot];
 }
 
+/* The watch of a data OCB's slot. */
+static struct netd_watch *ocb_watch(const struct netd_ocb *ocb)
+{
+    return watch_for(ocb->kind == NETD_TCP_DATA ? tcp_fd : udp_fd, ocb->slot);
+}
+
 static int netd_pin_lock(struct netd_watch *w)
 {
     int err;
@@ -292,6 +356,90 @@ static int netd_pin_lock(struct netd_watch *w)
         nanosleep(&delay, NULL);
     }
     return err;
+}
+
+/* Whether the client of rcvid asked to be unblocked, by a signal or a timeout,
+ * or is gone.
+ */
+static bool netd_unblock_asked(int rcvid)
+{
+    struct _msg_info info;
+
+    return msg_info(rcvid, &info) == -1 ||
+           (info.flags & RTMUX_MI_UNBLOCK_REQ) != 0;
+}
+
+/* Answer a parked request and free it: err, or for a read the bytes in data and
+ * for a write the bytes sent. A write that sent some bytes before err reports
+ * them instead, as write() does.
+ */
+static void park_finish(struct netd_park *p, int err)
+{
+    if (p->dir == NETD_PARK_WR && p->base + p->off > 0)
+        err = EOK;
+    if (err != EOK)
+        (void) msg_error(p->rcvid, err);
+    else if (p->dir == NETD_PARK_RD)
+        (void) msg_reply(p->rcvid, (int) p->len, p->data, (int) p->len);
+    else
+        (void) msg_reply(p->rcvid, (int) (p->base + p->off), NULL, 0);
+    free(p);
+}
+
+/* Parked requests failed because their slot or descriptor is gone, to be
+ * answered by netd_unlock once the admission lock is released, as park_done's
+ * are. Under the admission lock.
+ */
+static struct netd_park *netd_park_failed;
+
+/* Fail with err the entries on *list that came on ocb, and with info non-NULL
+ * on that client connection, or all with ocb NULL. Called with the admission
+ * lock and netd_watch_lock held. They go to netd_park_failed.
+ */
+static void park_fail_list(struct netd_park **list,
+                           const struct netd_ocb *ocb,
+                           const struct _msg_info *info,
+                           int err)
+{
+    while (*list) {
+        struct netd_park *p = *list;
+
+        if ((ocb && p->ocb != ocb) ||
+            (info && (p->scoid != info->scoid || p->coid != info->coid))) {
+            list = &p->next;
+            continue;
+        }
+        *list = p->next;
+        p->err = err;
+        p->next = netd_park_failed;
+        netd_park_failed = p;
+    }
+}
+
+static void park_answer(struct netd_park *done);
+
+/* Release the admission lock, then answer the requests park_fail failed under
+ * it: a client answered with the lock still held would find it busy (EAGAIN) on
+ * its next request. Every release in this server goes through here.
+ */
+static int netd_unlock(ioserv_context_t *ctp, void *msg, void *ocb)
+{
+    struct netd_park *failed = netd_park_failed;
+    int ret;
+
+    netd_park_failed = NULL;
+    ret = rtmux_lkl_admission_unlock(ctp, msg, ocb);
+    park_answer(failed);
+    return ret;
+}
+
+static void park_fail(struct netd_watch *w,
+                      const struct netd_ocb *ocb,
+                      const struct _msg_info *info,
+                      int err)
+{
+    park_fail_list(&w->park[NETD_PARK_RD], ocb, info, err);
+    park_fail_list(&w->park[NETD_PARK_WR], ocb, info, err);
 }
 
 /* Every write to a slot table goes through here. The notify handler reads the
@@ -316,6 +464,7 @@ static void slot_store(int *slots, pid_t *owners, int slot, int fd, pid_t owner)
         for (int i = 0; i < IOSERV_NOTIFY_COUNT; i++)
             ioserv_notify_trigger(w->lists, INT_MAX, i);
     }
+    park_fail(w, NULL, NULL, ENOTCONN);
     pthread_mutex_unlock(&netd_watch_lock);
     pthread_mutex_unlock(&w->pin);
 }
@@ -384,7 +533,6 @@ static int socket_connect(int type,
                           unsigned port)
 {
     struct lkl_sockaddr_in addr;
-    struct lkl_timeval tv = {.tv_sec = 3, .tv_usec = 0};
     long fd;
     long ret;
 
@@ -399,20 +547,11 @@ static int socket_connect(int type,
         slot_store(slots, NULL, slot, -1, 0);
         return lkl_errno(fd);
     }
-    if (type == LKL_SOCK_DGRAM) {
-        ret = lkl_sys_setsockopt((int) fd, LKL_SOL_SOCKET, LKL_SO_RCVTIMEO,
-                                 (char *) &tv, sizeof(tv));
-        if (ret < 0)
-            goto fail;
-    } else {
+    if (type != LKL_SOCK_DGRAM) {
         struct lkl_linger0 linger = {.l_onoff = 1, .l_linger = 0};
 
         ret = lkl_sys_setsockopt((int) fd, LKL_SOL_SOCKET, LKL_SO_LINGER,
                                  (char *) &linger, sizeof(linger));
-        if (ret < 0)
-            goto fail;
-        ret = lkl_sys_setsockopt((int) fd, LKL_SOL_SOCKET, LKL_SO_RCVTIMEO,
-                                 (char *) &tv, sizeof(tv));
         if (ret < 0)
             goto fail;
     }
@@ -718,7 +857,7 @@ static int netd_open(ioserv_context_t *ctp,
         return ret;
     ocb = calloc(1, sizeof(*ocb));
     if (!ocb) {
-        rtmux_lkl_admission_unlock(ctp, msg, NULL);
+        netd_unlock(ctp, msg, NULL);
         return ENOMEM;
     }
     ocb->ioflag = msg->connect.ioflag;
@@ -740,13 +879,13 @@ static int netd_open(ioserv_context_t *ctp,
          */
         if (!(msg->connect.ioflag & _IO_FLAG_RD)) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EBADF;
         }
         slot = slot_alloc(tcp_fd, tcp_owner, ctp->info.pid);
         if (slot < 0) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EBUSY;
         }
         ocb->kind = NETD_TCP_CLONE;
@@ -758,7 +897,7 @@ static int netd_open(ioserv_context_t *ctp,
 
         if (ret != EOK) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return ret;
         }
         ocb->kind = NETD_TCP_CTL;
@@ -770,7 +909,7 @@ static int netd_open(ioserv_context_t *ctp,
 
         if (ret != EOK) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return ret;
         }
         ocb->kind = NETD_TCP_DATA;
@@ -779,13 +918,13 @@ static int netd_open(ioserv_context_t *ctp,
     } else if (!strcmp(msg->connect.path, "udp/clone")) {
         if (!(msg->connect.ioflag & _IO_FLAG_RD)) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EBADF;
         }
         slot = slot_alloc(udp_fd, udp_owner, ctp->info.pid);
         if (slot < 0) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EBUSY;
         }
         ocb->kind = NETD_UDP_CLONE;
@@ -797,7 +936,7 @@ static int netd_open(ioserv_context_t *ctp,
 
         if (ret != EOK) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return ret;
         }
         ocb->kind = NETD_UDP_CTL;
@@ -809,7 +948,7 @@ static int netd_open(ioserv_context_t *ctp,
 
         if (ret != EOK) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return ret;
         }
         ocb->kind = NETD_UDP_DATA;
@@ -818,7 +957,7 @@ static int netd_open(ioserv_context_t *ctp,
     } else if (!strcmp(msg->connect.path, "ipifc")) {
         if ((msg->connect.ioflag & _IO_FLAG_WR) != 0) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EROFS;
         }
         ocb->kind = NETD_TEXT;
@@ -827,7 +966,7 @@ static int netd_open(ioserv_context_t *ctp,
     } else if (!strcmp(msg->connect.path, "route")) {
         if ((msg->connect.ioflag & _IO_FLAG_WR) != 0) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EROFS;
         }
         ocb->kind = NETD_TEXT;
@@ -852,7 +991,7 @@ static int netd_open(ioserv_context_t *ctp,
 
         if ((msg->connect.ioflag & _IO_FLAG_WR) != 0) {
             free(ocb);
-            rtmux_lkl_admission_unlock(ctp, msg, NULL);
+            netd_unlock(ctp, msg, NULL);
             return EROFS;
         }
         rtmux_lkl_host_stats(&stats);
@@ -871,7 +1010,7 @@ static int netd_open(ioserv_context_t *ctp,
         ocb->kind = NETD_PING;
     } else {
         free(ocb);
-        rtmux_lkl_admission_unlock(ctp, msg, NULL);
+        netd_unlock(ctp, msg, NULL);
         return ENOENT;
     }
     if (ocb->len >= sizeof(ocb->text))
@@ -887,11 +1026,80 @@ static int netd_open(ioserv_context_t *ctp,
         else if (ocb->kind == NETD_UDP_CLONE)
             slot_close(udp_fd, udp_owner, ocb->slot);
         free(ocb);
-        rtmux_lkl_admission_unlock(ctp, msg, NULL);
+        netd_unlock(ctp, msg, NULL);
         return saved;
     }
-    rtmux_lkl_admission_unlock(ctp, msg, NULL);
+    netd_unlock(ctp, msg, NULL);
     return EOK;
+}
+
+/* Whether a read or write of ocb with xtype is not to block: the request's own
+ * flag, else the open's O_NONBLOCK.
+ */
+static bool netd_nonblock(const struct netd_ocb *ocb, uint32_t xtype)
+{
+    if (xtype & _IO_XFLAG_BLOCK)
+        return false;
+    return (xtype & _IO_XFLAG_NONBLOCK) || (ocb->ioflag & O_NONBLOCK);
+}
+
+/* Park the request on its slot's socket fd, a read of len bytes (src NULL) or a
+ * write of the len bytes at src after base bytes were sent, and let the watcher
+ * poll the socket for it. A client already asked to be unblocked is answered at
+ * once instead: a signal that came before the request was parked found nothing
+ * to unblock (netd_unblock), so it is honored here.
+ *
+ * Returns IOSERV_NOREPLY, or the errno to answer with.
+ */
+static int netd_park(ioserv_context_t *ctp,
+                     const struct netd_ocb *ocb,
+                     int fd,
+                     const char *src,
+                     size_t len,
+                     size_t base)
+{
+    struct netd_watch *w = ocb_watch(ocb);
+    int dir = src ? NETD_PARK_WR : NETD_PARK_RD;
+    unsigned bit = dir == NETD_PARK_RD ? NETD_WATCH_IN : NETD_WATCH_OUT;
+    struct netd_park *p, **tail;
+    unsigned kick;
+
+    if (netd_unblock_asked(ctp->rcvid))
+        return EINTR;
+    p = malloc(sizeof(*p) + len);
+    if (!p)
+        return ENOMEM;
+    *p = (struct netd_park) {.ocb = ocb,
+                             .scoid = ctp->info.scoid,
+                             .coid = ctp->info.coid,
+                             .rcvid = ctp->rcvid,
+                             .dir = dir,
+                             .len = len,
+                             .base = base};
+    if (src)
+        memcpy(p->data, src, len);
+    pthread_mutex_lock(&netd_watch_lock);
+    for (tail = &w->park[dir]; *tail; tail = &(*tail)->next)
+        ;
+    *tail = p;
+
+    /* An unblock handled before the entry was on the list found nothing to mark
+     * (netd_unblock does not wait for the admission lock), but the client's
+     * request for it is already recorded: look again now.
+     */
+    if (netd_unblock_asked(ctp->rcvid)) {
+        *tail = NULL;
+        pthread_mutex_unlock(&netd_watch_lock);
+        free(p);
+        return EINTR;
+    }
+    w->fd = fd;
+    kick = bit & ~w->set;
+    pthread_cond_signal(&netd_watch_cond);
+    pthread_mutex_unlock(&netd_watch_lock);
+    if (kick)
+        netd_kick();
+    return IOSERV_NOREPLY;
 }
 
 static int netd_read(ioserv_context_t *ctp,
@@ -925,7 +1133,21 @@ static int netd_read(ioserv_context_t *ctp,
         fd = slots[ocb->slot];
         if (fd < 0)
             return ENOTCONN;
-        ret = lkl_sys_read((unsigned int) fd, buf, nbytes);
+        if (nbytes == 0) { /* would take a datagram for nothing, or wait */
+            _IO_SET_READ_NBYTES(ctp, 0);
+            return EOK;
+        }
+        if (ocb_watch(ocb)->park[NETD_PARK_RD]) {
+            /* The reads parked before this one take the data first; the lists
+             * change only under the admission lock, which this holds.
+             */
+            if (netd_nonblock(ocb, msg->i.xtype))
+                return EAGAIN;
+            return netd_park(ctp, ocb, fd, NULL, nbytes, 0);
+        }
+        ret = lkl_sys_recvfrom(fd, buf, nbytes, NETD_MSG_DONTWAIT, NULL, NULL);
+        if (ret == -LKL_EAGAIN && !netd_nonblock(ocb, msg->i.xtype))
+            return netd_park(ctp, ocb, fd, NULL, nbytes, 0);
         if (ret < 0)
             return lkl_errno(ret);
         _IO_SET_READ_NBYTES(ctp, (size_t) ret);
@@ -1060,6 +1282,7 @@ static int netd_write(ioserv_context_t *ctp,
     }
     if (ocb->kind == NETD_TCP_DATA || ocb->kind == NETD_UDP_DATA) {
         long ret;
+        size_t sent;
         int *slots = ocb->kind == NETD_TCP_DATA ? tcp_fd : udp_fd;
         int fd;
 
@@ -1071,10 +1294,34 @@ static int netd_write(ioserv_context_t *ctp,
         fd = slots[ocb->slot];
         if (fd < 0)
             return ENOTCONN;
-        ret = lkl_sys_write((unsigned int) fd, buf, nbytes);
-        if (ret < 0)
+        if (nbytes == 0) {
+            _IO_SET_WRITE_NBYTES(ctp, 0);
+            return EOK;
+        }
+        if (ocb_watch(ocb)->park[NETD_PARK_WR]) {
+            /* The rest of a parked write goes out first: sending this now would
+             * put its bytes ahead of that rest in the stream.
+             */
+            if (netd_nonblock(ocb, msg->i.xtype))
+                return EAGAIN;
+            return netd_park(ctp, ocb, fd, buf, nbytes, 0);
+        }
+        ret = lkl_sys_sendto(fd, buf, nbytes, NETD_MSG_DONTWAIT, NULL, 0);
+        if (ret < 0 && ret != -LKL_EAGAIN)
             return lkl_errno(ret);
-        _IO_SET_WRITE_NBYTES(ctp, (size_t) ret);
+        sent = ret < 0 ? 0 : (size_t) ret;
+        if (sent < nbytes && !netd_nonblock(ocb, msg->i.xtype)) {
+            /* A blocking write waits for room for the rest: a datagram is sent
+             * whole or not at all, so only a stream parks a remainder.
+             */
+            int err = netd_park(ctp, ocb, fd, buf + sent, nbytes - sent, sent);
+
+            if (err == IOSERV_NOREPLY || sent == 0)
+                return err;
+        } else if (sent == 0) {
+            return EAGAIN;
+        }
+        _IO_SET_WRITE_NBYTES(ctp, sent);
         return EOK;
     }
     return EROFS;
@@ -1223,12 +1470,8 @@ static int netd_notify(ioserv_context_t *ctp,
         pthread_cond_signal(&netd_watch_cond);
     }
     pthread_mutex_unlock(&netd_watch_lock);
-    if (kick && netd_watch_kick >= 0) {
-        uint64_t one = 1;
-
-        (void) lkl_sys_write((unsigned int) netd_watch_kick, (char *) &one,
-                             sizeof one);
-    }
+    if (kick)
+        netd_kick();
     return ret;
 }
 
@@ -1237,14 +1480,30 @@ static int netd_close_dup(ioserv_context_t *ctp,
                           io_close_t *msg,
                           struct netd_ocb *ocb)
 {
+    struct netd_watch *w;
+    bool parked;
+
     (void) msg;
     if (ocb->kind != NETD_TCP_DATA && ocb->kind != NETD_UDP_DATA)
         return EOK;
+    w = ocb_watch(ocb);
     pthread_mutex_lock(&netd_watch_lock);
-    ioserv_notify_remove(
-        ctp, watch_for(ocb->kind == NETD_TCP_DATA ? tcp_fd : udp_fd, ocb->slot)
-                 ->lists);
+    ioserv_notify_remove(ctp, w->lists);
+    parked = w->park[NETD_PARK_RD] || w->park[NETD_PARK_WR];
     pthread_mutex_unlock(&netd_watch_lock);
+    if (!parked)
+        return EOK;
+
+    /* A read or write parked on the descriptor being closed ends with EBADF:
+     * the open may live on in a duplicate, and the unblock of a client whose
+     * descriptor is gone never reaches netd_unblock. The lists change only
+     * under the admission lock.
+     */
+    rtmux_lkl_admission_wait(ctp, NULL, ocb);
+    pthread_mutex_lock(&netd_watch_lock);
+    park_fail(w, ocb, &ctp->info, EBADF);
+    pthread_mutex_unlock(&netd_watch_lock);
+    netd_unlock(ctp, NULL, ocb);
     return EOK;
 }
 
@@ -1273,11 +1532,154 @@ static void watch_collect(struct netd_watch *w,
     }
     if (ioserv_notify_armed(w->lists, IOSERV_NOTIFY_OBAND, 1))
         w->set |= NETD_WATCH_HUP; /* poll reports it whatever events say */
+    if (w->park[NETD_PARK_RD] && !w->serve) {
+        events |= LKL_POLLIN;
+        w->set |= NETD_WATCH_IN;
+    }
+    if (w->park[NETD_PARK_WR] && !w->serve) {
+        events |= LKL_POLLOUT;
+        w->set |= NETD_WATCH_OUT;
+    }
     if (!w->set)
         return;
     pfd[*n] = (struct lkl_pollfd) {.fd = w->fd, .events = events};
     gens[*n] = w->gen;
     who[(*n)++] = w;
+}
+
+/* Move p, finished with err, from its list to *done, to be answered by
+ * park_answer once the admission lock is released: a client answered with the
+ * lock still held would find it busy (EAGAIN) on its next request.
+ */
+static void park_done(struct netd_park **from,
+                      struct netd_park *p,
+                      int err,
+                      struct netd_park **done)
+{
+    pthread_mutex_lock(&netd_watch_lock);
+    *from = p->next;
+    pthread_mutex_unlock(&netd_watch_lock);
+    p->err = err;
+    p->next = *done;
+    *done = p;
+}
+
+static void park_answer(struct netd_park *done)
+{
+    while (done) {
+        struct netd_park *p = done;
+
+        done = p->next;
+        park_finish(p, p->err);
+    }
+}
+
+/* Finish what can be finished of w's parked requests, oldest first, on the
+ * slot's socket now: a read that finds data, end of file or an error, a write
+ * that sends the rest or fails, moving them to *done (one an unblock marked is
+ * answered by netd_parker after this). A request that still finds the socket
+ * not ready stays parked, and so do those behind it. Called with the admission
+ * lock held, which every change to the slot and its parked lists holds too.
+ */
+static void park_service(struct netd_watch *w, int fd, struct netd_park **done)
+{
+    for (int d = NETD_PARK_RD; d <= NETD_PARK_WR; d++) {
+        struct netd_park *p;
+
+        while ((p = w->park[d]) != NULL) {
+            int err = EOK;
+
+            if (d == NETD_PARK_RD) {
+                long ret = lkl_sys_recvfrom(fd, p->data, p->len,
+                                            NETD_MSG_DONTWAIT, NULL, NULL);
+
+                if (ret == -LKL_EAGAIN)
+                    break;
+                if (ret < 0)
+                    err = lkl_errno(ret);
+                else
+                    p->len = (size_t) ret;
+            } else {
+                long ret = lkl_sys_sendto(fd, p->data + p->off, p->len - p->off,
+                                          NETD_MSG_DONTWAIT, NULL, 0);
+
+                if (ret == -LKL_EAGAIN)
+                    break;
+                if (ret < 0) {
+                    err = lkl_errno(ret);
+                } else {
+                    p->off += (size_t) ret;
+                    if (p->off < p->len)
+                        break;
+                }
+            }
+            park_done(&w->park[d], p, err, done);
+        }
+    }
+}
+
+/* Finish the parked requests of the slots the watcher handed over, then give
+ * the slots back to the watcher. The requests are served like any other, under
+ * the admission lock, which every change to a slot holds: a slot that changed
+ * since the watcher's poll has failed its parked requests already.
+ */
+static void *netd_parker(void *arg)
+{
+    (void) arg;
+    for (;;) {
+        struct netd_park *done = NULL;
+        bool again = false;
+
+        pthread_mutex_lock(&netd_watch_lock);
+        while (!netd_park_pending)
+            pthread_cond_wait(&netd_park_cond, &netd_watch_lock);
+        netd_park_pending = false;
+        pthread_mutex_unlock(&netd_watch_lock);
+
+        rtmux_lkl_admission_wait(NULL, NULL, NULL);
+        for (int i = 0; i < 2 * NETD_SLOTS; i++) {
+            struct netd_watch *w =
+                i < NETD_SLOTS ? &tcp_watch[i] : &udp_watch[i - NETD_SLOTS];
+            bool serve;
+
+            pthread_mutex_lock(&netd_watch_lock);
+            serve = w->serve;
+            pthread_mutex_unlock(&netd_watch_lock);
+            if (!serve)
+                continue;
+            park_service(w, i < NETD_SLOTS ? tcp_fd[i] : udp_fd[i - NETD_SLOTS],
+                         &done);
+            pthread_mutex_lock(&netd_watch_lock);
+
+            /* The entries an unblock marked, also those behind one still not
+             * ready, end with EINTR (or a write's count so far). A mark made
+             * after this sets serve again for the next pass.
+             */
+            for (int d = NETD_PARK_RD; d <= NETD_PARK_WR; d++) {
+                struct netd_park **pp = &w->park[d], *p;
+
+                while ((p = *pp) != NULL) {
+                    if (!p->cancel) {
+                        pp = &p->next;
+                        continue;
+                    }
+                    *pp = p->next;
+                    p->err = EINTR;
+                    p->next = done;
+                    done = p;
+                }
+            }
+            w->serve = false;
+            again |= w->park[NETD_PARK_RD] || w->park[NETD_PARK_WR];
+            pthread_cond_signal(&netd_watch_cond);
+            pthread_mutex_unlock(&netd_watch_lock);
+        }
+        netd_unlock(NULL, NULL, NULL);
+        park_answer(done);
+        if (again)
+            netd_kick();
+    }
+    return NULL;
 }
 
 /* Poll the armed sockets and wake their pollers; sleep while nothing is armed.
@@ -1329,6 +1731,12 @@ static void *netd_watcher(void *arg)
             who[i]->set = 0; /* the next pass collects it again */
             if (gone || !sat)
                 continue;
+            if (((sat & _NOTIFY_COND_INPUT) && who[i]->park[NETD_PARK_RD]) ||
+                ((sat & _NOTIFY_COND_OUTPUT) && who[i]->park[NETD_PARK_WR])) {
+                who[i]->serve = true;
+                netd_park_pending = true;
+                pthread_cond_signal(&netd_park_cond);
+            }
             if (sat & _NOTIFY_COND_INPUT)
                 ioserv_notify_trigger(who[i]->lists, 1, IOSERV_NOTIFY_INPUT);
             if (sat & _NOTIFY_COND_OUTPUT)
@@ -1368,6 +1776,13 @@ static int netd_close(ioserv_context_t *ctp,
     (void) ctp;
     (void) reserved;
     rtmux_lkl_admission_wait(ctp, NULL, ocb);
+    if (ocb->kind == NETD_TCP_DATA || ocb->kind == NETD_UDP_DATA) {
+        struct netd_watch *w = ocb_watch(ocb);
+
+        pthread_mutex_lock(&netd_watch_lock);
+        park_fail(w, ocb, NULL, EBADF);
+        pthread_mutex_unlock(&netd_watch_lock);
+    }
 
     /* Only while the slot is still this opener's: after a ctl "close", or the
      * dead-owner sweep, the slot may serve another process by now.
@@ -1377,7 +1792,7 @@ static int netd_close(ioserv_context_t *ctp,
     else if (ocb->kind == NETD_UDP_DATA && udp_owner[ocb->slot] == ocb->owner)
         slot_close(udp_fd, udp_owner, ocb->slot);
     free(ocb);
-    rtmux_lkl_admission_unlock(ctp, NULL, ocb);
+    netd_unlock(ctp, NULL, ocb);
     return EOK;
 }
 
@@ -1388,6 +1803,65 @@ static int netd_fdinfo(ioserv_context_t *ctp,
     if (ocb->kind != NETD_DIR)
         return ENOSYS;
     return ioserv_fdinfo_reply(ctp, msg, S_IFDIR | 0555, 0, 0, ocb->path);
+}
+
+/* A client blocked in a parked read or write was signalled or timed out: mark
+ * its entry, if it is parked, and have the parker answer it with EINTR or a
+ * write's count so far. This takes netd_watch_lock only, never the admission
+ * lock: a dispatch thread waiting here for a request in flight would leave no
+ * receiver to refuse the other senders with EAGAIN. One that is not parked yet
+ * answers it itself when it parks (netd_park); one the parker is finishing gets
+ * its answer from there.
+ */
+static int netd_unblock(ioserv_context_t *ctp,
+                        io_notification_t *msg,
+                        struct netd_ocb *ocb)
+{
+    struct netd_watch *w;
+    bool found = false;
+
+    (void) msg;
+    if (ocb->kind != NETD_TCP_DATA && ocb->kind != NETD_UDP_DATA)
+        return IOSERV_NOREPLY;
+    if (!(ctp->info.flags & RTMUX_MI_UNBLOCK_REQ)) /* ioserv filled ctp->info */
+        return IOSERV_NOREPLY;
+    w = ocb_watch(ocb);
+    pthread_mutex_lock(&netd_watch_lock);
+    for (int d = NETD_PARK_RD; d <= NETD_PARK_WR; d++) {
+        for (struct netd_park *p = w->park[d]; p; p = p->next) {
+            if (p->rcvid == ctp->rcvid) {
+                p->cancel = true;
+                found = true;
+            }
+        }
+    }
+    if (found) {
+        w->serve = true;
+        netd_park_pending = true;
+        pthread_cond_signal(&netd_park_cond);
+    }
+    pthread_mutex_unlock(&netd_watch_lock);
+    return IOSERV_NOREPLY;
+}
+
+/* F_GETFL and F_SETFL, so O_NONBLOCK can be set on an open data file. */
+static int netd_devctl(ioserv_context_t *ctp,
+                       io_devctl_t *msg,
+                       struct netd_ocb *ocb)
+{
+    int oflag, err;
+
+    if (msg->i.devctl_cmd == DEVCTL_GET_FLAGS) {
+        oflag = io_oflag(ocb->ioflag, ~0u);
+        return ioserv_devctl_reply(ctp, msg, &oflag, sizeof oflag);
+    }
+    if (msg->i.devctl_cmd == DEVCTL_SET_FLAGS) {
+        if ((err = ioserv_devctl_int(ctp, msg, &oflag)) != EOK)
+            return err;
+        ocb->ioflag = io_setflag(ocb->ioflag, oflag);
+        return EOK;
+    }
+    return ENOSYS;
 }
 
 static int netd_admission_lock(ioserv_context_t *ctp,
@@ -1401,7 +1875,7 @@ static int netd_admission_unlock(ioserv_context_t *ctp,
                                  void *msg,
                                  struct netd_ocb *ocb)
 {
-    return rtmux_lkl_admission_unlock(ctp, msg, ocb);
+    return netd_unlock(ctp, msg, ocb);
 }
 
 static const ioserv_connect_ops_t netd_connect_funcs = {
@@ -1419,6 +1893,8 @@ static const ioserv_ops_t netd_io_funcs = {
     .notify = netd_notify,
     .close_dup = netd_close_dup,
     .fdinfo = netd_fdinfo,
+    .devctl = netd_devctl,
+    .unblock = netd_unblock,
     .lock_ocb = netd_admission_lock,
     .unlock_ocb = netd_admission_unlock,
 };
@@ -1460,6 +1936,8 @@ static int serve_net(void)
         }
         netd_watch_kick = kick >= 0 ? (int) kick : -1;
         err = pthread_create(&tid, NULL, netd_watcher, NULL);
+        if (err == EOK)
+            err = pthread_create(&tid, NULL, netd_parker, NULL);
 
         if (err != EOK) {
             fprintf(stderr, "lkl-netd: watcher thread: %s\n", strerror(err));
