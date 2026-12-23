@@ -761,13 +761,18 @@ uint64_t arch_timer_now_ns(struct qtime_entry *qtp)
         atomic_thread_fence(memory_order_acquire);
     } while ((s & 1u) ||
              s != atomic_load_explicit(&timer_base_seq, memory_order_relaxed));
-    return nsec + ((r_time() - cyc) * qtp->timer_rate);
+    return nsec + timebase_scale_fast(r_time() - cyc, qtp->ns_mult,
+                                       qtp->ns_pre);
 }
 
+/* A delta in ns as timer ticks: rounded up so the timer never fires early,
+ * clamped before the round-up so a huge delta cannot wrap, and at least 1.
+ */
 static uint64_t timer_delta_cycles(struct qtime_entry *qtp, uint64_t delta_ns)
 {
-    uint64_t rate = qtp->timer_rate ? qtp->timer_rate : 1;
-    uint64_t cycles = (delta_ns + rate - 1) / rate;
+    uint64_t cycles =
+        timebase_ns_to_ticks_up(delta_ns, qtp->cyc_mult, qtp->cyc_pre,
+                                qtp->cycles_per_sec);
 
     return cycles ? cycles : 1;
 }
@@ -803,7 +808,8 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
         delta_ns = next > now ? next - now : TIMER_BACKLOG_DELTA_NS;
         atomic_or_64(&qtp->flags, QTIME_FLAG_TICKLESS);
         SBI_NO_DISPATCH_LOCK();
-        sbi_set_timer(r_time() + timer_delta_cycles(qtp, delta_ns));
+        sbi_set_timer(
+            timebase_deadline(r_time(), timer_delta_cycles(qtp, delta_ns)));
         return;
     }
 
@@ -829,7 +835,8 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
     /* qtp->flags is shared by every CPU: atomic RMW, not a plain store. */
     atomic_clr_64(&qtp->flags, QTIME_FLAG_TICKLESS);
     SBI_NO_DISPATCH_LOCK();
-    sbi_set_timer(r_time() + timer_delta_cycles(qtp, delta_ns));
+    sbi_set_timer(
+        timebase_deadline(r_time(), timer_delta_cycles(qtp, delta_ns)));
 }
 
 int arch_timer_reload(struct qtime_entry *qtp)

@@ -5763,6 +5763,13 @@ The rows below are the segments gated so far:
   read each thread's send mark, fence, and read its wake count before its state
   (`send_coid`, `force_ready_wait`).
 
+The yield, message and semaphore rows rose by 8, 4 and 4 (the donating row by 8)
+when the kernel's tick-to-nanosecond conversion changed from a multiply by an
+integer nanoseconds per tick, which is 1.6 percent off at 24 MHz and zero above
+1 GHz, to a shift and high-half multiply (`arch_timer_now_ns`,
+`core/timebase.h`): two more instructions on each read of the clock, which the
+paths above make two or four times.
+
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
 whole round trips, not the kernel's share alone, and the peer runs the same
@@ -5825,9 +5832,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2187
-p99-count: 2187
-budget-count: 2187
+max-count: 2195
+p99-count: 2195
+budget-count: 2195
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5844,9 +5851,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6312
-p99-count: 6312
-budget-count: 6312
+max-count: 6316
+p99-count: 6316
+budget-count: 6316
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5863,9 +5870,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7928
-p99-count: 7928
-budget-count: 7928
+max-count: 7936
+p99-count: 7936
+budget-count: 7936
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5901,9 +5908,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5439
-p99-count: 5439
-budget-count: 5439
+max-count: 5443
+p99-count: 5443
+budget-count: 5443
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

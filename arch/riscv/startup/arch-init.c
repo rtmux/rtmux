@@ -7,6 +7,7 @@
 
 #include <startup.h>
 #include <startup-api.h>
+#include <core/timebase.h>
 
 int cpu_handle_common_option(int opt)
 {
@@ -320,11 +321,19 @@ void init_qtime(void)
 {
     set_syspage_section(&lsp.qtime, sizeof(struct qtime_entry));
     systime_t *qtp = lsp.qtime.p;
+    struct timebase tb;
     memset(qtp, 0, sizeof(*qtp));
 
     qtp->cycles_per_sec = kopt.timebase_freq;
-    /* timer_rate x 10^timer_scale = seconds per tick: ns per tick. */
-    qtp->timer_rate = 1000000000UL / kopt.timebase_freq;
+    /* Conversions use the multiplier and shift pair; timer_rate is only the
+     * rounded one-tick resolution (ns) that clock_getres reports.
+     */
+    timebase_init(&tb, kopt.timebase_freq);
+    qtp->ns_mult = tb.ns_mult;
+    qtp->ns_pre = tb.ns_pre;
+    qtp->cyc_mult = tb.cyc_mult;
+    qtp->cyc_pre = tb.cyc_pre;
+    qtp->timer_rate = tb.res_ns;
     qtp->timer_scale = -9;
     qtp->intr = 5; /* S-mode timer interrupt vector */
     qtp->epoch = 1970;
