@@ -51,9 +51,12 @@ void init_mmu(void)
     pagetable_t upper = (void *) (uintptr_t) upper_pa;
     memcpy(upper, boot_upper, 4096);
     /* Preallocate all high-half slots so future kernel mappings are shared. */
+    paddr_t empty_pa = NULL_PADDR;
     for (unsigned i = 256; i < 512; i++) {
-        if (!upper[i])
-            upper[i] = calloc_ram(4096, 4096) | 3 | (1UL << 61) | (1UL << 60);
+        if (!upper[i]) {
+            empty_pa = calloc_ram(4096, 4096);
+            upper[i] = empty_pa | 3 | (1UL << 61) | (1UL << 60);
+        }
         root[i] = upper[i];
     }
     /* The heap can place a kernel stack anywhere in RAM. Map RAM with
@@ -86,7 +89,13 @@ void init_mmu(void)
     aarch64_kernel_ttbr1 = upper_pa;
     __asm__ volatile("dc cvac,%0; dsb sy" ::"r"(&aarch64_kernel_ttbr1)
                      : "memory");
-    __asm__ volatile("dsb ish; msr ttbr1_el1,%0; isb" ::"r"(upper_pa)
-                     : "memory");
-    cpu_tlb_flush();
+
+    /* Borrow a still-empty table to break the boot block mappings before
+     * installing pages for the same addresses. Run through the low alias.
+     */
+    if (empty_pa == NULL_PADDR)
+        crash("no empty table for TTBR1 switch");
+    void (*switch_ttbr1)(paddr_t, paddr_t) =
+        (void (*)(paddr_t, paddr_t)) STARTUP_V2P(aarch64_switch_ttbr1);
+    switch_ttbr1(empty_pa, upper_pa);
 }

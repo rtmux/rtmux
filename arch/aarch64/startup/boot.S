@@ -83,6 +83,22 @@ _smpstart:
     bl aarch64_secondary_entry
 9:  wfe
     b 9b
+
+/* Enter through TTBR0's identity map. Do not touch the high stack until
+ * the new kernel mapping is live.
+ */
+.global aarch64_switch_ttbr1
+aarch64_switch_ttbr1:
+    dsb ishst
+    msr ttbr1_el1, x0
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+    msr ttbr1_el1, x1
+    isb
+    ret
+
 .section .bss,"aw",%nobits
 .balign 4096
 boot_stacks:
