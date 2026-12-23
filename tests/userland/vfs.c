@@ -493,9 +493,16 @@ static void test_native_rw_validation(void)
     seek.i.combine_len = sizeof seek.i;
     seek.i.whence = SEEK_SET;
     seek.i.offset = UINT64_MAX - 1;
+    errno = 0;
+    check(msg_send(fd, &seek.i, sizeof seek.i, &position, sizeof position) ==
+                  -1 &&
+              errno == EINVAL && lseek(fd, 0, SEEK_CUR) == 0,
+          "native rejects a raw position outside signed off_t",
+          "keep the position");
+    seek.i.offset = INT64_MAX - 1;
     check(msg_send(fd, &seek.i, sizeof seek.i, &position, sizeof position) == 0 &&
-              position == UINT64_MAX - 1,
-          "native overflow fixture", "set a raw position outside signed off_t");
+              position == INT64_MAX - 1,
+          "native overflow fixture", "set a raw position near INT64_MAX");
     errno = 0;
     check(write(fd, data, sizeof data) == -1 && errno == EFBIG,
           "native rejects position plus count overflow", "do not wrap file size");

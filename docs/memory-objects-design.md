@@ -33,9 +33,10 @@ buffer, `read()` fails and the offset has moved all the same.  A copy to the
 reader may need another worker of roottask for the reader's pages, so a call
 that has to wait for the offset of `/dev/mem` or of such a `/sys` entry takes
 a spare worker first and fails with `EAGAIN` when none is left.  On the boot
-archive, `/sys` and `/cap`, a seek whose offset cannot be represented fails
-with `EOVERFLOW`, and one to a negative offset or with an unknown `whence` with
-`EINVAL`; neither moves the offset.
+archive, `/sys`, `/cap`, `/dev/mem` and shared and typed memory objects, a
+seek whose offset cannot be represented fails with `EOVERFLOW`, and one to a
+negative offset or with an unknown `whence` with `EINVAL`; neither moves the
+offset.
 
 For now `/dev/mem` reports a privileged physical aperture over the known
 physical address space.  The next tightening step is to replace that single

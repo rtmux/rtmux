@@ -608,8 +608,8 @@ static int mem_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
 static int mem_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *vocb)
 {
     struct mem_ocb *ocb = vocb;
-    uint64_t pos;
     uint64_t size;
+    off_t pos;
     int status;
 
     if (!ocb) {
@@ -618,29 +618,16 @@ static int mem_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *vocb)
     status = mem_pos_lock(ocb);
     if (status != EOK)
         return status;
-    pos = (uint64_t) msg->i.offset;
-    switch (msg->i.whence) {
-    case SEEK_SET:
-        break;
-    case SEEK_CUR:
-        pos = ocb->pos + pos;
-        break;
-    case SEEK_END:
-        size =
-            ocb->object ? (uint64_t) OBJECT_SIZE(ocb->object) : mem_dev_size();
-        pos = size + pos;
-        break;
-    default:
-        mem_pos_unlock(ocb);
-        return EINVAL;
-    }
-    ocb->pos = pos;
+    size = msg->i.whence != SEEK_END ? 0
+           : ocb->object             ? (uint64_t) OBJECT_SIZE(ocb->object)
+                                     : mem_dev_size();
+    status = ioserv_seek_pos(msg, (off_t) ocb->pos, (off_t) size, &pos);
+    if (status == EOK)
+        ocb->pos = (uint64_t) pos;
     mem_pos_unlock(ocb);
-    if (msg->i.combine_len & _IO_COMBINE_FLAG) {
-        return EOK;
-    }
-    msg->o = pos;
-    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+    if (status != EOK)
+        return status;
+    return ioserv_seek_reply(ctp, msg, pos);
 }
 
 

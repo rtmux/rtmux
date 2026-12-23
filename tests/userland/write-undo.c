@@ -31,6 +31,8 @@
  * on the descriptor: the second must wait, and the two must get consecutive
  * ranges. A pread must not move the offset. An lseek and a read sent as one
  * combined message reply with the read alone, from the offset the seek set.
+ * A seek past the limits fails without moving the offset, on those servers
+ * and on /dev/mem and a shared memory object.
  *
  * test_failed_shared_map: a shared anonymous mapping that cannot be made frees
  * the object made for it once. Only a CONFIG_DEBUG_INJECT roottask tells: it
@@ -840,6 +842,26 @@ int test_file_offset(void)
             fo_seek_limits(paths[i]);
             fo_combined(paths[i]);
         }
+    }
+    /* /dev/mem and a shared memory object seek in roottask's memory server. */
+    fo_seek_limits("/dev/mem");
+    {
+        static const char name[] = "/fo-seek-limits";
+        int fd;
+
+        (void) shm_unlink(name);
+        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd == -1 || write(fd, "x", 1) != 1) {
+            test_fail(
+                "file_offset a seek of /dev/shmem/fo-seek-limits past "
+                "the limits fails",
+                fd == -1 ? strerror(errno) : "write of one byte failed");
+        } else {
+            fo_seek_limits("/dev/shmem/fo-seek-limits");
+        }
+        if (fd != -1)
+            (void) close(fd);
+        (void) shm_unlink(name);
     }
     return 0;
 }
