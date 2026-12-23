@@ -596,6 +596,26 @@ RTMux still does not bound the active handler to a small constant: LKL executes
 arbitrary Linux kernel code against a real block/packet backend, so no fixed
 WCET is claimed for the LKL client path.
 
+A read or write of a regular file moves all its bytes in the one request, though
+lkl-fsd receives a request into a buffer of `msg_max_size` bytes (`/stats`):
+the bytes past that buffer are read from the client, and a large read's reply
+written to it, 64 KiB at a time through one transfer buffer that only the
+request holding the admission lock uses. A transfer is short only at end of
+file, or at an error or a signal or timeout that unblocks the client after some
+bytes moved, as POSIX allows; lkl-fsd checks for the unblock between pieces, and
+a native READ, whose reply has no count, fails with `EINTR` then. So a large
+transfer holds the admission lock for all of its LKL calls, and the head-of-line
+bound above grows with the largest transfer a client asks for. A part of a
+combined message has no receive ID to read the rest with, so it still moves only
+the bytes received with it. A transfer in pieces stops between pieces when the
+client asks to be unblocked (a signal or a timeout), with the bytes moved so far
+or `EINTR` if none.
+
+Reading 16 MiB from `/fs/root` in 1 MiB `read()` calls took 6.53 s when each
+reply carried at most one receive buffer (1573 bytes) and takes 0.164 s with
+whole transfers (`lkl-fsd-whole-io-test` in `lkl-fsd-tree`, QEMU TCG, one hart,
+both runs at once on a host with a load average of about 40, 2026-12-24).
+
 lkl-fsd also enforces no file permissions. That it gives a file an open creates
 to the client's effective user and group is bookkeeping, not access control.
 

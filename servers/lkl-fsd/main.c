@@ -104,6 +104,13 @@ static const struct lklfs_text_export lklfs_mounts_export = {
 };
 
 static int lklfs_rw = 1;
+
+/* A read or write larger than one receive buffer moves between the client and
+ * LKL through this, a piece at a time. Only the request holding the admission
+ * lock uses it.
+ */
+#define LKLFS_XFER_CHUNK 65536
+static char lklfs_xfer[LKLFS_XFER_CHUNK];
 static int crash_on_open; /* test hook: fault on opening a "crashme" path */
 /* --defer-writeback: leave writing the disk to those who sync, as far as the
  * LKL kernel's timers go: no periodic write-back of dirty pages, a journal
@@ -287,7 +294,8 @@ static void lkl_statfs_to_statvfs(const struct lkl_statfs *lsfs,
 }
 
 static void fill_text_export(struct lklfs_ocb *ocb,
-                             const struct lklfs_text_export *exp)
+                             const struct lklfs_text_export *exp,
+                             unsigned msg_max_size)
 {
     switch (exp->kind) {
     case LKLFS_TEXT_CTL:
@@ -308,12 +316,13 @@ static void fill_text_export(struct lklfs_ocb *ocb,
             "%llu\npage_total %llu\n"
             "dma_current %llu\ndma_high %llu\ndma_total %llu\n"
             "lkl_block_read_bytes %llu\nlkl_block_write_bytes %llu\n%s"
-            "lkl_threads %llu\nlkl_thread_stack_bytes %llu\n",
+            "lkl_threads %llu\nlkl_thread_stack_bytes %llu\n"
+            "msg_max_size %u\n",
             lklfs_rw ? 0 : 1, RTMUX_LKL_FSD_CMDLINE, stats.page_current,
             stats.page_high, stats.page_total, stats.dma_current,
             stats.dma_high, stats.dma_total, stats.lkl_block_read_bytes,
             stats.lkl_block_write_bytes, ioserv_stats, stats.thread_count,
-            stats.thread_stack_bytes);
+            stats.thread_stack_bytes, msg_max_size);
         break;
     }
     case LKLFS_TEXT_MOUNTS:
@@ -442,7 +451,7 @@ static int lklfs_open(ioserv_context_t *ctp,
     if (handle) {
         ocb->kind = LKLFS_OCB_TEXT;
         ocb->ioflag = msg->connect.ioflag;
-        fill_text_export(ocb, handle);
+        fill_text_export(ocb, handle, ctp->msg_max_size);
         if (ioserv_open_bind(ctp, ocb, NULL) == -1) {
             int saved = errno;
             ocb_free(ocb);
@@ -682,16 +691,100 @@ static int lklfs_admission_unlock(ioserv_context_t *ctp,
     return rtmux_lkl_admission_unlock(ctp, msg, ocb);
 }
 
+/* The bytes of payload past skip bytes of header that arrived in the receive
+ * buffer for this part of the message.
+ */
+static size_t lklfs_payload_here(const ioserv_context_t *ctp, size_t skip)
+{
+    return (size_t) ctp->size > skip ? (size_t) ctp->size - skip : 0;
+}
+
+/* The bytes of payload the client sent past skip bytes of header: all of its
+ * message for a request of its own, which may run past the receive buffer, or
+ * only those received for a part of a combined message, which has no rcvid to
+ * read the rest with.
+ */
+static size_t lklfs_payload_sent(const ioserv_context_t *ctp, size_t skip)
+{
+    size_t here = lklfs_payload_here(ctp, skip);
+    size_t whole = (size_t) ctp->offset + skip;
+
+    if (ctp->rcvid > 0 && ctp->info.srcmsglen > whole &&
+        ctp->info.srcmsglen - whole > here)
+        return ctp->info.srcmsglen - whole;
+    return here;
+}
+
+/* Whether the client of a transfer in pieces asked to be unblocked, by a signal
+ * or a timeout, since it was received, or is gone: the transfer then ends with
+ * the bytes moved so far instead of keeping the client blocked to its last
+ * piece.
+ */
+static bool lklfs_unblock_asked(const ioserv_context_t *ctp)
+{
+    struct _msg_info info;
+
+    return msg_info(ctp->rcvid, &info) == -1 ||
+           (info.flags & RTMUX_MI_UNBLOCK_REQ) != 0;
+}
+
+/* Write nbytes of payload, at skip in the client's message, to the file at pos:
+ * straight from the receive buffer when it all arrived there, else read from
+ * the client a chunk at a time. Sets *done to the bytes written, short only at
+ * the error returned (EINTR when the client asked to be unblocked between
+ * chunks), or EOK.
+ */
+static int lklfs_write_payload(ioserv_context_t *ctp,
+                               struct lklfs_ocb *ocb,
+                               size_t skip,
+                               size_t nbytes,
+                               off_t pos,
+                               size_t *done)
+{
+    *done = 0;
+    if (nbytes > (size_t) (INT64_MAX - pos)) /* every pos + done fits */
+        nbytes = (size_t) (INT64_MAX - pos);
+    while (*done < nbytes) {
+        const char *src = lklfs_xfer;
+        size_t n = nbytes - *done;
+        long ret;
+
+        if (nbytes <= lklfs_payload_here(ctp, skip)) {
+            src = (const char *) ctp->msg + ctp->offset + skip + *done;
+        } else {
+            int got;
+
+            if (lklfs_unblock_asked(ctp))
+                return EINTR;
+            if (n > sizeof(lklfs_xfer))
+                n = sizeof(lklfs_xfer);
+            got =
+                ioserv_msgread(ctp, lklfs_xfer, (int) n, (int) (skip + *done));
+            if (got <= 0)
+                return got < 0 ? errno : EFAULT;
+            n = (size_t) got;
+        }
+        ret = lkl_sys_pwrite64((unsigned int) ocb->fd, src, n,
+                               pos + (off_t) *done);
+        if (ret < 0)
+            return lkl_errno(ret);
+        *done += (size_t) ret;
+        if ((size_t) ret < n)
+            break;
+    }
+    return EOK;
+}
+
 static int lklfs_write(ioserv_context_t *ctp,
                        io_write_t *msg,
                        struct lklfs_ocb *ocb)
 {
     size_t nbytes;
     unsigned xtype = msg->i.xtype;
-    size_t skip = sizeof(msg->i);
+    size_t skip = sizeof(msg->i), sent, done;
     off_t writepos = ocb->pos;
-    const char *buf;
     long ret;
+    int err;
 
     if (!lklfs_rw)
         return EROFS;
@@ -722,10 +815,12 @@ static int lklfs_write(ioserv_context_t *ctp,
     }
     if (writepos < 0)
         return EINVAL;
-    if (nbytes > ctp->msg_max_size - skip)
-        nbytes = ctp->msg_max_size - skip;
-    if ((size_t) ctp->size < skip + nbytes)
-        nbytes = (size_t) ctp->size > skip ? (size_t) ctp->size - skip : 0;
+    sent = lklfs_payload_sent(ctp, skip);
+    if (nbytes > sent)
+        nbytes = sent;
+    /* Message offsets are ints, counted from the start of the whole message. */
+    if (nbytes > (size_t) INT_MAX - (size_t) ctp->offset - skip)
+        nbytes = (size_t) INT_MAX - (size_t) ctp->offset - skip;
     if ((ocb->ioflag & O_APPEND) != 0) {
         ret = lkl_sys_fstat((unsigned int) ocb->fd, &ocb->st);
         if (ret < 0)
@@ -733,10 +828,10 @@ static int lklfs_write(ioserv_context_t *ctp,
         writepos = (off_t) ocb->st.st_size;
     }
 
-    buf = (const char *) (void *) msg + skip;
-    ret = lkl_sys_pwrite64((unsigned int) ocb->fd, buf, nbytes, writepos);
-    if (ret < 0)
-        return lkl_errno(ret);
+    err = lklfs_write_payload(ctp, ocb, skip, nbytes, writepos, &done);
+    if (err != EOK && done == 0)
+        return err;
+    ret = (long) done;
     if ((xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE &&
         seek_add(writepos, (off_t) ret, &ocb->pos) < 0)
         return EOVERFLOW;
@@ -812,6 +907,62 @@ static int lklfs_readdir(ioserv_context_t *ctp,
     return EOK;
 }
 
+/* Whether a read of nbytes is written to the client's reply buffer in pieces
+ * rather than replied from the receive buffer: only one too large for that
+ * buffer, in a request of its own (a part of a combined message has no rcvid to
+ * write with). Reply offsets are ints, so at most INT_MAX moves.
+ */
+static bool lklfs_read_streams(const ioserv_context_t *ctp, size_t *nbytes)
+{
+    if (*nbytes <= ioserv_msg_room(ctp))
+        return false;
+    if (ctp->rcvid <= 0) {
+        *nbytes = ioserv_msg_room(ctp);
+        return false;
+    }
+    if (*nbytes > INT_MAX)
+        *nbytes = INT_MAX;
+    return true;
+}
+
+/* Read nbytes of the file at pos into the client's reply buffer a chunk at a
+ * time, for a read lklfs_read_streams chose; the caller bounds pos + nbytes by
+ * the file size. Sets *done to the bytes read, short only at end of file or the
+ * error returned (EINTR when the client asked to be unblocked between chunks),
+ * or EOK.
+ */
+static int lklfs_read_reply(ioserv_context_t *ctp,
+                            struct lklfs_ocb *ocb,
+                            size_t nbytes,
+                            off_t pos,
+                            size_t *done)
+{
+    *done = 0;
+    while (*done < nbytes) {
+        size_t n = nbytes - *done;
+        long ret;
+        int put;
+
+        if (lklfs_unblock_asked(ctp))
+            return EINTR;
+        if (n > sizeof(lklfs_xfer))
+            n = sizeof(lklfs_xfer);
+        ret = lkl_sys_pread64((unsigned int) ocb->fd, lklfs_xfer, n,
+                              pos + (off_t) *done);
+        if (ret < 0)
+            return lkl_errno(ret);
+        if (ret == 0)
+            break;
+        put = ioserv_msgwrite(ctp, lklfs_xfer, (int) ret, (int) *done);
+        if (put == -1)
+            return errno;
+        *done += (size_t) put;
+        if ((size_t) put < n) /* end of file, or of the client's buffer */
+            break;
+    }
+    return EOK;
+}
+
 static int lklfs_read(ioserv_context_t *ctp,
                       io_read_t *msg,
                       struct lklfs_ocb *ocb)
@@ -831,12 +982,6 @@ static int lklfs_read(ioserv_context_t *ctp,
     if ((ocb->ioflag & _IO_FLAG_RD) == 0)
         return EBADF;
     nbytes = msg->i.nbytes;
-
-    /* The read lands in the shared receive buffer; cap the client-controlled
-     * size to its capacity before any copy/lkl_sys_read.
-     */
-    if (nbytes > ioserv_msg_room(ctp))
-        nbytes = ioserv_msg_room(ctp);
     off_t readpos = ocb->pos;
     long ret;
 
@@ -858,6 +1003,12 @@ static int lklfs_read(ioserv_context_t *ctp,
         return ENOSYS;
     }
 
+    /* A text export and a directory reply from the receive buffer: cap the
+     * client-controlled size to its capacity before any copy.
+     */
+    if ((ocb->kind == LKLFS_OCB_TEXT || ocb->is_dir) &&
+        nbytes > ioserv_msg_room(ctp))
+        nbytes = ioserv_msg_room(ctp);
     if (ocb->kind == LKLFS_OCB_TEXT) {
         if (readpos < 0)
             return EINVAL;
@@ -890,8 +1041,21 @@ static int lklfs_read(ioserv_context_t *ctp,
         nbytes = (size_t) (ocb->st.st_size - readpos);
 
     /* pread64 keeps the read atomic with respect to the file offset: a shared
-     * OCB or a future multi-threaded dispatch must not interleave seek+read.
+     * OCB or a future multi-threaded dispatch must not interleave seek+read. A
+     * read that fits the receive buffer is the reply; a larger one is written
+     * to the client's buffer in pieces, and the reply carries only the count.
      */
+    if (lklfs_read_streams(ctp, &nbytes)) {
+        size_t done;
+        int err = lklfs_read_reply(ctp, ocb, nbytes, readpos, &done);
+
+        if (err != EOK && done == 0)
+            return err;
+        if ((xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE)
+            ocb->pos = readpos + (off_t) done;
+        _IO_SET_READ_NBYTES(ctp, done);
+        return EOK;
+    }
     ret = lkl_sys_pread64((unsigned int) ocb->fd, buf, nbytes, readpos);
     if (ret < 0)
         return lkl_errno(ret);
@@ -1102,8 +1266,16 @@ static int lklfs_msg(ioserv_context_t *ctp,
         nbytes = (size_t) ocb->st.st_size - (size_t) rd->offset;
         if (nbytes > rd->nbytes)
             nbytes = rd->nbytes;
-        if (nbytes > ioserv_msg_room(ctp))
-            nbytes = ioserv_msg_room(ctp);
+        if (lklfs_read_streams(ctp, &nbytes)) { /* written in pieces */
+            size_t done;
+            int err; /* the reply has no count: any error is the error */
+
+            err = lklfs_read_reply(ctp, ocb, nbytes, (off_t) rd->offset, &done);
+            if (err != EOK)
+                return err;
+            SETIOV(ctp->iov, NULL, 0);
+            return IOSERV_NPARTS(1);
+        }
 
         char *buf = (char *) (void *) msg;
         ret = lkl_sys_pread64((unsigned int) ocb->fd, buf, nbytes,
