@@ -406,6 +406,7 @@ extern char **test_initial_envp;
 /* The umask the suite was started with. */
 extern mode_t test_initial_umask;
 void test_capgate(void);
+void test_devmem_high(void);
 int phys_victim_child(void);
 int phys_nonroot_child(void);
 int phys_holder_child(const char *kernel, const char *frame);

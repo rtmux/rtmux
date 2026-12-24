@@ -418,7 +418,7 @@ static void native_integer_boundaries(int fd)
     }
     for (unsigned n = 1; n <= 8; n++) {
         unsigned char wire[sizeof(struct _io_write) + 8] = {0};
-        uint64_t start = UINT64_MAX - n + 1U;
+        uint64_t start = (uint64_t) INT64_MAX - n + 1U;
         size_t header = native_header(wire, 1, _IO_XTYPE_NONE, n, 0);
 
         ok = native_probe(fd, wire, header + n, start, -1, EFBIG, 8, -1, start,
@@ -426,18 +426,47 @@ static void native_integer_boundaries(int fd)
         if (!ok)
             break;
     }
-    check(ok, "native position plus write count crosses UINT64_MAX", detail);
+    check(ok, "native position plus write count crosses INT64_MAX", detail);
 
-    /* Ends that do not overflow 64 bits but lie past the largest memory
-     * object, including those within a page of UINT64_MAX that a page
-     * round-up in the resize path would wrap to 0. Each must be rejected
-     * with the file's size, contents and position unchanged.
+    /* No position outside signed off_t can be set, so no write starts there. */
+    {
+        static const uint64_t starts[] = {
+            (uint64_t) INT64_MAX + 1,
+            UINT64_MAX - 4096,
+            UINT64_MAX - 1,
+            UINT64_MAX,
+        };
+        uint64_t position;
+        int rc, err;
+
+        ok = native_seek(fd, NATIVE_START, SEEK_SET, &position) == 0 &&
+             position == NATIVE_START;
+        if (!ok)
+            snprintf(detail, sizeof detail, "fixture seek failed: errno=%d",
+                     errno);
+        for (size_t i = 0; ok && i < sizeof starts / sizeof starts[0]; i++) {
+            errno = 0;
+            rc = native_seek(fd, starts[i], SEEK_SET, &position);
+            err = errno;
+            ok = rc == -1 && err == EINVAL && native_state(fd, NATIVE_START);
+            if (!ok)
+                snprintf(detail, sizeof detail, "start=%#llx rc=%d errno=%d",
+                         (unsigned long long) starts[i], rc, err);
+        }
+    }
+    check(ok, "native seek outside signed off_t is rejected", detail);
+
+    /* Ends that do not overflow off_t but lie past the largest memory object,
+     * including those within a page of INT64_MAX that a page round-up in the
+     * resize path would carry past it. Each must be rejected with the file's
+     * size, contents and position unchanged.
      */
     {
         static const uint64_t starts[] = {
-            UINT64_MAX - 1,    UINT64_MAX - 2,     UINT64_MAX - 4094,
-            UINT64_MAX - 4095, UINT64_MAX - 4096,  UINT64_MAX - 8192,
-            UINT64_MAX / 2,    (uint64_t) 1 << 62, (uint64_t) 1 << 44,
+            (uint64_t) INT64_MAX - 1,    (uint64_t) INT64_MAX - 2,
+            (uint64_t) INT64_MAX - 4094, (uint64_t) INT64_MAX - 4095,
+            (uint64_t) INT64_MAX - 4096, (uint64_t) INT64_MAX - 8192,
+            (uint64_t) 1 << 62,          (uint64_t) 1 << 44,
         };
 
         ok = 1;
