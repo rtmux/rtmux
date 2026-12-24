@@ -85,6 +85,24 @@ static const struct test_suite test_suites[] = {
 
 static volatile uintptr_t fault_addr_seed = 1U;
 
+/* Run one top-level suite between a START and a TIME line. Both are flushed
+ * at once, so a run that never ends the suite still shows which one it was in
+ * and how long each earlier one took (scripts/crash-signatures.sh,
+ * case_progress_report, reads them when a run times out).
+ */
+static void suite_run_timed(const struct test_suite *suite)
+{
+    uint64_t t0;
+
+    printf("START %s\n", suite->name);
+    fflush(stdout);
+    t0 = test_mono_ns();
+    suite->run();
+    printf("TIME %s %llu ms\n", suite->name,
+           (unsigned long long) ((test_mono_ns() - t0) / 1000000U));
+    fflush(stdout);
+}
+
 /* Print the summary and return the exit status; with require_run, a run in
  * which no case executed fails.
  */
@@ -3064,7 +3082,7 @@ int main(int argc, char *argv[])
 
     for (i = 0; i < sizeof test_suites / sizeof test_suites[0]; i++) {
         printf("%s[%s]\n", i == 0 ? "" : "\n", test_suites[i].name);
-        test_suites[i].run();
+        suite_run_timed(&test_suites[i]);
     }
 
     return finish(1);

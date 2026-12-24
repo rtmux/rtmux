@@ -80,5 +80,27 @@ if ! grep -qx '  first signature, log line 3: FATAL: x' <<<"$report"; then
     fail=1
 fi
 
+# case_progress_report names the suite that started and never ended.
+printf 'START timers\nTIME timers 12 ms\nSTART exec\r\n[x] PASS\n' >"$log"
+report="$(case_progress_report "$log" 300)"
+for want in '  last START  exec (log line 3)' '  last TIME   timers 12 ms (log line 2)' \
+            '  elapsed     300s'; do
+    if ! grep -qxF -- "$want" <<<"$report"; then
+        echo "check-crash-signatures: progress report lacks: $want" >&2
+        echo "$report" >&2
+        fail=1
+    fi
+done
+printf 'START a\nTIME a 3 ms\n' >"$log"
+if grep -q 'last START' <<<"$(case_progress_report "$log" 5)"; then
+    echo "check-crash-signatures: progress report names a finished suite" >&2
+    fail=1
+fi
+printf 'boot\n' >"$log"
+if [ "$(case_progress_report "$log" 5)" != '  elapsed     5s' ]; then
+    echo "check-crash-signatures: progress report of a log without markers" >&2
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "check-crash-signatures: ok ($n strerror messages)"
 exit "$fail"

@@ -2,7 +2,8 @@
 #
 # Log signatures that end a guest run as a failure, shared by the QEMU and the
 # FU740 harnesses (POSIX sh, sourced). scripts/check-crash-signatures.sh checks
-# them.
+# them. It also holds case_progress_report, which reads the START and TIME
+# lines syscall_testing prints around each top-level suite.
 #
 # Each signature is text only a crash or a fatal setup error prints, never
 # errno text: a test may print any strerror() string (syscall_testing prints
@@ -34,4 +35,26 @@ crash_signature_report()
 *}"
     echo "  first signature, log line ${crash_sig_first%%:*}: ${crash_sig_first#*:}"
     printf '%s\n' "$crash_sig_lines" | tail -n 20 | sed 's/^/    /'
+}
+
+# case_progress_report LOG SECONDS: for a run that timed out, print the last
+# "START name" line of LOG (the suite the guest was in), the last
+# "TIME name N ms" line (the last suite that ended), and the elapsed SECONDS,
+# each with its log line number (a mode that prints neither gets the elapsed
+# time alone). A START that a later TIME already closed is not printed: the
+# run stopped between suites, not inside one. The log's tail may hold only the
+# last lines the guest flushed, so this names the suite that never finished.
+case_progress_report()
+{
+    awk -v secs="$2" '
+        { sub(/\r$/, "") }
+        /^START [^ ]+$/ { start = $2; sline = NR }
+        /^TIME [^ ]+ [0-9]+ ms$/ { time = $2 " " $3 " ms"; tline = NR }
+        END {
+            if (sline > tline)
+                printf "  last START  %s (log line %d)\n", start, sline
+            if (tline)
+                printf "  last TIME   %s (log line %d)\n", time, tline
+            printf "  elapsed     %ss\n", secs
+        }' "$1"
 }
