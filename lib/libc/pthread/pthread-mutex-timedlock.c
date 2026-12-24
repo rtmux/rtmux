@@ -11,6 +11,7 @@
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
 #include "pthread-ulock-debug.h"
+#include "time-util.h"
 
 /* timedlock never acquires the mutex itself: every success routes through
  * pthread_mutex_trylock or pthread_mutex_lock, both of which already run the
@@ -32,7 +33,7 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
     if (!abs_timeout || !TIMESPEC_VALID(abs_timeout))
         return EINVAL;
 
-    timeout = timespec2nsec(abs_timeout);
+    timeout = __rtmux_timespec2nsec(abs_timeout); /* saturate, never wrap */
 
     /* A positive return is the previous timeout state, which the arm replaced:
      * only a negative one is an error.
