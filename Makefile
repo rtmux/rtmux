@@ -903,12 +903,13 @@ IRQ_MODES = irq-notify irq-notify-suppress irq-notify-hold fdt-cpu-status \
 TIMER_MODES = timebase-24mhz sstc-absent sstc-partial
 HART_WATCHDOG_MODES = debug-inject hart-watchdog hart-watchdog-console \
                       hart-watchdog-idle roottask-wait-watch
-# Bring-up: a crash during startup, a kernel run where it is not linked to run,
-# a guard page that splits a megapage after startup, and for secondary harts a
-# failed or late start, sparse hart IDs, and more harts than PROCESSORS_MAX.
-SMP_BRINGUP_MODES = startup-crash load-pa-mismatch boot-guard-split \
-                    smp-hart-start-fail smp-hart-start-late smp-ap-crash-early \
-                    smp-sparse-harts smp-too-many-harts
+# Bring-up: a crash during startup, a kernel run where it is not linked to run
+# or with RAM past its configured bounds, a guard page that splits a megapage
+# after startup, and for secondary harts a failed or late start, sparse hart
+# IDs, and more harts than PROCESSORS_MAX.
+SMP_BRINGUP_MODES = startup-crash load-pa-mismatch ram-pa-end-low \
+                    boot-guard-split smp-hart-start-fail smp-hart-start-late \
+                    smp-ap-crash-early smp-sparse-harts smp-too-many-harts
 GUEST_MISC_MODES = posix-cap-boundary sh-posix serial-unblock trace-negative syslog-wrap \
                    shutdown-sync-wedge boot-reserve devmem-high
 # Each rebuilds the kernel with instrumentation, so they are slower than the others.

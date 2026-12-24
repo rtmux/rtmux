@@ -143,6 +143,8 @@ posix-cap-boundary            run
 # than two harts.
 preempt-latency               run cpus=4 wake-probe
 pte-partial                   run debug-inject cpus=4 min-cpus=3
+# A kernel whose CONFIG_RAM_PA_END is below the RAM must crash in startup.
+ram-pa-end-low
 rcu-lookup-measure            run
 reply-claim                   run debug-inject cpus=4
 revoke-stress                 run

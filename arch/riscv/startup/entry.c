@@ -85,6 +85,36 @@ static void check_load_pa(void)
             (unsigned long) pa, (unsigned long) CONFIG_KERNEL_LOAD_PA);
 }
 
+/* The kernel-stack checks take every kernel stack to lie in
+ * [CONFIG_RAM_PA_START, CONFIG_RAM_PA_END), so RAM outside those bounds could
+ * hold a stack that a check rejects long after boot. init_raminfo() calls this
+ * once the RAM list holds the banks of the device tree, before the image, the
+ * initramfs and the boot heap, which holds kernel stacks, are carved out of it.
+ * RAM below the image is the firmware's: board_init() keeps [ram_phys_start,
+ * _start) from the allocator, so when that bank is the lowest the lower bound
+ * applies from the image up. A lower bank listed after it stays in the
+ * allocator and is checked in full.
+ */
+void check_ram_bounds(void)
+{
+    paddr_t bottom = ram_bottom(), top = ram_top();
+
+    if (top == 0)
+        crash("no RAM bank in the device tree\n");
+    if (ram_phys_start && bottom == ram_phys_start &&
+        bottom < (paddr_t) (uintptr_t) _start)
+        bottom = (paddr_t) (uintptr_t) _start;
+
+    if (bottom < (paddr_t) CONFIG_RAM_PA_START ||
+        top > (paddr_t) CONFIG_RAM_PA_END)
+        crash(
+            "RAM [%lx..%lx) lies outside [%lx..%lx) "
+            "(CONFIG_RAM_PA_START, CONFIG_RAM_PA_END): widen them in .config\n",
+            (unsigned long) bottom, (unsigned long) top,
+            (unsigned long) CONFIG_RAM_PA_START,
+            (unsigned long) CONFIG_RAM_PA_END);
+}
+
 /* First C function in S-mode, from head.S. */
 void startup_entry(void)
 {

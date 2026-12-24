@@ -54,6 +54,7 @@ NEEDS_DEBUG_INJECT=0
 NEEDS_STALL_DETECTOR=0
 NEEDS_SYSLOG_SMALL=0
 NEEDS_MACHINE_K3=0
+NEEDS_RAM_PA_END=
 EMU_BUILD_DIR=
 LKL_EXT4_IMG=
 IMAGE_DIR=
@@ -83,6 +84,7 @@ FDT_INITRD_DTS=
 FDT_TB_DTB=
 FDT_TB_DTS=
 K3_CONFIG_TMP=
+VIRT_CONFIG_TMP=
 FDT_CPU_SEEN=
 FDT_CPU_BASE_OPTS=
 
@@ -95,7 +97,9 @@ cleanup()
         "${FDT_RESV_DTB:-}" "${FDT_RESV_DTS:-}" "${FDT_INITRD_DTB:-}" \
         "${FDT_INITRD_DTS:-}" "${FDT_TB_DTB:-}" "${FDT_TB_DTS:-}" \
         "${K3_CONFIG_TMP:-}" \
-        "${K3_CONFIG_TMP:+$K3_CONFIG_TMP.old}"
+        "${K3_CONFIG_TMP:+$K3_CONFIG_TMP.old}" \
+        "${VIRT_CONFIG_TMP:-}" \
+        "${VIRT_CONFIG_TMP:+$VIRT_CONFIG_TMP.old}"
     if [ "$RESTORE_CONFIG" -eq 1 ]; then
         if [ "$HAD_CONFIG" -eq 1 ]; then
             cp "$CONFIG_SAVE" .config
@@ -773,6 +777,9 @@ Options:
                     load-pa-mismatch (the flat image of a K3 kernel, linked at
                     0x102200000, which QEMU loads at 0x80200000; startup must
                     crash naming both addresses instead of hanging),
+                    ram-pa-end-low (a kernel with CONFIG_RAM_PA_END=0x88000000
+                    on 256 MiB of RAM; startup must crash naming the RAM and
+                    the bounds),
                     tickless-idle (quiet-hart tick drop + one-shot deadline),
                     fault-recovery (fault taxonomy smoke),
                     monotonic-time (continuous clock across a skipped-tick gap),
@@ -2394,6 +2401,18 @@ case "$MODE" in
         FAIL_MARKER='Startup complete, entering kernel'
         MODE_ARG="rtmux.inject=startup-crash"
         ;;
+    ram-pa-end-low)
+
+        # A kernel built for RAM up to 0x88000000 on the default 256 MiB from
+        # 0x80000000: startup must crash before RAM past the bound is used. The
+        # RAM it names starts at the image; the firmware has the RAM below.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='=== END CRASH DUMP ==='
+        FAIL_MARKER='Startup complete, entering kernel'
+        MODE_ARG=''
+        export EMU_MEM_MB=256
+        NEEDS_RAM_PA_END=0x88000000
+        ;;
     load-pa-mismatch)
 
         # The flat image of a K3 kernel (linked at 0x102200000) loaded by
@@ -2455,8 +2474,9 @@ case "$MODE" in
         setup_sstc_partial_or_skip
         ;;
     devmem-high)
-        # RAM above 4 GiB, where /dev/mem once ended.
+        # RAM above 4 GiB, where /dev/mem once ended, and a RAM bound above it.
         export EMU_MEM_MB=8192
+        NEEDS_RAM_PA_END=0x280000000
         ;;
     fdt-reserved-memory)
 
@@ -2555,6 +2575,7 @@ case "$MODE" in
             export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-snapshot"
             export EMU_MEM_MB=8192
             export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings -R4G"
+            NEEDS_RAM_PA_END=0x280000000
         fi
         ;;
     boot-guard-split)
@@ -2602,10 +2623,11 @@ apply_timeout_scale
 
 BAD_RE="$RTMUX_BAD_RE"
 
-# smp-ap-crash-early, startup-crash, load-pa-mismatch and no-plic-seip crash on
-# purpose and check the dump themselves.
+# smp-ap-crash-early, startup-crash, load-pa-mismatch, ram-pa-end-low and
+# no-plic-seip crash on purpose and check the dump themselves.
 if [ "$MODE" = "smp-ap-crash-early" ] || [ "$MODE" = "startup-crash" ] ||
-   [ "$MODE" = "load-pa-mismatch" ] || [ "$MODE" = "no-plic-seip" ]; then
+   [ "$MODE" = "load-pa-mismatch" ] || [ "$MODE" = "ram-pa-end-low" ] ||
+   [ "$MODE" = "no-plic-seip" ]; then
     BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
 fi
 
@@ -2621,7 +2643,8 @@ fi
 
 if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
    [ "$NEEDS_DEBUG_INJECT" -eq 1 ] || [ "$NEEDS_STALL_DETECTOR" -eq 1 ] ||
-   [ "$NEEDS_SYSLOG_SMALL" -eq 1 ] || [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
+   [ "$NEEDS_SYSLOG_SMALL" -eq 1 ] || [ "$NEEDS_MACHINE_K3" -eq 1 ] ||
+   [ -n "$NEEDS_RAM_PA_END" ]; then
     EMU_BUILD_DIR="${LKL_REGRESS_BUILD_DIR:-$TOP_DIR/build/lkl-regress}"
     IMAGE_DIR="$EMU_BUILD_DIR/images"
     NVME_IMG="$IMAGE_DIR/nvme.img"
@@ -2751,6 +2774,44 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         rm -f .config.bak
     fi
 
+    if [ -n "$NEEDS_RAM_PA_END" ]; then
+        if [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
+            echo "qemu-regress: ${MODE}: NEEDS_RAM_PA_END boots QEMU virt, not with NEEDS_MACHINE_K3" >&2
+            exit 2
+        fi
+        if [ "$RESTORE_CONFIG" -eq 0 ]; then
+            CONFIG_SAVE="$(mktemp /tmp/rtmux-config.XXXXXX)"
+            cp .config "$CONFIG_SAVE"
+            RESTORE_CONFIG=1
+        fi
+
+        # The modes that set a RAM bound boot QEMU virt: drop the machine, the
+        # three addresses and THEAD_MAE (a Milk-V Duo option that faults on
+        # QEMU once paging is on), even from a K3 or Duo .config, and have
+        # Kconfig write the virt defaults back around this bound, in a scratch
+        # copy as for the K3 below.
+        VIRT_CONFIG_TMP="$(mktemp /tmp/rtmux-virt-config.XXXXXX)"
+        sed -e '/^CONFIG_MACHINE_/d' -e '/^# CONFIG_MACHINE_.* is not set$/d' \
+            -e '/^CONFIG_KERNEL_LOAD_PA=/d' -e '/^CONFIG_RAM_PA_START=/d' \
+            -e '/^CONFIG_RAM_PA_END=/d' -e '/^CONFIG_THEAD_MAE=/d' \
+            .config >"$VIRT_CONFIG_TMP"
+        printf '\nCONFIG_MACHINE_QEMU_VIRT=y\nCONFIG_RAM_PA_END=%s\n' \
+            "$NEEDS_RAM_PA_END" >>"$VIRT_CONFIG_TMP"
+        if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
+           ! KCONFIG_CONFIG="$VIRT_CONFIG_TMP" srctree="$TOP_DIR" \
+               "$PYTHON" tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
+            echo "qemu-regress: ${MODE}: cannot write the RAM bound configuration" >&2
+            exit 2
+        fi
+        grep -qx "CONFIG_RAM_PA_END=$NEEDS_RAM_PA_END" "$VIRT_CONFIG_TMP" || {
+            echo "qemu-regress: ${MODE}: CONFIG_RAM_PA_END=$NEEDS_RAM_PA_END missing from the configuration" >&2
+            exit 2
+        }
+        cat "$VIRT_CONFIG_TMP" >.config
+        rm -f "$VIRT_CONFIG_TMP" "$VIRT_CONFIG_TMP.old"
+        VIRT_CONFIG_TMP=
+    fi
+
     if [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
         if [ "$RESTORE_CONFIG" -eq 0 ]; then
             CONFIG_SAVE="$(mktemp /tmp/rtmux-config.XXXXXX)"
@@ -2758,8 +2819,8 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
             RESTORE_CONFIG=1
         fi
 
-        # Drop the machine and the three addresses, even from a K3 .config
-        # that sets its own, and have Kconfig write the K3 defaults back:
+        # Drop the machine, the three addresses and THEAD_MAE, even from a K3
+        # .config that sets its own, and have Kconfig write the K3 defaults back:
         # arch/riscv/Makefile links at the CONFIG_KERNEL_LOAD_PA of .config,
         # not of autoconf.h. Kconfig rewrites a scratch copy, since
         # olddefconfig.py saves the file it replaces as <file>.old and the
@@ -2767,7 +2828,8 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         K3_CONFIG_TMP="$(mktemp /tmp/rtmux-k3-config.XXXXXX)"
         sed -e '/^CONFIG_MACHINE_/d' -e '/^# CONFIG_MACHINE_.* is not set$/d' \
             -e '/^CONFIG_KERNEL_LOAD_PA=/d' -e '/^CONFIG_RAM_PA_START=/d' \
-            -e '/^CONFIG_RAM_PA_END=/d' .config >"$K3_CONFIG_TMP"
+            -e '/^CONFIG_RAM_PA_END=/d' -e '/^CONFIG_THEAD_MAE=/d' \
+            .config >"$K3_CONFIG_TMP"
         printf '\nCONFIG_MACHINE_SPACEMIT_K3=y\n' >>"$K3_CONFIG_TMP"
         # Kconfiglib is fetched on first use (mk/kconfig.mk).
         if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
@@ -4589,6 +4651,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             'plic_init: no PLIC in the device tree, external interrupts disabled' \
             'seip-no-plic: arming cpu [0-9]+' \
             "CRASH: .*plic\\.c:[0-9]+ .*plic_claim: external interrupt on cpu ${seip_cpu:-none} with no PLIC" \
+            '=== END CRASH DUMP ===' || return 1
+    fi
+
+    if [ "$MODE" = "ram-pa-end-low" ]; then
+        require_log_patterns "$log" "RAM bound crash" \
+            'CRASH: startup/entry\.c:[0-9]+ .*RAM \[80200000\.\.90000000\) lies outside \[80000000\.\.88000000\) \(CONFIG_RAM_PA_START, CONFIG_RAM_PA_END\)' \
             '=== END CRASH DUMP ===' || return 1
     fi
 
