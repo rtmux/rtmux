@@ -2,10 +2,10 @@
  * icount-gate - repeatable instruction counts for named kernel paths.
  *
  * Wall-clock latency on a shared host is not repeatable, but a one-hart guest
- * on QEMU's instruction-count clock (EMU_ICOUNT, which puts rtmux.icount=<shift>
- * on the boot line and lets the kernel expose the retired-instruction counter
- * to user mode) retires the same instructions every time it runs the same
- * path. This probe turns that into a gate in two parts.
+ * on QEMU's instruction-count clock (EMU_ICOUNT, which puts
+ * rtmux.icount=<shift> on the boot line and lets the kernel expose the
+ * retired-instruction counter to user mode) retires the same instructions every
+ * time it runs the same path. This probe turns that into a gate in two parts.
  *
  * Calibration decides whether the counter can be trusted at all. It rejects a
  * boot that did not ask for the instruction-count clock, a guest with more than
@@ -17,17 +17,19 @@
  * The rows are named kernel paths: a null kernel call, a same-priority yield
  * round trip (two context switches), a direct message round trip (send,
  * receive and reply between two threads), the same with a server below the
- * client (priority donation) and a notification sent and taken off again. Each
- * is measured up to forty times, and a row is reported only when at least ten
- * samples give its lowest count. A timer interrupt that lands in a bracket only
- * adds instructions, so such a sample is higher and is discarded; extra work on
- * the path raises the lowest count itself and fails the baseline. The lowest
- * count is the warm path: work that runs in only some samples, with warm-up and
- * state otherwise the same, is not seen, and a row that needs that is not gated
- * here. The IPC and yield brackets span a blocked endpoint, so they include the
- * peer's executed segment; the report names that. The counter reads
- * instructions on QEMU 11 and 2^shift times that on QEMU 8.2; calibration finds
- * which and reports every count in instructions.
+ * client (priority donation), a notification sent and taken off again, a
+ * contended mutex handed over between two threads, a message long enough to be
+ * copied in steps, messages of three sizes and a server that reads and writes
+ * its blocked client. Each is measured up to forty times, and a row is reported
+ * only when at least ten samples give its lowest count. A timer interrupt that
+ * lands in a bracket only adds instructions, so such a sample is higher and is
+ * discarded; extra work on the path raises the lowest count itself and fails
+ * the baseline. The lowest count is the warm path: work that runs in only some
+ * samples, with warm-up and state otherwise the same, is not seen, and a row
+ * that needs that is not gated here. The IPC and yield brackets span a blocked
+ * endpoint, so they include the peer's executed segment; the report names that.
+ * The counter reads instructions on QEMU 11 and 2^shift times that on QEMU 8.2;
+ * calibration finds which and reports every count in instructions.
  *
  * Output lines, parsed by scripts/qemu-regress.sh:
  *   icount-gate: calibration key value
@@ -519,6 +521,190 @@ static int row_sync(uint64_t *out)
     return -1;
 }
 
+/* ---- mutex row: two same-priority threads hand a contended mutex over ---- */
+
+static pthread_mutex_t mtx_row;
+static volatile int mtx_stop;
+
+static void *mtx_peer(void *arg)
+{
+    struct sched_param sp = {.sched_priority = PROBE_PRIO};
+
+    (void) arg;
+    (void) __sched_set(0, 0, SCHED_FIFO, &sp);
+    for (;;) {
+        (void) pthread_mutex_lock(&mtx_row);
+        if (mtx_stop) {
+            (void) pthread_mutex_unlock(&mtx_row);
+            return NULL;
+        }
+        (void) pthread_mutex_unlock(&mtx_row);
+    }
+}
+
+/* This thread holds the mutex and the peer waits for it. One sample: unlock
+ * (the peer, waiting, is handed the mutex and made ready; same priority, so no
+ * preemption), then lock again, which blocks on the peer's ownership. The peer
+ * runs, unlocks (handing it back, and waking this thread) and blocks on its
+ * next lock. Each sample is a blocked wait and a wake in each direction, and
+ * two context switches.
+ */
+static int row_mutex(uint64_t *out)
+{
+    pthread_t tid;
+    int rc;
+
+    if (pthread_mutex_init(&mtx_row, NULL) != EOK)
+        return -2;
+    mtx_stop = 0;
+    (void) pthread_mutex_lock(&mtx_row);
+    if (pthread_create(&tid, NULL, mtx_peer, NULL) != EOK) {
+        (void) pthread_mutex_unlock(&mtx_row);
+        (void) pthread_mutex_destroy(&mtx_row);
+        return -2;
+    }
+    sched_yield(); /* the peer runs and blocks on the mutex */
+    rc = MEASURE_ROW("mutex blocked wait and wake round trip",
+                     ((void) pthread_mutex_unlock(&mtx_row),
+                      (void) pthread_mutex_lock(&mtx_row)),
+                     out);
+    mtx_stop = 1;
+    (void) pthread_mutex_unlock(&mtx_row);
+    pthread_join(tid, NULL);
+    (void) pthread_mutex_destroy(&mtx_row);
+    return rc;
+}
+
+/* sized message rows */
+
+#define COPY_MAX (256 * 1024)
+#define COPY_HEAD 8
+
+/* A copy this long is cut into steps: the budget of a kernel entry (100 us,
+ * XFER_BUDGET_US, about 50000 instructions at shift 1) runs from the end of its
+ * first 8 KiB piece (XFER_STEP_BYTES) and is checked at the next clock read, so
+ * an entry works up to two pieces plus the budget, and the copy takes some
+ * 180000. The steps are set by the instruction-count clock, so they fall in the
+ * same places every time.
+ */
+#define COPY_STEPPED COPY_MAX
+
+/* The claim row sends this much and the server takes the head only. */
+#define CLAIM_SIZE 256
+
+enum copy_mode {
+    COPY_PLAIN, /* receive the whole message, reply with 8 bytes */
+    COPY_CLAIM  /* receive the head, msg_read the rest, msg_write, reply */
+};
+
+static char copy_snd[COPY_MAX], copy_rcv[COPY_MAX];
+static int copy_chid;
+static int copy_size;
+static enum copy_mode copy_mode;
+static volatile int copy_stop, copy_failed;
+
+static void *copy_server(void *arg)
+{
+    struct sched_param sp = {.sched_priority = SERVER_PRIO};
+
+    (void) arg;
+    (void) __sched_set(0, 0, SCHED_FIFO, &sp);
+    for (;;) {
+        struct _msg_info info;
+        int rcvid;
+
+        if (copy_mode == COPY_CLAIM) {
+            rcvid = msg_receive(copy_chid, copy_rcv, COPY_HEAD, &info);
+            if (rcvid == -1)
+                goto fail;
+            if (!copy_stop &&
+                (msg_read(rcvid, copy_rcv + COPY_HEAD, copy_size - COPY_HEAD,
+                          COPY_HEAD) != copy_size - COPY_HEAD ||
+                 msg_write(rcvid, copy_rcv, COPY_HEAD, 0) != COPY_HEAD))
+                copy_failed = 1;
+            (void) msg_reply(rcvid, 0, copy_rcv, 0);
+        } else {
+            rcvid = msg_receive(copy_chid, copy_rcv, (size_t) copy_size, &info);
+            if (rcvid == -1)
+                goto fail;
+            (void) msg_reply(rcvid, 0, copy_rcv, COPY_HEAD);
+        }
+        if (copy_stop)
+            return NULL;
+    }
+fail:
+    /* A receive that fails would leave the client's next send without a
+     * receiver; end the channel so that send fails and the row reports it.
+     */
+    copy_failed = 1;
+    (void) channel_destroy(copy_chid);
+    return NULL;
+}
+
+/* A send of size bytes to a higher-priority server of the same process. In
+ * claim mode the server takes the rest with msg_read and writes the reply with
+ * msg_write: each claims the client, which is blocked for its reply.
+ */
+static int row_copy(uint64_t *out, const char *name, int size,
+                    enum copy_mode mode)
+{
+    pthread_t tid;
+    char rbuf[COPY_HEAD];
+    int coid, rc;
+
+    copy_stop = copy_failed = 0;
+    copy_size = size;
+    copy_mode = mode;
+    memset(copy_snd, 0x5a, (size_t) size);
+    copy_chid = channel_create(0);
+    if (copy_chid == -1)
+        return -2;
+    coid = connect_attach((uint32_t) 0, 0, copy_chid, RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        (void) channel_destroy(copy_chid);
+        return -2;
+    }
+    if (pthread_create(&tid, NULL, copy_server, NULL) != EOK) {
+        (void) __connect_detach((uint64_t) coid);
+        (void) channel_destroy(copy_chid);
+        return -2;
+    }
+    /* Once, outside the bracket: a send that fails would measure the failure.
+     * The server is above this thread and waits in its receive; destroying the
+     * channel ends it.
+     */
+    if (msg_send(coid, copy_snd, (size_t) size, rbuf, sizeof rbuf) == -1) {
+        (void) __connect_detach((uint64_t) coid);
+        (void) channel_destroy(copy_chid);
+        pthread_join(tid, NULL);
+        return -2;
+    }
+    rc = MEASURE_ROW(name, (void) msg_send(coid, copy_snd, (size_t) size, rbuf,
+                                           sizeof rbuf),
+                     out);
+    copy_stop = 1;
+    (void) msg_send(coid, copy_snd, (size_t) size, rbuf, sizeof rbuf);
+    pthread_join(tid, NULL);
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(copy_chid);
+    if (copy_failed) {
+        printf("icount-gate: FAIL %s: a read or write of the client failed\n",
+               name);
+        return -3;
+    }
+    return rc;
+}
+
+/* The size sweep: per-byte cost is the difference between two of its rows. */
+static const struct {
+    const char *row, *what;
+    int size;
+} sweep[] = {
+    {"ipc-copy-64", "ipc copy of 64 bytes", 64},
+    {"ipc-copy-1024", "ipc copy of 1024 bytes", 1024},
+    {"ipc-copy-4096", "ipc copy of 4096 bytes", 4096},
+};
+
 /* ---- object row: create and free a kernel object ---- */
 
 static int row_object(uint64_t *out)
@@ -646,6 +832,14 @@ int main(void)
     else
         fails++;
 
+    rc = row_mutex(&n);
+    if (rc == 0)
+        printf("icount-gate: row mutex-blocked-roundtrip count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
     rc = row_object(&n);
     if (rc == 0)
         printf("icount-gate: row channel-create-destroy count %llu samples %d "
@@ -665,6 +859,35 @@ int main(void)
     rc = row_connect_reuse(&n);
     if (rc == 0)
         printf("icount-gate: row connection-reuse count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_copy(&n, "ipc stepped copy", COPY_STEPPED, COPY_PLAIN);
+    if (rc == 0)
+        printf("icount-gate: row ipc-stepped-copy count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    /* The same send at three sizes, none longer than one piece of a transfer:
+     * the 64 byte row takes the short message path, the others the transfer
+     * path. The 8 byte row above is the floor.
+     */
+    for (unsigned k = 0; k < sizeof sweep / sizeof *sweep; k++) {
+        rc = row_copy(&n, sweep[k].what, sweep[k].size, COPY_PLAIN);
+        if (rc == 0)
+            printf("icount-gate: row %s count %llu samples %d identical\n",
+                   sweep[k].row, (unsigned long long) n, SAMPLES);
+        else
+            fails++;
+    }
+
+    rc = row_copy(&n, "ipc reply claim", CLAIM_SIZE, COPY_CLAIM);
+    if (rc == 0)
+        printf("icount-gate: row ipc-reply-claim count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else
