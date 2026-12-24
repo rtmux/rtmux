@@ -469,6 +469,11 @@ static void slot_store(int *slots, pid_t *owners, int slot, int fd, pid_t owner)
     pthread_mutex_unlock(&w->pin);
 }
 
+/* Close a slot's socket. A TCP close ends the stream as close() does on Linux:
+ * with linger off it returns at once and LKL's stack goes on sending what was
+ * queued, then a FIN, bounded by its own retransmission and FIN timeouts (bytes
+ * received but never read make it a reset, as on Linux).
+ */
 static void slot_close(int *slots, pid_t *owners, int slot)
 {
     int fd;
@@ -478,9 +483,22 @@ static void slot_close(int *slots, pid_t *owners, int slot)
     fd = slots[slot];
     slot_store(slots, owners, slot, -1, 0);
     if (fd >= 0) {
-        (void) lkl_sys_shutdown(fd, 2);
         lkl_sys_close((unsigned int) fd);
+
+        /* A watcher parked in poll() on fd holds the file until it returns, so
+         * the close (and its FIN or reset) waits for it: wake it now.
+         */
+        netd_kick();
     }
+}
+
+/* Make the next close of fd a reset that drops what was queued. */
+static void socket_abort(int fd)
+{
+    struct lkl_linger0 linger = {.l_onoff = 1, .l_linger = 0};
+
+    (void) lkl_sys_setsockopt(fd, LKL_SOL_SOCKET, LKL_SO_LINGER,
+                              (char *) &linger, sizeof(linger));
 }
 
 static int owner_live(pid_t pid)
@@ -491,8 +509,11 @@ static int owner_live(pid_t pid)
 static int slot_alloc(int *slots, pid_t *owners, pid_t owner)
 {
     for (int i = 0; i < NETD_SLOTS; i++) {
-        if (slots[i] != -1 && owners[i] != 0 && !owner_live(owners[i]))
+        if (slots[i] != -1 && owners[i] != 0 && !owner_live(owners[i])) {
+            if (slots[i] >= 0) /* nobody reads the rest: reset the stream */
+                socket_abort(slots[i]);
             slot_close(slots, owners, i);
+        }
         if (slots[i] == -1) {
             slot_store(slots, owners, i, -2, owner);
             return i;
@@ -540,20 +561,14 @@ static int socket_connect(int type,
         return EINVAL;
     fd = slots[slot];
     slot_store(slots, NULL, slot, -2, 0);
-    if (fd >= 0)
+    if (fd >= 0) {
         lkl_sys_close((unsigned int) fd);
+        netd_kick(); /* as in slot_close */
+    }
     fd = lkl_sys_socket(LKL_AF_INET, type, 0);
     if (fd < 0) {
         slot_store(slots, NULL, slot, -1, 0);
         return lkl_errno(fd);
-    }
-    if (type != LKL_SOCK_DGRAM) {
-        struct lkl_linger0 linger = {.l_onoff = 1, .l_linger = 0};
-
-        ret = lkl_sys_setsockopt((int) fd, LKL_SOL_SOCKET, LKL_SO_LINGER,
-                                 (char *) &linger, sizeof(linger));
-        if (ret < 0)
-            goto fail;
     }
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = LKL_AF_INET;

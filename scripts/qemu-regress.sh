@@ -856,7 +856,7 @@ Options:
                     lkl-netd-http-split, lkl-netd-http-isolated, lkl-netd-revoke,
                     lkl-netd-stale, lkl-netd-poll (poll() on lkl-netd data
                     sockets, and blocking reads and writes of them, against
-                    a host peer on 127.0.0.1:8004-8010),
+                    a host peer on 127.0.0.1:8004-8012),
                     lkl-netd-poll-spent (the same with no notify retries
                     left, so every arm takes the last-attempt path),
                     lkl-multi (boots lkl-fsd and lkl-netd together and
@@ -4924,7 +4924,10 @@ fi
 # tests/userland/rt-latency/lkl-netd-poll-test.c and lkl-netd-block-test.c).
 # 8004 is idle, 8005 sends "hello" a second after accept, 8006 resets after a
 # second, 8007 closes after a second, 8008 sends "hello" after two seconds,
-# 8009 after ten, and 8010 never reads.
+# 8009 after ten, and 8010 never reads. 8011 reads a stream's ID line, then the
+# stream to its end, and records its length and whether a FIN or a reset ended
+# it; 8012 reads an ID and sends that stream's record, waiting up to 30 s for
+# it (lkl-netd-close-test.c).
 if mode_has poll-helper; then
     "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-poll.log 2>&1 &
 import socket
@@ -4956,6 +4959,60 @@ def peer(conn, delay, action):
     finally:
         conn.close()
 
+records = {}
+records_cv = threading.Condition()
+
+# One byte at a time, so no stream byte after the line is taken.
+def read_line(conn, deadline):
+    line = b""
+    conn.settimeout(max(deadline - time.monotonic(), 0.01))
+    while not line.endswith(b"\n") and len(line) < 64:
+        data = conn.recv(1)
+        if not data:
+            break
+        line += data
+    return line.decode(errors="replace").strip()
+
+# The stream starts with its ID line; the record counts the bytes after it.
+def count(conn, _delay, _action):
+    deadline = time.monotonic() + 30
+    sid, total, how = None, 0, "fin"
+    try:
+        sid = read_line(conn, deadline)
+        while True:
+            conn.settimeout(max(deadline - time.monotonic(), 0.01))
+            data = conn.recv(65536)
+            if not data:
+                break
+            total += len(data)
+    except ConnectionResetError:
+        how = "reset"
+    except socket.timeout:
+        how = "timeout"
+    except OSError:
+        how = "error"
+    finally:
+        conn.close()
+    if sid:
+        with records_cv:
+            records[sid] = "%s %d %s\n" % (sid, total, how)
+            records_cv.notify_all()
+
+# The guest sends the stream's ID; the reply is that stream's record.
+def report(conn, _delay, _action):
+    deadline = time.monotonic() + 30
+    try:
+        sid = read_line(conn, deadline)
+        with records_cv:
+            records_cv.wait_for(lambda: sid in records,
+                                timeout=max(deadline - time.monotonic(), 0))
+            line = records.pop(sid, "%s none timeout\n" % sid)
+        conn.sendall(line.encode())
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
 def listener(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -4966,14 +5023,16 @@ def listener(port):
 def serve(s, delay, action):
     while True:
         conn, _ = s.accept()
-        threading.Thread(target=peer, args=(conn, delay, action),
+        target = {"count": count, "report": report}.get(action, peer)
+        threading.Thread(target=target, args=(conn, delay, action),
                          daemon=True).start()
 
 # Bind every port here, so that one already taken ends the helper at once.
 for port, delay, action in ((8004, 0, "idle"), (8005, 1, "send"),
                             (8006, 1, "reset"), (8007, 1, "fin"),
                             (8008, 2, "send"), (8009, 10, "send"),
-                            (8010, 0, "sink")):
+                            (8010, 0, "sink"), (8011, 0, "count"),
+                            (8012, 0, "report")):
     threading.Thread(target=serve, args=(listener(port), delay, action),
                      daemon=True).start()
 while True:
@@ -4982,7 +5041,7 @@ PY
     poll_pid=$!
     sleep 1
     if ! kill -0 "$poll_pid" 2>/dev/null; then
-        echo "qemu-regress: failed to start poll helper on 127.0.0.1:8004-8010" >&2
+        echo "qemu-regress: failed to start poll helper on 127.0.0.1:8004-8012" >&2
         cat /tmp/rtmux-lkl-poll.log >&2
         exit 1
     fi

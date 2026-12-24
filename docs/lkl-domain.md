@@ -965,7 +965,23 @@ and an `O_NONBLOCK` read answering within 50 ms meanwhile.
 fixed four-slot TCP and UDP clone allocators hand out distinct IDs.  Both `nc`
 paths send the slot `close` command after the transfer.  Each clone slot records
 the opener pid; `/net/{tcp,udp}/N/{ctl,data}` reject opens from other processes
-with `EACCES`, and closing a data fd releases the backing LKL socket.  The
+with `EACCES`, and closing a data fd releases the backing LKL socket.
+A close of a TCP data file, a TCP slot's `close` command, or a TCP reconnect
+closes the LKL socket as `close()` does on Linux with linger off: the close returns at
+once, and LKL's stack goes on sending what was queued and then a FIN, bounded
+by its own retransmission and FIN timeouts; nothing waits for the peer to
+acknowledge it, and bytes received but never read make it a reset, as on
+Linux. Only a slot reclaimed from an owner that died is closed with a zero
+linger, a reset that drops what was queued (not covered by a test). A UDP
+slot's close or reconnect closes its datagram socket, with no FIN.
+`lkl-netd-close-test` (in `--mode lkl-netd-poll`) writes an ID line and 1 MiB and
+closes at once, ten times, and checks that the host peer read all of it and then
+end of file. That end of file is on QEMU's host-side connection, not LKL's FIN.
+Under QEMU user networking the old zero-linger close passed it too (10 of 10 on
+2026-12-24), even with a host peer that read late through a 4 KiB window: the
+user-mode stack acknowledges and buffers the guest's bytes itself, so the check
+cannot tell a reset from a FIN unless a tail is still unacknowledged at the
+close.  The
 second `nc --probe-clones` in QEMU catches leaked slots after guest transfers.
 Stale owner pids are reclaimed on the next clone allocation; `nc
 --probe-stale-clones` covers a child that exits after leaking a clone.  `nc

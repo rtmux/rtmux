@@ -13,7 +13,7 @@ PROBES = timer-jitter pi-inversion-xfail lkl-gate lkl-measure lkl-native-test \
          lkl-multi-test lkl-fsd-read-test lkl-fsd-whole-io-test lkl-fsd-append-test lkl-fsd-sync-test \
          lkl-supervisor \
          lkl-stale-handle-test lkl-contain-test lkl-runmask \
-         lkl-backpressure-test lkl-netd-poll-test lkl-netd-block-test \
+         lkl-backpressure-test lkl-netd-poll-test lkl-netd-block-test lkl-netd-close-test \
          lkl-iommu-probe tracelogger \
          rcu-lookup-measure revoke-stress ipc-roundtrip ipc-priority-donation \
          mem-pressure irq-notify tickless-idle monotonic-time rr-fairness \
