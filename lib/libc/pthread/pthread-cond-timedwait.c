@@ -11,6 +11,7 @@
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
 #include "signal-state.h"
+#include "timeout-arm.h"
 #include "time-util.h"
 
 int pthread_cond_timedwait(pthread_cond_t *cond,
@@ -34,28 +35,20 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
 
     /* Register before arming (see signal-state.h). */
     __libc_wait_enter(&w);
-    /* Passing a NULL for event is the same as notify = SIGEV_UNBLOCK */
-    ret = __timer_timeout_r(cond->owner == RTMUX_SYNC_INITIALIZER
-                                ? CLOCK_REALTIME
-                                : (clockid_t) cond->count,
-                            TIMER_ABSTIME | RTMUX_TIMEOUT_CONDVAR, 0, &t, 0);
-
-    /* A positive return is the previous timeout state, which the arm replaced:
-     * only a negative one is an error.
-     */
-    if (ret < 0) {
+    ret = __libc_timeout_arm(cond->owner == RTMUX_SYNC_INITIALIZER
+                                 ? CLOCK_REALTIME
+                                 : (clockid_t) cond->count,
+                             RTMUX_TIMEOUT_CONDVAR, t);
+    if (ret != EOK) {
         __libc_wait_exit(&w);
-        return -ret;
+        return ret;
     }
 
     ret = __rtmux_pthread_ret(
         sync_condvar_wait_r((sync_t *) cond, (sync_t *) mutex));
     __libc_wait_exit(&w);
-    if (ret == EINTR) {
+
+    if (ret == EINTR)
         ret = EOK;
-    } else if (ret != EOK && ret != ETIMEDOUT) {
-        /* Some errors return before the wait blocks, with the timeout armed. */
-        (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
-    }
     return ret;
 }

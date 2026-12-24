@@ -267,6 +267,7 @@ or cross-object variants must use a held capability or fail closed.
 | `__KSYS_SYNC_CREATE` | caller memory object | Initializes caller-provided sync state; no global lookup. |
 | `__KSYS_SYNC_DESTROY` | caller memory object | Destroys caller-provided sync state; no global lookup. |
 | `__KSYS_SYNC_MUTEX_LOCK` | caller memory object | Blocks on caller-provided sync state; no global lookup. |
+| `__KSYS_SYNC_MUTEX_TRYLOCK` | caller memory object | Takes caller-provided sync state without waiting: held by another thread it fails `EBUSY` and queues nothing; no global lookup. |
 | `__KSYS_SYNC_MUTEX_UNLOCK` | caller memory object | Unlocks caller-provided sync state; no global lookup. |
 | `__KSYS_SYNC_CONDVAR_WAIT` | caller memory object | Waits on caller-provided sync state; no global lookup. |
 | `__KSYS_SYNC_CONDVAR_SIGNAL` | caller memory object | Signals caller-provided sync state; no global lookup. |

@@ -11,6 +11,7 @@
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
 #include "pthread-ulock-debug.h"
+#include "timeout-arm.h"
 #include "time-util.h"
 
 /* timedlock never acquires the mutex itself: every success routes through
@@ -35,17 +36,12 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
 
     timeout = __rtmux_timespec2nsec(abs_timeout); /* saturate, never wrap */
 
-    /* A positive return is the previous timeout state, which the arm replaced:
-     * only a negative one is an error.
-     */
-    ret = __timer_timeout_r(CLOCK_REALTIME, TIMER_ABSTIME | RTMUX_TIMEOUT_MUTEX,
-                            NULL, &timeout, NULL);
-    if (ret < 0)
-        return -ret;
+    ret = __libc_timeout_arm(CLOCK_REALTIME, RTMUX_TIMEOUT_MUTEX, timeout);
+    if (ret != EOK)
+        return ret;
 
-    /* The lock can be taken in user space, or by the kernel without blocking,
-     * and neither ends the armed timeout: clear it, or it would fire on this
-     * thread's next blocking mutex lock.
+    /* A lock taken in user space does not end the armed timeout: clear it, or
+     * it would fire on this thread's next blocking mutex lock.
      */
     ret = pthread_mutex_lock(mutex);
     (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);

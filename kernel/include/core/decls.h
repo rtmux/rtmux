@@ -144,6 +144,8 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap);
 int kdecl ksys_sync_destroy(thread_t *act, struct kcall_args_sync_destroy *kap);
 int kdecl ksys_sync_mutex_lock(thread_t *act,
                                struct kcall_args_sync_mutex_lock *kap);
+int kdecl ksys_sync_mutex_trylock(thread_t *act,
+                                  struct kcall_args_sync_mutex_trylock *kap);
 int kdecl ksys_sync_mutex_unlock(thread_t *act,
                                  struct kcall_args_sync_mutex_unlock *kap);
 int kdecl ksys_sync_mutex_revive(thread_t *act,

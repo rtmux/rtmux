@@ -25,6 +25,7 @@
 
 #include "connect.h"
 #include "signal-state.h"
+#include "timeout-arm.h"
 
 #define SEM_PREFIX "/dev/sem"
 
@@ -274,9 +275,7 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
          * zero-byte read with _readx, which does not register again.
          */
         __libc_wait_enter(&w);
-        ret = __timer_timeout_r(CLOCK_REALTIME,
-                                TIMER_ABSTIME | RTMUX_TIMEOUT_REPLY, NULL,
-                                &timeout, NULL);
+        ret = __libc_timeout_arm(CLOCK_REALTIME, RTMUX_TIMEOUT_REPLY, timeout);
         if (ret != EOK) {
             __libc_wait_exit(&w);
             return sem_ret(ret);
@@ -314,8 +313,7 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
 
     /* Register before arming (see signal-state.h). */
     __libc_wait_enter(&w);
-    ret = __timer_timeout_r(CLOCK_REALTIME, TIMER_ABSTIME | RTMUX_TIMEOUT_SEM,
-                            NULL, &timeout, NULL);
+    ret = __libc_timeout_arm(CLOCK_REALTIME, RTMUX_TIMEOUT_SEM, timeout);
     if (ret != EOK) {
         __libc_wait_exit(&w);
         return sem_ret(ret);

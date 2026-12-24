@@ -5776,7 +5776,9 @@ The rows below are the segments gated so far:
   rows were 9319 and 12124, about 11 instructions per timer; the walk of the
   slot an insert lands in, which still grows with the timers that hash there,
   is not in these rows, nor is a slot's run of leading CLOCK_SOFTTIME entries,
-  which the recompute still walks;
+  which the recompute still walks. Both gated rows fell from 9300 to 9299
+  when `sem_timedwait` came to read the arm's result through
+  `__libc_timeout_arm`;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -5804,7 +5806,8 @@ The rows below are the segments gated so far:
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
   own blocked lock; a blocked wait and a wake in each direction, and two context
   switches. The uncontended fast path never enters the kernel and is not this
-  row's.
+  row's. It rose by 22 when each blocking lock came to test whether it may wait
+  at all (a trylock fails without queueing).
 - stepped message transfer: the direct round trip with a 256 KiB send, which
   the kernel copies in steps (`xfermsg_bounded`, `xfer_piece_done`): a step
   ends when another thread wants the hart or when the entry's 100 us budget is
@@ -6034,9 +6037,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9300
-p99-count: 9300
-budget-count: 9300
+max-count: 9299
+p99-count: 9299
+budget-count: 9299
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6053,9 +6056,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9300
-p99-count: 9300
-budget-count: 9300
+max-count: 9299
+p99-count: 9299
+budget-count: 9299
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6129,9 +6132,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6555
-p99-count: 6555
-budget-count: 6555
+max-count: 6577
+p99-count: 6577
+budget-count: 6577
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

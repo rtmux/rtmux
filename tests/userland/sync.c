@@ -3281,6 +3281,24 @@ static bool mutex_timeout_seed(void)
                              NULL) >= 0;
 }
 
+/* A PRIO_PROTECT mutex (a kernel-path mutex) with the highest FIFO ceiling. */
+static int pp_mutex_init(pthread_mutex_t *m)
+{
+    pthread_mutexattr_t attr;
+    int rc;
+
+    if (pthread_mutexattr_init(&attr) != EOK)
+        return -1;
+    rc = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_PROTECT);
+    if (rc == EOK)
+        rc = pthread_mutexattr_setprioceiling(
+            &attr, sched_get_priority_max(SCHED_FIFO));
+    if (rc == EOK)
+        rc = pthread_mutex_init(m, &attr);
+    (void) pthread_mutexattr_destroy(&attr);
+    return rc;
+}
+
 static bool flag_wait_until(atomic_int *flag, uint64_t end)
 {
     while (!atomic_load(flag) && test_mono_ns() < end)
@@ -3445,6 +3463,115 @@ static void timeout_seeded_waits(void)
     (void) pthread_mutex_destroy(&ec);
 }
 
+/* A mutex lock that returns without blocking ends the timeout armed for it in
+ * the kernel: a PRIO_PROTECT lock (a kernel-path lock) taken at once leaves
+ * nothing armed for libc to clear. (A refused lock or wait always did: the
+ * kernel stops the timeout on any error.)
+ */
+static void timeout_ended_by_kernel(void)
+{
+    pthread_mutex_t pp;
+    bool seeded, left;
+    int rc;
+
+    if (pp_mutex_init(&pp) != EOK) {
+        test_fail("kernel-ended timeout prerequisite", "mutex init failed");
+        return;
+    }
+    seeded = mutex_timeout_seed();
+    rc = pthread_mutex_lock(&pp);
+    left = mutex_timeout_left();
+    if (rc == EOK)
+        (void) pthread_mutex_unlock(&pp);
+    check(seeded && rc == EOK && !left,
+          "a kernel-path mutex lock taken at once ends its timeout",
+          !seeded     ? "seeding the timeout failed"
+          : rc != EOK ? "the lock failed"
+                      : "the timeout was left armed");
+
+    (void) pthread_mutex_destroy(&pp);
+}
+
+/* A contended kernel-path trylock never queues: robust PI mutexes take the
+ * kernel path, and with this thread holding a and the peer holding b and
+ * blocked on a, a trylock of b that queued would find the priority-inheritance
+ * cycle and fail EDEADLK. It must report EBUSY.
+ */
+static bool reap_or_leave(pthread_t t, void **res);
+static int robust_mutex_init(pthread_mutex_t *m, int protocol, int pshared);
+
+static pthread_mutex_t try_cycle_a, try_cycle_b;
+static atomic_int try_cycle_held, try_cycle_rc, try_cycle_done;
+
+static void *try_cycle_peer(void *unused)
+{
+    (void) unused;
+    if (pthread_mutex_lock(&try_cycle_b) != EOK) {
+        atomic_store(&try_cycle_rc, -1);
+        atomic_store(&try_cycle_held, 1);
+        return NULL;
+    }
+    atomic_store(&try_cycle_held, 1);
+    /* Bounded, so a trylock that queued without failing cannot deadlock the
+     * pair: the lock then times out instead.
+     */
+    struct timespec abs;
+    int rc;
+
+    clock_gettime(CLOCK_REALTIME, &abs);
+    abs.tv_sec += 10;
+    rc = pthread_mutex_timedlock(&try_cycle_a, &abs);
+    atomic_store(&try_cycle_rc, rc);
+    if (rc == EOK)
+        (void) pthread_mutex_unlock(&try_cycle_a);
+    (void) pthread_mutex_unlock(&try_cycle_b);
+    atomic_store(&try_cycle_done, 1);
+    return NULL;
+}
+
+static void trylock_never_queues(void)
+{
+    pthread_t peer;
+    bool queued = false;
+    int rc = -1;
+
+    if (robust_mutex_init(&try_cycle_a, PTHREAD_PRIO_INHERIT,
+                          PTHREAD_PROCESS_PRIVATE) != EOK ||
+        robust_mutex_init(&try_cycle_b, PTHREAD_PRIO_INHERIT,
+                          PTHREAD_PROCESS_PRIVATE) != EOK) {
+        test_fail("trylock PI cycle prerequisite", "mutex init failed");
+        return;
+    }
+    atomic_store(&try_cycle_held, 0);
+    atomic_store(&try_cycle_rc, 0);
+    atomic_store(&try_cycle_done, 0);
+    if (pthread_mutex_lock(&try_cycle_a) != EOK ||
+        pthread_create(&peer, NULL, try_cycle_peer, NULL) != EOK) {
+        test_fail("trylock PI cycle prerequisite", "lock or thread failed");
+        return;
+    }
+    if (flag_wait(&try_cycle_held, 3000) && atomic_load(&try_cycle_rc) == 0) {
+        queued = test_thread_blocked(peer, STATE_MUTEX);
+        if (queued)
+            rc = pthread_mutex_trylock(&try_cycle_b);
+        if (rc == EOK)
+            (void) pthread_mutex_unlock(&try_cycle_b);
+    }
+    (void) pthread_mutex_unlock(&try_cycle_a);
+    bool reaped = flag_wait(&try_cycle_done, 15000) && reap_or_leave(peer, NULL);
+    check(reaped && queued && rc == EBUSY && atomic_load(&try_cycle_rc) == EOK,
+          "a contended kernel-path trylock is EBUSY, never a PI cycle",
+          !reaped            ? "the peer did not finish"
+          : !queued          ? "the peer never queued on the held mutex"
+          : rc == EDEADLK    ? "the trylock queued and found the PI cycle"
+          : rc != EBUSY      ? "the trylock did not report EBUSY"
+                             : "the peer's lock failed");
+    if (!reaped)
+        return; /* the fixtures are static and the peer may still use them */
+    (void) pthread_mutex_destroy(&try_cycle_a);
+    (void) pthread_mutex_destroy(&try_cycle_b);
+}
+
 /* The fixtures outlive a case that gives up on a worker, so they are static. */
 static pthread_mutex_t tmo_held;
 static pthread_mutex_t tmo_pp;
@@ -3532,7 +3659,6 @@ static bool timeout_check_trylock(pthread_mutex_t *mutex,
 static void test_mutex_timeout_not_left_armed(void)
 {
     pthread_mutex_t lazy = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutexattr_t attr;
     pthread_t tid, worker;
     int rc;
 
@@ -3560,15 +3686,10 @@ static void test_mutex_timeout_not_left_armed(void)
         return;
     (void) pthread_mutex_destroy(&lazy);
 
-    if (pthread_mutexattr_init(&attr) != EOK ||
-        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_PROTECT) != EOK ||
-        pthread_mutexattr_setprioceiling(
-            &attr, sched_get_priority_max(SCHED_FIFO)) != EOK ||
-        pthread_mutex_init(&tmo_pp, &attr) != EOK) {
+    if (pp_mutex_init(&tmo_pp) != EOK) {
         test_fail("PRIO_PROTECT trylock prerequisite", "mutex init failed");
         return;
     }
-    (void) pthread_mutexattr_destroy(&attr);
     if (!timeout_check_trylock(&tmo_pp, &tmo_c,
                                "mutex lock after a PRIO_PROTECT trylock waits"))
         return;
@@ -3655,6 +3776,8 @@ static void test_mutex_timeout_not_left_armed(void)
     (void) pthread_mutex_destroy(&tmo_held);
     tmo_fixture_in_use = false;
     timeout_seeded_waits();
+    timeout_ended_by_kernel();
+    trylock_never_queues();
 }
 
 /* pthread_once with many first callers: the routine runs once, and every caller

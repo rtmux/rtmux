@@ -170,8 +170,9 @@ static void rcu_sched_busy_add(struct rcu_sched_busy *detail, int syscall)
     } else if (syscall >= __KSYS_INTERRUPT_ATTACH_THREAD &&
                syscall <= __KSYS_INTERRUPT_SPARE4) {
         detail->interrupt++;
-    } else if (syscall >= __KSYS_SYNC_CREATE &&
-               syscall <= __KSYS_SYNC_MUTEX_REVIVE) {
+    } else if ((syscall >= __KSYS_SYNC_CREATE &&
+                syscall <= __KSYS_SYNC_MUTEX_REVIVE) ||
+               syscall == __KSYS_SYNC_MUTEX_TRYLOCK) {
         detail->sync++;
     } else if (syscall >= __KSYS_SCHED_GET && syscall <= __KSYS_SCHED_INFO) {
         detail->sched++;

@@ -2051,11 +2051,16 @@ static void mutex_lock_done(thread_t *act,
 }
 
 /* ksys_sync_mutex_lock after the probe. Whatever is left in *recp afterwards is
- * the caller's to release; the blocking path stashes it first.
+ * the caller's to release; the blocking path stashes it first. A try (trylock)
+ * never queues: a busy mutex is EBUSY, with no waiter bound and no priority
+ * lent.
+ *
+ * Returns whether act blocked.
  */
-static void mutex_lock_body(thread_t *act,
+static bool mutex_lock_body(thread_t *act,
                             sync_t *sync,
-                            struct robust_hold **recp)
+                            struct robust_hold **recp,
+                            bool try)
 {
     unsigned long want = SYNC_OWNER(act);
     turnstile_t *allocated_ts = NULL;
@@ -2073,19 +2078,28 @@ static void mutex_lock_body(thread_t *act,
              : mutex_prio_ceiling_check(act, sync);
     if (rc) {
         kcall_err(act, rc);
-        return;
+        return false;
     }
 
     rc = mutex_try_acquire(act, sync);
     if (rc != MUTEX_BUSY) {
         mutex_lock_done(act, sync, recp, rc);
-        return;
+        return false;
+    }
+
+    /* A robust mutex has no dead-owner test under the chain lock (a dead owner
+     * leaves the DEAD word, which the acquire above takes), so its try ends
+     * here without taking the lock.
+     */
+    if (try && mutex_robust(sync)) {
+        kcall_err(act, EBUSY);
+        return false;
     }
 
     sync_key_t key;
     if (sync_resolve_key(sync, &key) != 0) {
         kcall_err(act, EFAULT);
-        return;
+        return false;
     }
     struct sync_chain *c = sync_chain_of(key);
 retry_contended:
@@ -2096,7 +2110,20 @@ retry_contended:
         kspinlock_unlock(&c->lock);
         sync_ts_put(act, allocated_ts);
         mutex_lock_done(act, sync, recp, rc);
-        return;
+        return false;
+    }
+
+    /* A try of a non-robust mutex stops here, under the chain lock its
+     * dead-owner test ran under: it takes back the WAITING that test published,
+     * as a lock that could not allocate does, and queues nothing.
+     */
+    if (try) {
+        (void) mutex_waiting_withdraw_locked(
+            c, key, sync_turnstile_find_locked(c, key), sync);
+        kspinlock_unlock(&c->lock);
+        sync_ts_put(act, allocated_ts);
+        kcall_err(act, EBUSY);
+        return false;
     }
 
     pi_enabled = mutex_pi_enabled(sync);
@@ -2116,7 +2143,7 @@ retry_contended:
                         c, key, sync_turnstile_find_locked(c, key), sync);
                     kspinlock_unlock(&c->lock);
                     kcall_err(act, EAGAIN);
-                    return;
+                    return false;
                 }
                 goto retry_contended;
             }
@@ -2161,7 +2188,7 @@ retry_contended:
                 tthread_unpin(owner);
             kcall_err(act, rc);
             sync_ts_put(act, free_ts);
-            return;
+            return false;
         }
 
         rc = mutex_try_acquire_locked(act, sync, c, key);
@@ -2185,7 +2212,7 @@ retry_contended:
                 sync_pi_recompute_owner(act);
             sync_ts_put(act, free_ts);
             mutex_lock_done(act, sync, recp, rc);
-            return;
+            return false;
         }
 
         /* The owner may have changed while unlocked (user-space release and
@@ -2243,7 +2270,7 @@ retry_contended:
             sync_pi_recompute_owner(act);
         sync_ts_put(act, free_ts);
         mutex_lock_done(act, sync, recp, MUTEX_TAKEN);
-        return;
+        return false;
     }
 
     /* A robust waiter receives the releaser's record; stash its own now, since
@@ -2270,6 +2297,7 @@ retry_contended:
     if (free_rec)
         _sfree(free_rec, sizeof(*free_rec));
     /* On wake the unlocker has already made act the owner and dequeued it. */
+    return true;
 }
 
 /* A robust lock at ROBUST_HELD_MAX (the bound on the list robust_detach walks
@@ -2299,13 +2327,23 @@ static __attribute__((noinline, cold)) void robust_relock_at_bound(
     mutex_lock_done(act, sync, &rec, mutex_try_relock(sync));
 }
 
-/* SYNC_MUTEX_LOCK. A robust mutex gets its holder record first, so taking the
- * mutex never fails on an allocation. Errors go through kcall_err.
+/* A mutex lock that did not block ends a timeout armed for it, as the IPC, join
+ * and interrupt waits do: left armed, it would bound the thread's next mutex
+ * wait instead. An error has ended it already (kcall_err stops any timeout); a
+ * timeout armed for other states is left to its own wait.
  */
-int kdecl ksys_sync_mutex_lock(thread_t *act,
-                               struct kcall_args_sync_mutex_lock *kap)
+static void mutex_timeout_end(thread_t *act)
 {
-    sync_t *sync = kap->sync;
+    if (act->timeout_flags & (1U << STATE_MUTEX))
+        act->timeout_flags = 0;
+}
+
+/* SYNC_MUTEX_LOCK and SYNC_MUTEX_TRYLOCK. A robust mutex gets its holder record
+ * first, so taking the mutex never fails on an allocation. Errors go through
+ * kcall_err.
+ */
+static void mutex_lock_call(thread_t *act, sync_t *sync, bool try)
+{
     struct robust_hold *rec = NULL;
     int rc;
 
@@ -2313,16 +2351,31 @@ int kdecl ksys_sync_mutex_lock(thread_t *act,
     if (rc == EOK && mutex_robust(sync)) {
         if (act->robust_nheld >= ROBUST_HELD_MAX) {
             robust_relock_at_bound(act, sync);
-            return ENOERROR;
+            mutex_timeout_end(act);
+            return;
         }
         rc = robust_rec_get(act, sync, &rec);
     }
     if (rc != EOK) {
         kcall_err(act, rc);
-        return ENOERROR;
+        return;
     }
-    mutex_lock_body(act, sync, &rec);
+    if (!mutex_lock_body(act, sync, &rec, try))
+        mutex_timeout_end(act);
     robust_rec_put(act, rec);
+}
+
+int kdecl ksys_sync_mutex_lock(thread_t *act,
+                               struct kcall_args_sync_mutex_lock *kap)
+{
+    mutex_lock_call(act, kap->sync, false);
+    return ENOERROR;
+}
+
+int kdecl ksys_sync_mutex_trylock(thread_t *act,
+                                  struct kcall_args_sync_mutex_trylock *kap)
+{
+    mutex_lock_call(act, kap->sync, true);
     return ENOERROR;
 }
 

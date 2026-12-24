@@ -196,6 +196,7 @@ KCALL_NAMES = {
     89: "sched_set",
     90: "sched_yield",
     91: "sched_info",
+    101: "sync_mutex_trylock",
 }
 
 MEASURE_MODES = {
