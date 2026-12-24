@@ -3845,6 +3845,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
          [ "$rc" -ne 124 ]; }; then
         if [ "$rc" -eq 124 ]; then
             echo "  FAIL     ${MODE} timed out after ${TIMEOUT}s"
+            case_progress_report "$log" "$((SECONDS - start_s))"
         else
             echo "  FAIL     ${MODE} exited rc=${rc}"
         fi
