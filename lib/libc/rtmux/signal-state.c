@@ -251,12 +251,13 @@ static int signo_uncatchable(int signo)
 /* How many times, and how often, a delivery re-offers the interrupt to a chosen
  * waiter that has registered but not yet blocked in the kernel (the kernel
  * answers EAGAIN until it does). Tuning: the window is the few instructions
- * between __libc_wait_enter() and the blocking kcall, so one retry normally
- * suffices; 16 x 100 us rides out a preemption of the waiter by a higher
- * priority thread. Past it the waiter simply keeps waiting (a handler ran, the
- * call was not interrupted). The kernel also answers EAGAIN for a stable
- * uninterruptible state (a mutex wait), so the bound doubles as the limit on
- * how long the signal thread spends on such a target.
+ * between __libc_wait_enter() and the blocking kcall (with a timeout arm for a
+ * timed wait), so one retry normally suffices; 16 x 100 us rides out a
+ * preemption of the waiter by a higher priority thread. Past it the waiter
+ * simply keeps waiting (a handler ran, the call was not interrupted). The
+ * kernel also answers EAGAIN for a stable uninterruptible state (a mutex wait),
+ * so the bound doubles as the limit on how long the signal thread spends on
+ * such a target.
  */
 #define LIBC_INTR_RETRY_MAX 16
 #define LIBC_INTR_RETRY_NS 100000ULL

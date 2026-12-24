@@ -343,6 +343,9 @@ static int poll_wait_channel(struct pollfd *fds,
         if (timeout_ms >= 0 && poll_deadline_passed(&deadline))
             break;
 
+        /* Register before arming (see signal-state.h). */
+        if (intr)
+            __libc_wait_enter_any(&w);
         if (timeout_ms >= 0) {
             uint64_t t = (uint64_t) timespec2nsec(&deadline);
             int trc = __timer_timeout_r(CLOCK_MONOTONIC,
@@ -354,13 +357,13 @@ static int poll_wait_channel(struct pollfd *fds,
                  * masking it as a spurious timeout.
                  */
                 (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+                if (intr)
+                    __libc_wait_exit(&w);
                 err = trc < 0 ? -trc : trc;
                 ready = -1;
                 break;
             }
         }
-        if (intr)
-            __libc_wait_enter_any(&w);
         rc = msg_receive(chid, &pulse, sizeof pulse, NULL);
         if (intr)
             __libc_wait_exit(&w);

@@ -32,6 +32,8 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
     pthread_testcancel();
     t = __rtmux_timespec2nsec(abstime); /* saturate: never wrap into the past */
 
+    /* Register before arming (see signal-state.h). */
+    __libc_wait_enter(&w);
     /* Passing a NULL for event is the same as notify = SIGEV_UNBLOCK */
     ret = __timer_timeout_r(cond->owner == RTMUX_SYNC_INITIALIZER
                                 ? CLOCK_REALTIME
@@ -42,10 +44,10 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
      * only a negative one is an error.
      */
     if (ret < 0) {
+        __libc_wait_exit(&w);
         return -ret;
     }
 
-    __libc_wait_enter(&w);
     ret = __rtmux_pthread_ret(
         sync_condvar_wait_r((sync_t *) cond, (sync_t *) mutex));
     __libc_wait_exit(&w);

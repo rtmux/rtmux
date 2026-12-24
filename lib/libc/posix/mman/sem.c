@@ -269,12 +269,22 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
         if (ret == 0 || errno != EAGAIN)
             return ret;
         timeout = timespec2nsec(abs_timeout);
+
+        /* Register before arming (see signal-state.h), then make sem_wait's
+         * zero-byte read with _readx, which does not register again.
+         */
+        __libc_wait_enter(&w);
         ret = __timer_timeout_r(CLOCK_REALTIME,
                                 TIMER_ABSTIME | RTMUX_TIMEOUT_REPLY, NULL,
                                 &timeout, NULL);
-        if (ret != EOK)
+        if (ret != EOK) {
+            __libc_wait_exit(&w);
             return sem_ret(ret);
-        ret = sem_wait(sem);
+        }
+        ret = _readx((int) sem->count, NULL, 0, _IO_XTYPE_NONE, NULL, 0) == 0
+                  ? 0
+                  : -1;
+        __libc_wait_exit(&w);
         (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
         if (ret == -1 && errno == EINTR) {
             /* The timeout unblocks the wait with EINTR; so can a caught signal.
@@ -301,12 +311,16 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
         return sem_ret(ret);
 
     timeout = timespec2nsec(abs_timeout);
+
+    /* Register before arming (see signal-state.h). */
+    __libc_wait_enter(&w);
     ret = __timer_timeout_r(CLOCK_REALTIME, TIMER_ABSTIME | RTMUX_TIMEOUT_SEM,
                             NULL, &timeout, NULL);
-    if (ret != EOK)
+    if (ret != EOK) {
+        __libc_wait_exit(&w);
         return sem_ret(ret);
+    }
 
-    __libc_wait_enter(&w);
     ret = sync_sem_wait_r(sem, 0);
     __libc_wait_exit(&w);
     (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
