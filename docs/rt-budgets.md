@@ -37,6 +37,12 @@ the exact configuration of that run.
 | Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
 | Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
 | Connection attach and detach on one channel instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach and detach on one channel instruction count |
+| Contended mutex wait and wake instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Contended mutex wait and wake instruction count |
+| Stepped message transfer instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Stepped message transfer instruction count |
+| Reply-blocked client claim instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Reply-blocked client claim instruction count |
+| Direct message round trip of 64 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 64 bytes instruction count |
+| Direct message round trip of 1024 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 1024 bytes instruction count |
+| Direct message round trip of 4096 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 4096 bytes instruction count |
 
 ## Measurement Block Format
 
@@ -5764,6 +5770,40 @@ The rows below are the segments gated so far:
   well (`RESCHED_POSTED`), and by a further 25 when the detach's wakes came to
   read each thread's send mark, fence, and read its wake count before its state
   (`send_coid`, `force_ready_wait`).
+- contended mutex round trip: two same-priority threads and a mutex handed from
+  one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
+  waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
+  own blocked lock; a blocked wait and a wake in each direction, and two context
+  switches. The uncontended fast path never enters the kernel and is not this
+  row's.
+- stepped message transfer: the direct round trip with a 256 KiB send, which
+  the kernel copies in steps (`xfermsg_bounded`, `xfer_piece_done`): a step
+  ends when another thread wants the hart or when the entry's 100 us budget is
+  used, and the call restarts from the saved cursor. The budget runs from the
+  end of the entry's first piece and is checked only at the next clock read, so
+  an entry works up to two pieces plus 100 us. The steps are set by the
+  instruction-count clock, so they fall in the same places every run, and a
+  count that includes one is the cost of the whole copy, the restarts and the
+  budget checks, about 0.7 instruction a byte. A transfer that fits one piece
+  (the sized rows) never reads the clock and is not this row's.
+- reply claim: the direct round trip with a 256 byte send of which the server
+  receives the first 8 bytes, then reads the rest with `msg_read` and writes
+  the reply with `msg_write` before it replies, so each of the two takes the
+  claim on the reply-blocked client (`reply_client_claim`, `MSG_DELIVERY`) and
+  gives it up (`msg_claim_release`). The claim is taken in every configuration
+  and on one hart is uncontended, so it is a fixed path; the retry when another
+  hart holds the claim (`EAGAIN`, the call restarted) needs a second hart and
+  is not gated.
+- message size sweep: the direct round trip with a send of 64, 1024 and 4096
+  bytes. A send of at most 256 bytes is copied into the sender's short message
+  buffer; a longer one goes through the bounded transfer, inside one piece, so
+  the 64 byte row takes the short path and the other two the transfer path, and
+  the 8 byte round trip is the floor. From 64 to 1024 bytes the difference is
+  about 1.5 instructions a byte and includes that change of path; from 1024 to
+  4096 bytes, both on the transfer path, it is about 0.6 a byte of copying. A
+  change to the per-byte cost shows in the difference between two rows as well
+  as in each. The server's loop is inside every bracket, so a change to the
+  probe's own server moves the message rows together.
 
 The yield, message and semaphore rows rose by 8, 4 and 4 (the donating row by 8)
 when the kernel's tick-to-nanosecond conversion changed from a multiply by an
@@ -5970,6 +6010,120 @@ samples: 10
 max-count: 4402
 p99-count: 4402
 budget-count: 4402
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Contended mutex wait and wake instruction count
+unit: count
+gate-row: mutex-blocked-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 6555
+p99-count: 6555
+budget-count: 6555
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Stepped message transfer instruction count
+unit: count
+gate-row: ipc-stepped-copy
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 183135
+p99-count: 183135
+budget-count: 183135
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Reply-blocked client claim instruction count
+unit: count
+gate-row: ipc-reply-claim
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 8714
+p99-count: 8714
+budget-count: 8714
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Direct message round trip of 64 bytes instruction count
+unit: count
+gate-row: ipc-copy-64
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 6400
+p99-count: 6400
+budget-count: 6400
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Direct message round trip of 1024 bytes instruction count
+unit: count
+gate-row: ipc-copy-1024
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 7822
+p99-count: 7822
+budget-count: 7822
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Direct message round trip of 4096 bytes instruction count
+unit: count
+gate-row: ipc-copy-4096
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 9742
+p99-count: 9742
+budget-count: 9742
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
