@@ -616,6 +616,19 @@ reply carried at most one receive buffer (1573 bytes) and takes 0.164 s with
 whole transfers (`lkl-fsd-whole-io-test` in `lkl-fsd-tree`, QEMU TCG, one hart,
 both runs at once on a host with a load average of about 40, 2026-12-24).
 
+lkl-fsd opens its LKL descriptors without `O_APPEND` and applies `O_APPEND`
+itself, from the open's flags, so `F_SETFL` turns it on and off and a `pwrite()`
+lands at its offset, as POSIX requires (Linux would append it). A plain
+`write()` on an `O_APPEND` open takes the size with `fstat` and writes there,
+two LKL calls under the admission lock; any other write is one. An inode marked
+append-only (`chattr +a`), which refuses a writable open without `O_APPEND`, is
+opened with LKL's `O_APPEND` instead, and Linux then appends every write to it;
+as on Linux, `F_SETFL` cannot clear `O_APPEND` on that open (`EPERM`).
+Reads, `stat`, native `STAT` and `SEEK_END` see the file's live size, so a
+descriptor opened before another one grew the file reads the new bytes; `/stats`
+counts `writes` and the `write_lkl_calls` they made (guest case
+`lkl-fsd-append-test` in `lkl-fsd-tree`).
+
 lkl-fsd also enforces no file permissions. That it gives a file an open creates
 to the client's effective user and group is bookkeeping, not access control.
 
@@ -1082,8 +1095,8 @@ modes below.
 `_IO_NATIVE_WRITE`) on `/fs/root` regular files.  Native messages carry no path;
 authority is the open control block behind the client's fd, so a native `READ`
 needs `_IO_FLAG_RD`, a native `WRITE` needs `_IO_FLAG_WR`, a write to a
-read-only mount returns `EROFS`, and a successful `WRITE` refreshes the cached
-stat.  Malformed requests fail closed: an unsupported version or a short body is
+read-only mount returns `EROFS`, and a `WRITE` lands at its offset unless the
+open has `O_APPEND`, when it lands at the end of file.  Malformed requests fail closed: an unsupported version or a short body is
 `EINVAL`, oversized transfer metadata is `E2BIG` (the native proxy rejects it
 before the fs handler), and an out-of-range write length is `EINVAL` with no
 integer overflow.  The `lkl-native-test` guest program (run in the
