@@ -102,5 +102,23 @@ if [ "$(case_progress_report "$log" 5)" != '  elapsed     5s' ]; then
     fail=1
 fi
 
+# A hang inside a suite's sub-cases names the case after the suite.
+printf 'START vfs\nSTART exec-case true\nTIME exec-case true 4 ms\n' >"$log"
+printf 'START exec-case with-creator\n' >>"$log"
+report="$(case_progress_report "$log" 300)"
+for want in '  last START  vfs (log line 1)' '  last START  exec-case with-creator (log line 4)' \
+            '  last TIME   exec-case true 4 ms (log line 3)'; do
+    if ! grep -qxF -- "$want" <<<"$report"; then
+        echo "check-crash-signatures: case report lacks: $want" >&2
+        echo "$report" >&2
+        fail=1
+    fi
+done
+printf 'START vfs\nSTART exec-case true\nTIME exec-case true 4 ms\n' >"$log"
+if grep -q 'last START  exec-case' <<<"$(case_progress_report "$log" 5)"; then
+    echo "check-crash-signatures: progress report names a finished case" >&2
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "check-crash-signatures: ok ($n strerror messages)"
 exit "$fail"

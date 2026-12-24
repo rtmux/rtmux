@@ -697,20 +697,38 @@ static void exec_setpgid_case(void)
     }
 }
 
+/* Run one exec case between a START and a TIME line, flushed at once like the
+ * per-suite pair in main.c: a run that hangs inside test_exec still shows
+ * which case it was in (scripts/crash-signatures.sh, case_progress_report,
+ * reads "START exec-case NAME" and "TIME exec-case NAME N ms" when a run
+ * times out).
+ */
+#define EXEC_CASE(name, call)                                                 \
+    do {                                                                      \
+        uint64_t t0_;                                                         \
+        printf("START exec-case %s\n", name);                                 \
+        fflush(stdout);                                                       \
+        t0_ = test_mono_ns();                                                 \
+        call;                                                                 \
+        printf("TIME exec-case %s %llu ms\n", name,                           \
+               (unsigned long long) ((test_mono_ns() - t0_) / 1000000U));     \
+        fflush(stdout);                                                       \
+    } while (0)
+
 void test_exec(void)
 {
-    exec_status("true", 0);
-    exec_status("false", 1);
-    exec_status("path", 0);
-    exec_report_case("report");
-    exec_failure_case();
-    exec_report_case("with-thread");
-    exec_report_case("from-thread");
-    exec_report_case("with-creator");
-    exec_chain_case();
-    exec_concurrent_case();
-    exec_setpgid_case();
-    test_shared_text_disk();
+    EXEC_CASE("true", exec_status("true", 0));
+    EXEC_CASE("false", exec_status("false", 1));
+    EXEC_CASE("path", exec_status("path", 0));
+    EXEC_CASE("report", exec_report_case("report"));
+    EXEC_CASE("failure", exec_failure_case());
+    EXEC_CASE("with-thread", exec_report_case("with-thread"));
+    EXEC_CASE("from-thread", exec_report_case("from-thread"));
+    EXEC_CASE("with-creator", exec_report_case("with-creator"));
+    EXEC_CASE("chain", exec_chain_case());
+    EXEC_CASE("concurrent", exec_concurrent_case());
+    EXEC_CASE("setpgid", exec_setpgid_case());
+    EXEC_CASE("shared-text-disk", test_shared_text_disk());
 }
 
 #define SPAWN_TIME_RUNS 20
