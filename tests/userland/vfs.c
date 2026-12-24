@@ -1040,6 +1040,136 @@ out:
     (void) close(fds[1]);
 }
 
+/* The descriptor whose readiness the next poll wait consumes after seeing it
+ * and before collecting it, as a second reader could; -1 for none. libc calls
+ * this hook from that window in the waiting thread itself.
+ */
+static int poll_steal_fd = -1;
+
+void __rtmux_test_poll_ready(struct pollfd *fds, nfds_t nfds)
+{
+    char c;
+
+    if (poll_steal_fd < 0 || nfds != 1 || fds[0].fd != poll_steal_fd)
+        return;
+    if (read(poll_steal_fd, &c, 1) == 1)
+        __atomic_store_n(&poll_steal_fd, -1, __ATOMIC_RELEASE);
+}
+
+/* Write a byte once the poller is blocked in its wait, so the wait (not the
+ * first scan) sees it; with twice set, write another once the hook has taken
+ * the first and the poller is blocked again.
+ */
+struct poll_steal_write {
+    pthread_t poller;
+    int fd;
+    bool twice;
+    bool blocked;
+    bool wrote;
+};
+
+static void *poll_steal_writer(void *arg)
+{
+    struct poll_steal_write *w = arg;
+
+    w->blocked = test_thread_blocked(w->poller, STATE_RECEIVE);
+    w->wrote = write(w->fd, "a", 1) == 1;
+    if (!w->twice)
+        return NULL;
+    for (int i = 0; i < 100 && __atomic_load_n(&poll_steal_fd, __ATOMIC_ACQUIRE) >= 0;
+         i++)
+    sleep_ms(20);
+    sleep_ms(20);
+    w->blocked = w->blocked && test_thread_blocked(w->poller, STATE_RECEIVE);
+    w->wrote = w->wrote && write(w->fd, "b", 1) == 1;
+    return NULL;
+}
+
+/* A byte that a racer reads after the wait saw it ready leaves nothing to
+ * report: poll must keep waiting, to its deadline or the next byte, not return
+ * 0 at once.
+ */
+static void test_poll_consumed_readiness(void)
+{
+    struct poll_steal_write w;
+    struct timespec t0;
+    struct pollfd pfd;
+    pthread_t tid;
+    char detail[96];
+    long ms;
+    int fds[2], rc, err;
+
+    if (pipe(fds) != 0) {
+        test_fail("poll consumed readiness pipe fixture", strerror(errno));
+        return;
+    }
+    for (int twice = 0; twice <= 1; twice++) {
+        w = (struct poll_steal_write){
+            .poller = pthread_self(), .fd = fds[1], .twice = twice};
+        poll_steal_fd = fds[0];
+        if (pthread_create(&tid, NULL, poll_steal_writer, &w) != 0) {
+            test_fail("poll consumed readiness writer", "pthread_create failed");
+            poll_steal_fd = -1;
+            break;
+        }
+        pfd = (struct pollfd){.fd = fds[0], .events = POLLIN};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        errno = 0;
+        /* The second deadline only bounds a broken wait: 10 s, not -1. */
+        rc = poll(&pfd, 1, twice ? 10000 : 300);
+        err = errno;
+        ms = ms_since(&t0);
+        (void) pthread_join(tid, NULL);
+        snprintf(detail, sizeof detail,
+                 "rc=%d errno=%d revents=%#x after %ld ms blocked=%d", rc, err,
+                 (unsigned) pfd.revents, ms, (int) w.blocked);
+        if (!twice)
+            check(rc == 0 && poll_steal_fd == -1 && ms >= 250 && w.blocked &&
+                      w.wrote,
+                  "poll waits to its deadline when its readiness was consumed",
+                  detail);
+        else
+            check(rc == 1 && (pfd.revents & POLLIN) && poll_steal_fd == -1 &&
+                      w.blocked && w.wrote && ms < 9000,
+                  "poll with a long deadline waits for the next byte after a "
+                  "consumed one",
+                  detail);
+        poll_steal_fd = -1;
+        if (rc == 1)
+            (void) read(fds[0], &rc, 1);
+    }
+    (void) close(fds[0]);
+    (void) close(fds[1]);
+}
+
+/* A regular file whose service has no readiness notification (sysfs) is
+ * never ready for POLLPRI: poll waits out its timeout and returns 0, as the
+ * scan that ends a wait reports it, rather than arming it as an error.
+ */
+static void test_poll_unnotified_pri(void)
+{
+    struct timespec t0;
+    struct pollfd pfd;
+    char detail[96];
+    long ms;
+    int fd, rc;
+
+    fd = open("/sys/version", O_RDONLY);
+    if (fd < 0) {
+        test_fail("poll unnotified file fixture", strerror(errno));
+        return;
+    }
+    pfd = (struct pollfd){.fd = fd, .events = POLLPRI};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    rc = poll(&pfd, 1, 200);
+    ms = ms_since(&t0);
+    snprintf(detail, sizeof detail, "rc=%d revents=%#x after %ld ms", rc,
+             (unsigned) pfd.revents, ms);
+    check(rc == 0 && pfd.revents == 0 && ms >= 150 && ms < 2000,
+          "poll POLLPRI on a regular file waits out its timeout", detail);
+    (void) close(fd);
+}
+
 static void test_posix_stubs_fail_closed(void)
 {
     struct rusage usage;
@@ -1051,6 +1181,8 @@ static void test_posix_stubs_fail_closed(void)
     check(poll(NULL, 0, 0) == 0, "poll zero fds immediate",
           "nfds==0 with zero timeout must return immediately");
     test_poll_negative_timeout();
+    test_poll_consumed_readiness();
+    test_poll_unnotified_pri();
 
     /* tcflush, tcdrain, tcsendbreak, and tcflow are backed by the terminal
      * drivers. TCOOFF/TCOON are successful no-ops on RTMux's synchronous
