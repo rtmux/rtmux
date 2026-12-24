@@ -10,7 +10,7 @@ CPPFLAGS += -I../../../servers/pci/include
 # Each probe is one source of its name, linked alone; rt-latency is built
 # from latency.c.
 PROBES = timer-jitter pi-inversion-xfail lkl-gate lkl-measure lkl-native-test \
-         lkl-multi-test lkl-fsd-read-test lkl-fsd-whole-io-test lkl-supervisor \
+         lkl-multi-test lkl-fsd-read-test lkl-fsd-whole-io-test lkl-fsd-append-test lkl-supervisor \
          lkl-stale-handle-test lkl-contain-test lkl-runmask \
          lkl-backpressure-test lkl-netd-poll-test lkl-iommu-probe tracelogger \
          rcu-lookup-measure revoke-stress ipc-roundtrip ipc-priority-donation \
