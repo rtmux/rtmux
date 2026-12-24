@@ -2394,7 +2394,7 @@ case "$MODE" in
         ;;
     timebase-24mhz)
 
-        # T5.7: a timebase of 24 MHz, which does not divide 10^9. The tick to
+        # A timebase of 24 MHz, which does not divide 10^9. The tick to
         # nanosecond conversion and the timer deadlines must still boot.
         BEGIN_MARKER='Boot command line:'
         PASS_MARKER='^login:'
