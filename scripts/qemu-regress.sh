@@ -770,6 +770,9 @@ Options:
                     stopped guest),
                     startup-crash (CONFIG_DEBUG_INJECT=y; crash during startup,
                     expect the message and "1 arrived, 1 expected" in the dump),
+                    load-pa-mismatch (the flat image of a K3 kernel, linked at
+                    0x102200000, which QEMU loads at 0x80200000; startup must
+                    crash naming both addresses instead of hanging),
                     tickless-idle (quiet-hart tick drop + one-shot deadline),
                     fault-recovery (fault taxonomy smoke),
                     monotonic-time (continuous clock across a skipped-tick gap),
@@ -2391,6 +2394,18 @@ case "$MODE" in
         FAIL_MARKER='Startup complete, entering kernel'
         MODE_ARG="rtmux.inject=startup-crash"
         ;;
+    load-pa-mismatch)
+
+        # The flat image of a K3 kernel (linked at 0x102200000) loaded by
+        # QEMU, like U-Boot booti, at RAM base plus 0x200000. Startup must
+        # crash naming both addresses before it parses the device tree, so
+        # the run begins at OpenSBI's report of where it jumps.
+        BEGIN_MARKER='Domain0 Next Address'
+        PASS_MARKER='=== END CRASH DUMP ==='
+        FAIL_MARKER='Startup complete, entering kernel'
+        MODE_ARG=''
+        NEEDS_MACHINE_K3=1
+        ;;
     smp-sparse-harts|smp-too-many-harts)
 
         # K3: 10 harts against PROCESSORS_MAX=8. sparse-harts disables cpu@1..8
@@ -2587,10 +2602,10 @@ apply_timeout_scale
 
 BAD_RE="$RTMUX_BAD_RE"
 
-# smp-ap-crash-early, startup-crash and no-plic-seip crash on purpose and check
-# the dump themselves.
+# smp-ap-crash-early, startup-crash, load-pa-mismatch and no-plic-seip crash on
+# purpose and check the dump themselves.
 if [ "$MODE" = "smp-ap-crash-early" ] || [ "$MODE" = "startup-crash" ] ||
-   [ "$MODE" = "no-plic-seip" ]; then
+   [ "$MODE" = "load-pa-mismatch" ] || [ "$MODE" = "no-plic-seip" ]; then
     BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
 fi
 
@@ -2882,6 +2897,12 @@ fi
 
 if [ "$MODE" = "no-plic-k3" ]; then
     setup_fdt_initrd_high
+fi
+
+# The flat image, which QEMU loads at RAM base plus 0x200000, not at the ELF's
+# load address.
+if [ "$MODE" = "load-pa-mismatch" ]; then
+    export EMU_KERNEL="$EMU_BUILD_DIR/arch/riscv/rtmux-kernel.bin"
 fi
 
 postprocess_trace_log()
@@ -4568,6 +4589,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             'plic_init: no PLIC in the device tree, external interrupts disabled' \
             'seip-no-plic: arming cpu [0-9]+' \
             "CRASH: .*plic\\.c:[0-9]+ .*plic_claim: external interrupt on cpu ${seip_cpu:-none} with no PLIC" \
+            '=== END CRASH DUMP ===' || return 1
+    fi
+
+    if [ "$MODE" = "load-pa-mismatch" ]; then
+        require_log_patterns "$log" "load address crash" \
+            'CRASH: startup/entry\.c:[0-9]+ .*kernel runs at 80200000 but is linked for 102200000 \(CONFIG_KERNEL_LOAD_PA\)' \
             '=== END CRASH DUMP ===' || return 1
     fi
 

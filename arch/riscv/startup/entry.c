@@ -64,6 +64,27 @@ static void setup_cmdline(void)
     _argv = argv;
 }
 
+/* The kernel's absolute addresses are linked for CONFIG_KERNEL_LOAD_PA. Startup
+ * runs on PC-relative addresses until init_mmu() maps the kernel's virtual
+ * addresses, and those reach the image only where it was linked to run: a
+ * kernel run anywhere else then reads the wrong memory or faults, and with
+ * stvec still at _start_hang a fault hangs with no message. Check first, before
+ * board_init() parses the device tree; the console is the SBI's and needs no
+ * setup.
+ */
+static void check_load_pa(void)
+{
+    uintptr_t pa;
+
+    /* The run-time address, whatever the code model makes of _start. */
+    __asm__("lla %0, _start" : "=r"(pa));
+    if (pa != (uintptr_t) CONFIG_KERNEL_LOAD_PA)
+        crash(
+            "kernel runs at %lx but is linked for %lx "
+            "(CONFIG_KERNEL_LOAD_PA)\n",
+            (unsigned long) pa, (unsigned long) CONFIG_KERNEL_LOAD_PA);
+}
+
 /* First C function in S-mode, from head.S. */
 void startup_entry(void)
 {
@@ -77,6 +98,8 @@ void startup_entry(void)
     }
 
     paddr_bits = arch_max_paddr_bits();
+
+    check_load_pa();
 
     board_init();
 

@@ -112,6 +112,8 @@ lkl-netd-poll-spent           run lkl-servers timeout=60 netd-archive poll-helpe
 lkl-netd-restart              run lkl-servers netd-archive
 lkl-netd-revoke               run lkl-servers timeout=60 netd-archive
 lkl-netd-stale                run lkl-servers timeout=60 netd-archive
+# The flat image of a K3 kernel, loaded at 0x80200000, must crash in startup.
+load-pa-mismatch
 loader-fd-baseline            run cpus=1
 loader-negative               run
 # pte-partial expects the held page refresh cases, whose held refresh and
