@@ -43,6 +43,14 @@ the exact configuration of that run.
 | Direct message round trip of 64 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 64 bytes instruction count |
 | Direct message round trip of 1024 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 1024 bytes instruction count |
 | Direct message round trip of 4096 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 4096 bytes instruction count |
+| Timer disarm of the earliest timer, 1 other armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 1 other armed, instruction count |
+| Timer disarm of the earliest timer, 16 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 16 others armed, instruction count |
+| Timer disarm of the earliest timer, 128 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 128 others armed, instruction count |
+| Timer disarm of the earliest timer, 1024 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 1024 others armed, instruction count |
+| Timer disarm of a timer behind 1024 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of a timer behind 1024 others, instruction count |
+| Timer arm into the middle of 1 other, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 1 other, instruction count |
+| Timer arm into the middle of 128 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 128 others, instruction count |
+| Timer wake lateness on a non-boot hart while another hart works the shared timer wheel | measured, TCG-dependent; reported, not a budget | Timer Wheel Coupling section below (`timer-coupling`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: four-hart TCG lateness, reported with the cause not isolated |
 
 ## Measurement Block Format
 
@@ -5805,6 +5813,27 @@ The rows below are the segments gated so far:
   as in each. The server's loop is inside every bracket, so a change to the
   probe's own server moves the message rows together.
 
+- timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128 and
+  1024 other timers armed far behind it. Disarming the earliest timer rebuilds
+  the cached earliest deadline by a walk of every armed timer, so its count
+  grows by 11 instructions per armed timer (925, 1089, 2321, 12177); disarming
+  a timer behind the others walks nothing and costs 831 at any load. The arm
+  rows put a timer in the middle of the others, which the sorted insert reaches
+  by a walk from the slot's ends, so they grow too (1030, 1066, 1300, 3316).
+  The rows for 1 and 128 others are gated; the rows for 16 and 1024 are printed
+  as `info` lines and not gated, because each moved by 18 between builds (see
+  Timer Wheel Coupling). The wheel has four slots and never grows, so the walks
+  are linear in the armed count. The armed count is the probe's plus the few
+  timers the system holds, the same on every run of one build. A disarm sample
+  that reads no more than the disarm of a timer behind the others is dropped,
+  because a timer the system holds came due before the probe's and it was not
+  the earliest at its disarm; the rows are judged on the samples left. The
+  clock interrupt that fires a timer runs the same rebuild; it is not gated,
+  because the count it adds moves by tens of instructions with where the
+  interrupt lands against the time counter's step (the lowest of forty samples
+  is printed as an `info` line).
+  Timer Wheel Coupling below reads them.
+
 The yield, message and semaphore rows rose by 8, 4 and 4 (the donating row by 8)
 when the kernel's tick-to-nanosecond conversion changed from a multiply by an
 integer nanoseconds per tick, which is 1.6 percent off at 24 MHz and zero above
@@ -6126,6 +6155,282 @@ p99-count: 9742
 budget-count: 9742
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
+
+```rt-budget
+class: Timer disarm of the earliest timer, 1 other armed, instruction count
+unit: count
+gate-row: timer-disarm-earliest-1
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 925
+p99-count: 925
+budget-count: 925
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer disarm of the earliest timer, 16 others armed, instruction count
+unit: count
+gate-row: timer-disarm-earliest-16
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 1089
+p99-count: 1089
+budget-count: 1089
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer disarm of the earliest timer, 128 others armed, instruction count
+unit: count
+gate-row: timer-disarm-earliest-128
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 2321
+p99-count: 2321
+budget-count: 2321
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer disarm of the earliest timer, 1024 others armed, instruction count
+unit: count
+gate-row: timer-disarm-earliest-1024
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 12177
+p99-count: 12177
+budget-count: 12177
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer disarm of a timer behind 1024 others, instruction count
+unit: count
+gate-row: timer-disarm-late
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 831
+p99-count: 831
+budget-count: 831
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer arm into the middle of 1 other, instruction count
+unit: count
+gate-row: timer-arm-middle-1
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 1030
+p99-count: 1030
+budget-count: 1030
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer arm into the middle of 128 others, instruction count
+unit: count
+gate-row: timer-arm-middle-128
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 1300
+p99-count: 1300
+budget-count: 1300
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+## Timer Wheel Coupling
+
+The timer wheel is two queues of four slots each, one for monotonic timers
+and one for time-of-day timers, under one lock (`timer_wheel_slock`, which
+disables interrupts), and the boot hart owns the hardware timer, so a timer
+armed on any hart is fired by the boot hart's clock interrupt. The probes arm
+monotonic timers, so the walks and the sharing measured here are those of the
+monotonic queue and of the lock the two queues share. Two things are measured here: what the walks in
+`kernel/time/timer-core.c` cost in instructions at growing armed counts, and
+what a thread that works the wheel does to the wake of a timer on another hart.
+No kernel behaviour was changed to take either.
+
+### The walks, in instructions
+
+The gate rows above count instructions on the one-hart instruction-count clock,
+so they are exact and repeat. The walk that rebuilds the cached earliest deadline
+(`timer_recompute_deadline`) runs under the wheel lock with interrupts off when
+the earliest timer is disarmed (`timer_deactivate_locked`), when a TOD step
+refreshes the deadlines, and in the clock interrupt after any timer fires
+(`timer_expiry`). Its cost is the row for the earliest timer less the row for a
+timer behind the others (831 instructions: the call, the lookup and the
+unlink):
+
+| Armed timers besides the one disarmed | 1 | 16 | 128 | 1024 |
+| --- | --- | --- | --- | --- |
+| Disarm of the earliest timer | 925 | 1089 | 2321 | 12177 |
+| The walk alone | 94 | 258 | 1490 | 11346 |
+| Arm into the middle (16 and 1024 not gated) | 1030 | 1066 | 1300 | 3316 |
+| Clock interrupt that fires a timer (lowest of 40, not gated) | 1655 | 1822 | 3054 | 12910 |
+
+The walk is 11 instructions per armed timer from 16 to 1024 (a fixed 82 and 11
+for each), and the clock interrupt that fires a timer grows by the same 11
+because it runs the same walk. The sorted insert grows by about 2
+instructions per armed timer (2.2 from 1 to 1024), since it searches one slot of
+four from both ends. The search ends from whichever end reaches the place
+first, so the arm rows also depend on where the few timers the system holds
+fall in the slot, which moves with the boot. Five builds were measured: the
+kernels of three earlier commits and of this one, each with this probe, and the
+CI runner's build of this one. The rows for 1 and 128 timers read 1030 and 1300
+on all five, and so did every disarm row. The row for 16 timers read 1066 on
+the four local builds and 1048 on the runner's, and the row for 1024 read 3316
+on three of the local builds and 3334 on the fourth, so those two are not
+gated.
+Both are linear, because the wheel does not grow (`timer_insert` keeps its four
+slots and "accepts longer slot walks").
+
+The lock hold of the walk is its instruction count plus the few dozen of the
+disarm that surround it, all with interrupts off. QEMU's instruction clock does
+not say how long that is on a core. An estimate, not a measurement: a walk step
+is a dependent load, about 11 instructions; at one instruction per cycle on a
+1.2 GHz in-order core with the list in the cache, 1024 timers is about 10 us,
+and if every timer is an L2 hit (30 cycles each, the list being larger than a
+32 KiB first-level cache) it is about 35 us. That needs the FU740 run before it
+is a figure.
+
+### Lateness on another hart
+
+`tests/userland/rt-latency/timer-coupling` (`scripts/qemu-regress.sh --mode
+timer-coupling`, four harts, instruction-count clock) sleeps on cpu1 to absolute
+deadlines 500 us apart, 400 wakes, and records lateness. Another thread arms a
+timer and disarms it in a tight loop: `early` arms the earliest timer (each
+disarm walks the wheel and each arm moves the hardware deadline), `late` arms
+one behind the others (the same lock round trips and no walk), `spin` only burns
+its hart in user mode. The wheel holds the given number of timers that never
+come due. p99 of the lateness in microseconds. A repeat of one binary gives
+identical figures (three runs of this one did), but a different build or an
+added case changes them, so each figure is one run of a deterministic and
+arbitrary schedule, not a mean with a spread. The deadlines are absolute and
+more than one period (500 us) of lateness leaves the next one already past, so that wake
+returns at once and is recorded late by the accumulated amount: a p99 above one
+period includes such catch-up wakes, and the probe does not count them. The
+table is from the build of this change:
+
+| Armed timers | none | spin cpu2 | late boot | late cpu2 | early boot | early cpu2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 34.9 | 35.0 | 151.8 | 737.4 | 27.0 | 802.0 |
+| 16 | 35.2 | 52.2 | 149.0 | 612.1 | 1020.4 | 750.2 |
+| 128 | 37.7 | 37.8 | 232.2 | 741.4 | 1020.9 | 748.6 |
+| 1024 | 57.4 | 311.8 | 160.0 | 732.1 | 56.2 | 832.2 |
+
+The smallest lateness without a disturber rises from 17.9 us at one armed timer
+to 40.4 us at 1024. That is the clock interrupt's walk: 11,200 more
+instructions at 2 ns each on this clock is 22.4 us, and the minimum rose by
+22.5 us.
+
+What the figures show and do not show:
+
+- A thread working the wheel from another hart moves the p99 of an unrelated
+  timer from 35 to 57 us to between 0.6 and 0.85 ms with the disturber on cpu2
+  at every armed count, and for `late` on the boot hart to 150 to 230 us; the
+  `early boot` column reads 27 and 56 us at 1 and 1024 timers and 1.02 ms at 16
+  and 128, which is the schedule and not a trend. A hart that only spins
+  (`spin`) mostly leaves the p99 near the floor, but not always: 52.2 us at 16
+  timers and 311.8 us at 1024 here. Earlier builds of the probe read 121.7 us at
+  one timer and 57.5 us at 1024 for the same case, and one sample at 1024 read
+  207 us, which was not repeated or confirmed. A case that does nothing to the
+  wheel moving by a factor of five between builds is the size of the noise from
+  the emulator's hart scheduling, and it limits what the other columns can
+  claim: only the cpu2 columns, 0.6 to 0.85 ms in every row of two builds, are
+  well above it.
+- The `late` disturber walks nothing and moves the p99 as far as `early` does,
+  at one armed timer as at 1024. So that lateness is not the walk: it comes
+  from the arms and disarms themselves, taking and dropping the shared lock and,
+  for `early`, moving the hardware deadline. The cause inside that path is not
+  isolated here.
+- The disturber is a worst case: tens of thousands of arm and disarm pairs in
+  200 ms on one hart. A system that arms timers at a realistic rate holds the
+  lock for a small fraction of that.
+
+### Does it exceed the interrupt-off budget?
+
+No absolute interrupt-off budget is asserted in this file: the hardware figure
+waits for the FU740 run (`scripts/fu740-irqoff-budget.sh`). Against the
+100 us the file uses for one kernel entry's bounded work (`XFER_BUDGET_US`, and
+the 102.8 us pte-span ceiling) and the 250 us timer-expiry reference:
+
+- The scan alone does not exceed it at realistic counts. It is 11 instructions
+  per armed timer, 1490 at 128 timers and 11,346 at 1024, an estimated 1 to 35
+  us at the top on a 1.2 GHz core. It would take on the order of 3000 to 10,000
+  armed timers, by the same estimate, to reach 100 us. A wheel holds one timer
+  for each thread blocked with a timeout and each armed POSIX timer, which is
+  tens to hundreds on this system.
+- The shared-queue coupling does exceed the 250 us timer-expiry reference in the
+  cpu2 rows (0.6 to 0.85 ms p99 against a floor of 35 to 57 us), at every
+  armed count and with a scan-free disturber, but only under a tight arm and
+  disarm loop on a hart, on an emulator whose hart scheduling is part of the
+  figure.
+
+Reading for per-hart sleep queues: the scan does not justify it, at the
+counts above, by itself; a cheaper change (the earliest deadline kept at the
+head of each slot or in a heap, so a disarm no longer walks the wheel, and a
+wheel that grows with the armed count) would remove both linear walks without
+splitting the queue. The coupling is what per-hart sleep queues would address, because a queue per
+hart takes the other harts' arms and disarms off the lock a hart's own timers
+need; whether it is worth the per-hart queues and the cross-hart deadline
+merge depends on whether a workload arms and disarms timers at a high rate on
+one hart while a timer on another hart must meet a bound under 250 us. If it
+does, the rows above are the baseline: the instruction-count rows must fall
+(the walk to the armed count of its own hart) and the `late` columns of the
+table must approach the `none` column. The cause of the `late` lateness should
+be found first, since a per-hart queue removes only the part that is lock
+sharing.
 
 ## Binary Size Budget
 

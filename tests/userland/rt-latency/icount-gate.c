@@ -206,7 +206,40 @@ static uint64_t net_count(uint64_t t0, uint64_t t1)
             uint64_t t1_ = rd_instret();                                    \
             v_[s_] = net_count(t0_, t1_);                                   \
         }                                                                   \
-        int same_ = settled(v_, ATTEMPTS, &low_) && !scale_inexact;         \
+        int same_ = settled(v_, ATTEMPTS, &low_) && !scale_inexact &&       \
+                    low_ != UINT64_MAX;                                     \
+        if (!same_)                                                         \
+            print_samples(name, v_, ATTEMPTS);                              \
+        *(outp) = low_;                                                     \
+        same_ ? 0 : -1;                                                     \
+    })
+
+/* MEASURE_ROW with a setup statement run before each sample's first counter
+ * read, for a path that needs state put back between samples (an armed timer
+ * the body disarms). The setup is never inside the bracket. A sample that
+ * counts no more than `floor` is dropped: it ran a path that cannot be the one
+ * measured (a disarm that found its timer not the earliest), and the samples
+ * left are judged as usual. A floor of 0 keeps every sample.
+ */
+#define MEASURE_ROW_PRE(name, pre, body, floor, outp)                       \
+    ({                                                                      \
+        uint64_t v_[ATTEMPTS], low_;                                        \
+        for (int w_ = 0; w_ < WARMUP; w_++) {                               \
+            pre;                                                            \
+            body;                                                           \
+        }                                                                   \
+        for (int s_ = 0; s_ < ATTEMPTS; s_++) {                             \
+            sync_to_tick();                                                 \
+            pre;                                                            \
+            uint64_t t0_ = rd_instret();                                    \
+            body;                                                           \
+            uint64_t t1_ = rd_instret();                                    \
+            v_[s_] = net_count(t0_, t1_);                                   \
+            if (v_[s_] <= (floor))                                          \
+                v_[s_] = UINT64_MAX;                                        \
+        }                                                                   \
+        int same_ = settled(v_, ATTEMPTS, &low_) && !scale_inexact &&       \
+                    low_ != UINT64_MAX;                                     \
         if (!same_)                                                         \
             print_samples(name, v_, ATTEMPTS);                              \
         *(outp) = low_;                                                     \
@@ -766,6 +799,224 @@ static int row_connect_reuse(uint64_t *out)
     return rc;
 }
 
+/* ---- timer rows: disarming the earliest timer on a loaded wheel ---- */
+
+/* The timer queue is one wheel under one lock, and the cached earliest
+ * deadline is rebuilt by a walk of every armed timer when the earliest one is
+ * disarmed (timer_recompute_deadline, with the wheel lock held and interrupts
+ * off). The rows disarm the earliest timer with a growing number of others
+ * armed far behind it, so the count grows with the wheel; the control row
+ * disarms a timer that is not the earliest, which walks nothing. The timers are
+ * SIGEV_NONE and none comes due during the run. The armed count is the probe's
+ * plus the few the system holds, the same on every run.
+ */
+#define TIMER_LOAD_MAX 1024
+#define TIMER_NS ((uint64_t) 1000000000)
+/* Sooner than any timer the system holds (one does fall between 400 and 700 us
+ * from now, and a deadline past it is no longer the earliest), and later than a
+ * bracket lasts with room for a thread that runs first between the arm and the
+ * disarm: a timer that fires before the disarm is not the earliest at it, and
+ * the sample reads the cost of a disarm with no walk.
+ */
+#define TIMER_SOON_NS ((uint64_t) 250000)
+
+static int timer_ids[TIMER_LOAD_MAX];
+static int timer_loaded;
+static uint64_t timer_epoch; /* monotonic ns the loaded deadlines count from */
+
+/* The wheel puts a deadline in a slot by its low bits (nanoseconds shifted by
+ * the tick's width, then masked to four slots), and a walk that finds a new
+ * earliest timer takes one more step than one that does not. Rounding the
+ * epoch up to a multiple of 512 ns removes the jitter of the clock read from
+ * the deadlines, which keeps the walk rows the same on every run of one build.
+ * It does not fix which slot a deadline lands in: that follows the epoch's
+ * phase in the slot pattern, which moves with the boot, and the arm rows
+ * follow it, which is why they are printed and not gated. An alignment to the
+ * pattern's whole period was tried and broke the disarm rows.
+ */
+#define TIMER_ALIGN_NS ((uint64_t) 512)
+
+static uint64_t timer_align(uint64_t ns)
+{
+    return (ns + TIMER_ALIGN_NS - 1) & ~(TIMER_ALIGN_NS - 1);
+}
+
+/* Arm timers until n of the probe's timers stand, at absolute deadlines ten
+ * minutes and one millisecond apart from the epoch, in order of arming.
+ */
+static int timer_load_to(int n)
+{
+    struct sigevent ev;
+
+    SIGEV_NONE_INIT(&ev);
+    if (timer_epoch == 0) {
+        if (__clock_time(CLOCK_MONOTONIC, NULL, &timer_epoch) == -1)
+            return -1;
+        timer_epoch = timer_align(timer_epoch);
+    }
+    while (timer_loaded < n) {
+        struct _itimer it = {
+            .nsec = timer_epoch + 600 * TIMER_NS +
+                    (uint64_t) timer_loaded * 1000000,
+            .interval_nsec = 0};
+        int id = __timer_create(CLOCK_MONOTONIC, &ev);
+
+        if (id == -1)
+            return -1;
+        timer_ids[timer_loaded++] = id;
+        if (__timer_settime((timer_t) id, TIMER_ABSTIME, &it, NULL) == -1)
+            return -1;
+    }
+    return 0;
+}
+
+/* Arm id at the first aligned deadline at least after_ns from now. */
+static int timer_probe_arm(int id, uint64_t after_ns)
+{
+    struct _itimer it = {.interval_nsec = 0};
+    uint64_t now;
+
+    if (__clock_time(CLOCK_MONOTONIC, NULL, &now) == -1)
+        return -1;
+    it.nsec = timer_align(now + after_ns);
+    return __timer_settime((timer_t) id, TIMER_ABSTIME, &it, NULL);
+}
+
+/* Arm at an absolute deadline, as far into the loaded set as `slot` ms. */
+static int timer_probe_arm_at(int id, uint64_t slot_ms)
+{
+    struct _itimer it = {.nsec = timer_epoch + 600 * TIMER_NS +
+                                 slot_ms * 1000000 + 500000,
+                         .interval_nsec = 0};
+
+    return __timer_settime((timer_t) id, TIMER_ABSTIME, &it, NULL);
+}
+
+/* Disarm a timer with `load` others armed. It is the earliest of them when
+ * after_ns is below their first deadline, and the latest when above the last.
+ */
+static int row_timer_disarm(int load, uint64_t after_ns, uint64_t floor,
+                            uint64_t *out, const char *name)
+{
+    struct sigevent ev;
+    struct _itimer off = {.nsec = 0, .interval_nsec = 0};
+    int id, rc, failed = 0;
+
+    if (timer_load_to(load) != 0)
+        return -2;
+    SIGEV_NONE_INIT(&ev);
+    id = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (id == -1)
+        return -2;
+    rc = MEASURE_ROW_PRE(
+        name, failed |= timer_probe_arm(id, after_ns) != 0,
+        failed |= __timer_settime((timer_t) id, 0, &off, NULL) != 0, floor,
+        out);
+    (void) __timer_destroy((timer_t) id);
+    if (failed) {
+        printf("icount-gate: FAIL timer-disarm: a timer call failed\n");
+        return -3;
+    }
+    return rc;
+}
+
+/* Arm a timer whose deadline falls in the middle of the `load` armed ones, so
+ * the sorted insert walks from its slot's head toward the middle of that slot.
+ * The disarm that readies the next sample is outside the bracket and walks
+ * nothing, since the timer is not the earliest.
+ */
+static int row_timer_arm_middle(int load, uint64_t *out, const char *name)
+{
+    struct sigevent ev;
+    struct _itimer off = {.nsec = 0, .interval_nsec = 0};
+    int id, rc, failed = 0;
+
+    if (timer_load_to(load) != 0)
+        return -2;
+    SIGEV_NONE_INIT(&ev);
+    id = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (id == -1)
+        return -2;
+    rc = MEASURE_ROW_PRE(
+        name, failed |= __timer_settime((timer_t) id, 0, &off, NULL) != 0,
+        failed |= timer_probe_arm_at(id, (uint64_t) load / 2) != 0, 0, out);
+    (void) __timer_destroy((timer_t) id);
+    if (failed) {
+        printf("icount-gate: FAIL timer-arm: a timer call failed\n");
+        return -3;
+    }
+    return rc;
+}
+
+static void timer_unload(void)
+{
+    while (timer_loaded > 0)
+        (void) __timer_destroy((timer_t) timer_ids[--timer_loaded]);
+}
+
+/* ---- timer fire row: the clock interrupt that fires the earliest timer ---- */
+
+/* A thread spinning on the counter sees the interrupt as one gap between two
+ * consecutive reads: trap entry, the wheel walk with the lock held and
+ * interrupts off, the rebuild of the cached earliest deadline (a walk of every
+ * armed timer, run because a timer fired), delivery, and the return. The gap is
+ * measured with `load` other timers armed behind the one that fires.
+ *
+ * It is reported, not gated: where the interrupt lands against the time
+ * counter's step moves the count by a few tens of instructions from sample to
+ * sample, so too few samples agree on the lowest for the gate's rule. The lowest
+ * and the number of samples at it are printed as an info line.
+ */
+#define TIMER_FIRE_AFTER_NS ((uint64_t) 300000)
+#define TIMER_FIRE_WINDOW 400000 /* instructions spun per sample */
+#define TIMER_GAP_MIN 40         /* instructions: above a loop step */
+
+static int row_timer_fire(int load, uint64_t *out, const char *name)
+{
+    struct sigevent ev;
+    uint64_t v[ATTEMPTS], low;
+    int id, missed = 0, same = 0;
+
+    if (timer_load_to(load) != 0)
+        return -2;
+    SIGEV_NONE_INIT(&ev);
+    id = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (id == -1)
+        return -2;
+    for (int s = -WARMUP; s < ATTEMPTS; s++) {
+        uint64_t base, last, now, gap = 0;
+
+        sync_to_tick();
+        if (timer_probe_arm(id, TIMER_FIRE_AFTER_NS) != 0) {
+            (void) __timer_destroy((timer_t) id);
+            return -3;
+        }
+        base = last = rd_instret();
+        do {
+            now = rd_instret();
+            if (now - last > TIMER_GAP_MIN * scale && now - last > gap)
+                gap = now - last;
+            last = now;
+        } while ((now - base) / scale < TIMER_FIRE_WINDOW);
+        if (s < 0)
+            continue;
+        if (gap == 0) {
+            missed++;
+            v[s] = UINT64_MAX;
+        } else {
+            v[s] = net_count(0, gap + empty_cost);
+        }
+    }
+    (void) __timer_destroy((timer_t) id);
+    (void) settled(v, ATTEMPTS, &low);
+    for (int i = 0; i < ATTEMPTS; i++)
+        same += v[i] == low;
+    printf("icount-gate: info %s lowest %llu at %d of %d samples\n", name,
+           (unsigned long long) low, same, ATTEMPTS);
+    *out = low;
+    return scale_inexact || missed ? -1 : 0;
+}
+
 int main(void)
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
@@ -892,6 +1143,76 @@ int main(void)
                (unsigned long long) n, SAMPLES);
     else
         fails++;
+
+    /* A disarm that is not the earliest walks nothing, and it is the floor for
+     * the rows below: their samples that read no more than it are dropped (a
+     * timer the system holds came due before ours, so ours was not the
+     * earliest at its disarm). It is measured here with 1 other armed, and the
+     * row that is gated is the one with 1024.
+     */
+    static const int timer_loads[] = {1, 16, 128, 1024};
+    uint64_t nowalk = 0;
+
+    rc = row_timer_disarm(1, 7200 * TIMER_NS, 0, &nowalk, "timer disarm floor");
+    if (rc != 0)
+        fails++;
+    for (unsigned i = 0; i < sizeof timer_loads / sizeof timer_loads[0]; i++) {
+        char name[48];
+
+        snprintf(name, sizeof name, "timer disarm earliest, %d armed",
+                 timer_loads[i]);
+        rc = row_timer_disarm(timer_loads[i], TIMER_SOON_NS, nowalk, &n, name);
+        if (rc == 0)
+            printf("icount-gate: row timer-disarm-earliest-%d count %llu "
+                   "samples %d identical\n",
+                   timer_loads[i], (unsigned long long) n, SAMPLES);
+        else
+            fails++;
+    }
+    rc = row_timer_disarm(TIMER_LOAD_MAX, 7200 * TIMER_NS, 0, &n,
+                          "timer disarm, not the earliest");
+    if (rc == 0)
+        printf("icount-gate: row timer-disarm-late count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+    timer_unload();
+    for (unsigned i = 0; i < sizeof timer_loads / sizeof timer_loads[0]; i++) {
+        char name[48];
+
+        snprintf(name, sizeof name, "timer arm in the middle, %d armed",
+                 timer_loads[i]);
+        int gated = timer_loads[i] == 1 || timer_loads[i] == 128;
+
+        rc = row_timer_arm_middle(timer_loads[i], &n, name);
+        if (rc != 0) {
+            if (gated || rc != -1)
+                fails++;
+        } else if (gated)
+            printf("icount-gate: row timer-arm-middle-%d count %llu samples "
+                   "%d identical\n",
+                   timer_loads[i], (unsigned long long) n, SAMPLES);
+        else
+            /* Repeatable within a build, but it moved by 18 between builds:
+             * where the system's own timers fall in the slot moves with the
+             * boot, and with it the walk to this row's place. Printed, not
+             * gated.
+             */
+            printf("icount-gate: info %s count %llu samples %d identical\n",
+                   name, (unsigned long long) n, SAMPLES);
+    }
+    timer_unload();
+
+    for (unsigned i = 0; i < sizeof timer_loads / sizeof timer_loads[0]; i++) {
+        char name[48];
+
+        snprintf(name, sizeof name, "timer fire interrupt, %d armed",
+                 timer_loads[i]);
+        if (row_timer_fire(timer_loads[i], &n, name) != 0)
+            fails++;
+    }
+    timer_unload();
 
     if (fails) {
         printf("icount-gate: FAIL %d row(s) not repeatable\n", fails);

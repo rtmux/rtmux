@@ -773,6 +773,9 @@ Options:
                     icount-gate (exact instruction counts of named kernel
                     paths; CPUS=1 on the instruction-count clock, checked
                     against docs/rt-budgets.md),
+                    timer-coupling (timer lateness on a non-boot hart while
+                    another thread walks the shared timer wheel; reported,
+                    not checked; CPUS=4 on the instruction-count clock),
                     pi-inversion-xfail, rcu-lookup-measure, revoke-stress,
                     lock-debug (8-hart FIFO ticket and lock rank checks),
                     smp-invariants (CPUS=8 bounded SMP invariant smoke; it
@@ -2166,6 +2169,11 @@ icount-gate)
         exit 2
     fi
     ;;
+timer-coupling)
+    # Reported lateness figures: the guest's own work should set them, not the
+    # host's scheduling, so the default is the instruction-count clock.
+    export EMU_ICOUNT="${EMU_ICOUNT-1}"
+    ;;
 soak)
     # The suite's laps on the harts the nightly laps use (emu.sh's default),
     # under rt-abuse's critical task: a timing mode, as rt-abuse is. It runs on
@@ -2386,7 +2394,7 @@ case "$MODE" in
         ;;
     timebase-24mhz)
 
-        # T5.7: a timebase of 24 MHz, which does not divide 10^9. The tick to
+        # A timebase of 24 MHz, which does not divide 10^9. The tick to
         # nanosecond conversion and the timer deadlines must still boot.
         BEGIN_MARKER='Boot command line:'
         PASS_MARKER='^login:'

@@ -717,6 +717,17 @@ if test "$rtmux_run" = "icount-gate"; then
     exec /bin/sh -i
 fi
 
+# Timer lateness on a non-boot hart while the shared timer wheel is loaded and
+# another thread walks it: reported figures, no pass criteria beyond running.
+if test "$rtmux_run" = "timer-coupling"; then
+    echo "RTMux timer-coupling: BEGIN"
+    /bin/timer-coupling
+    report_rc timer-coupling $?
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # High-priority IPC round trip under a low-priority backlog: prove the priority-
 # ordered receive queue keeps the high-priority client bounded under contention.
 if test "$rtmux_run" = "ipc-contention"; then
