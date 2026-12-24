@@ -172,6 +172,12 @@ static int default_is_stop(int signo)
            signo == SIGTTOU;
 }
 
+/* Whether a signal's default action is to end the process. */
+static int default_is_exit(int signo)
+{
+    return !default_is_ignore(signo) && !default_is_stop(signo);
+}
+
 /* Tell roottask about this process's job control state. Roottask records it for
  * waitpid() and for the terminal servers; there is nothing to do when it is
  * unreachable, and roottask itself has no one to tell.
@@ -564,11 +570,6 @@ void __libc_signal_exec_begin(sigset_t *ignored,
         pthread_mutex_lock(&state.lock);
     }
 
-    for (signo = 1; signo <= LIBC_NSIG; signo++) {
-        if (state.handlers[signo].sa_handler == SIG_IGN)
-            sigset_set(ignored, signo);
-    }
-
     /* A handler on the system thread has its own blocks in the mask; an exec
      * from another thread meanwhile keeps the mask without them, but with what
      * any thread has blocked since the handler began. One from the handler
@@ -578,6 +579,25 @@ void __libc_signal_exec_begin(sigset_t *ignored,
     if (state.sys_handling && pthread_self() != state.sys_tid) {
         blocked->bits[0] &= ~state.sys_added.bits[0];
         blocked->bits[1] &= ~state.sys_added.bits[1];
+    }
+
+    /* A signal held while the system thread was being parked, unblocked in the
+     * mask the new image starts with and at its default action of ending the
+     * process, ends it now: it arrived before the exec, and carried along it
+     * would be held again by an image that execs before its own system thread
+     * can take it, for as long as the images keep exec'ing. A caught one is
+     * carried: the new image may install a handler for it first.
+     */
+    for (signo = 1; signo <= LIBC_NSIG; signo++) {
+        if (sigset_test(&state.pending, signo) &&
+            !sigset_test(blocked, signo) &&
+            state.handlers[signo].sa_handler == SIG_DFL &&
+            default_is_exit(signo)) {
+            pthread_mutex_unlock(&state.lock);
+            __libc_signal_exit(signo);
+        }
+        if (state.handlers[signo].sa_handler == SIG_IGN)
+            sigset_set(ignored, signo);
     }
     *pending = state.pending;
     pthread_mutex_unlock(&state.lock);
