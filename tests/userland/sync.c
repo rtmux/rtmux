@@ -2679,6 +2679,132 @@ static void test_reply_timeout_armed_on_claim(void)
     (void) channel_destroy(chid);
 }
 
+#define NAMED_TAKE_WAKES 200
+#define NAMED_TAKE_BOUND_MS 20000
+
+struct named_take {
+    sem_t *sem;
+    atomic_int want;    /* the wait asks for a post */
+    atomic_int in_try;  /* the loop is inside a sem_trywait */
+    atomic_int hits;    /* wakes that found it there */
+    atomic_int done;    /* the waiter has finished */
+    atomic_int gave_up; /* the watchdog ran out the bound */
+    atomic_int over;    /* the case no longer needs the watchdog */
+    int err;            /* the wait's failure; EAGAIN is the defect */
+};
+
+/* Above the trywait loop: each wake from its short sleep preempts it at once,
+ * so the wait's read goes out wherever the trywait is, its window included. The
+ * sleeps vary so the wakes do not all land at one point of it; the semaphore
+ * stays at zero until the wait asks for a post, as only then would a
+ * nonblocking read fail.
+ */
+static void *named_take_waiter(void *arg)
+{
+    struct named_take *t = arg;
+
+    for (int i = 0; i < NAMED_TAKE_WAKES && !t->err && !atomic_load(&t->gave_up); i++) {
+        struct timespec ts = {.tv_nsec = 200000L + (i % 16) * 37000L};
+
+        (void) nanosleep(&ts, NULL);
+        if (atomic_load(&t->in_try))
+            atomic_fetch_add(&t->hits, 1);
+        atomic_store(&t->want, 1);
+        while (sem_wait(t->sem) != 0) {
+            if (errno != EINTR) {
+                t->err = errno;
+                break;
+            }
+        }
+    }
+    atomic_store(&t->done, 1);
+    return NULL;
+}
+
+/* At the loop's priority, so it runs while a trywait blocks. Past the bound it
+ * posts until the case is over, which frees a blocked trywait and the wait.
+ */
+static void *named_take_watchdog(void *arg)
+{
+    struct named_take *t = arg;
+
+    if (!test_wait_flag(&t->done, 1, NAMED_TAKE_BOUND_MS))
+        atomic_store(&t->gave_up, 1);
+    while (atomic_load(&t->gave_up) && !atomic_load(&t->over)) {
+        (void) sem_post(t->sem);
+        sleep_ms(1);
+    }
+    return NULL;
+}
+
+/* A trywait and a wait on one named semaphore descriptor each keep their own
+ * blocking mode: the wait never fails EAGAIN while trywaits run beside it, the
+ * trywaits never block, and the descriptor's flags never change. Wakes must
+ * land inside trywaits, or the case did not test the window.
+ */
+static void test_posix_named_sem_trywait_beside_wait(void)
+{
+    static const char name[] = "/sync-trywait-mode";
+    struct named_take t = {0};
+    struct sched_param sp;
+    pthread_t tid, dog;
+    int policy, rc, bad = 0, flags0, flags1;
+
+    (void) sem_unlink(name);
+    t.sem = sem_open(name, O_CREAT | O_EXCL, 0600, 0);
+    if (t.sem == SEM_FAILED) {
+        test_fail("named sem trywait beside wait fixture", strerror(errno));
+        return;
+    }
+    flags0 = fcntl((int) t.sem->count, F_GETFL);
+    if ((rc = pthread_create(&dog, NULL, named_take_watchdog, &t)) != 0) {
+        test_fail("named sem trywait beside wait watchdog", strerror(rc));
+        (void) sem_close(t.sem);
+        (void) sem_unlink(name);
+        return;
+    }
+    (void) pthread_getschedparam(pthread_self(), &policy, &sp);
+    if (!condloan_create(&tid, sp.sched_priority + 1, named_take_waiter, &t)) {
+        test_fail("named sem trywait beside wait thread", "could not start it");
+        atomic_store(&t.done, 1);
+        atomic_store(&t.over, 1);
+        (void) pthread_join(dog, NULL);
+        (void) sem_close(t.sem);
+        (void) sem_unlink(name);
+        return;
+    }
+
+    /* A post is made only once the wait asks; a trywait that takes it first
+     * asks again for the wait.
+     */
+    while (!atomic_load(&t.done) && !atomic_load(&t.gave_up)) {
+        if (atomic_exchange(&t.want, 0))
+            (void) sem_post(t.sem);
+        atomic_store(&t.in_try, 1);
+        if (sem_trywait(t.sem) == 0)
+            atomic_store(&t.want, 1);
+        else if (errno != EAGAIN)
+            bad++;
+        atomic_store(&t.in_try, 0);
+    }
+    flags1 = fcntl((int) t.sem->count, F_GETFL);
+    (void) pthread_join(tid, NULL);
+    atomic_store(&t.over, 1);
+    (void) pthread_join(dog, NULL);
+    check(t.err == 0 && bad == 0,
+          "named sem wait beside trywaits never fails EAGAIN",
+          "a trywait's nonblocking mode leaked into a concurrent sem_wait");
+    check(!atomic_load(&t.gave_up), "named sem waiter finishes beside trywaits",
+          "a trywait or the wait blocked past the bound");
+    check(atomic_load(&t.hits) > 0, "named sem wakes land inside trywaits",
+          "no wake found the loop inside a trywait");
+    check(flags0 != -1 && flags1 == flags0 && !(flags1 & O_NONBLOCK),
+          "named sem trywait leaves the descriptor flags",
+          "sem_trywait changed the shared descriptor's flags");
+    (void) sem_close(t.sem);
+    (void) sem_unlink(name);
+}
+
 static void test_posix_named_sem_timedwait(void);
 
 /* --named-sem-timedwait N: the named-semaphore timeout checks alone, N times. */
@@ -6056,6 +6182,7 @@ void test_sync(void)
     test_posix_sem_timedwait();
     test_posix_named_sem_open_close_unlink();
     test_posix_named_sem_timedwait();
+    test_posix_named_sem_trywait_beside_wait();
     test_reply_timeout_armed_on_claim();
 
     test_condvar_signal_no_waiters();
