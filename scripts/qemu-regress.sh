@@ -745,6 +745,8 @@ Options:
                     fdmem-scan-max (opt-in heap-reserve probe, 2 MiB roottask heap),
                     loader-fd-baseline (quiet zero-inherited-fd counter test),
                     timer-overdue (1 ms sleep beside a thread create loop; CPUS=1),
+                    wait-many (waitpid finds the oldest of 257 unreaped
+                    children, in a 1024 MiB guest),
                     pte-partial (focused page-table, alias and zero-failure tests),
                     reply-claim (focused message claim and wake tests; CPUS>=4),
                     long-send-destroy (only reply-claim's
@@ -902,8 +904,9 @@ Options:
                     'lap=<n> PASS' lines; a mode that never runs the suite
                     prints none and fails. Not serial-unblock, whose input the
                     host sends once per boot, the rt-abuse modes,
-                    whose checker judges one run, nor loader-fd-baseline, timer-overdue and the
-                    fdmem-scan modes, one probe per boot
+                    whose checker judges one run, nor loader-fd-baseline,
+                    timer-overdue, wait-many and the fdmem-scan modes, one probe
+                    per boot
   --slow-reap MS     leak-gate: the negative control. Builds the debug-inject
                     kernel and holds one killspawn round's reap for MS ms
                     (101 to 10000; guest rtmux.slow_reap=MS); the gate must
@@ -2029,7 +2032,7 @@ case "$LAPS" in
         fi
         # userland/init runs these once and powers off, with no lap markers.
         case "$MODE" in
-            loader-fd-baseline | timer-overdue | fdmem-scan | fdmem-scan-max)
+            loader-fd-baseline | timer-overdue | fdmem-scan | fdmem-scan-max | wait-many)
                 echo "qemu-regress: --laps is not valid with $MODE (one probe per boot)" >&2
                 exit 2
                 ;;
@@ -2306,6 +2309,15 @@ case "$MODE" in
            ! command -v "$PYTHON" >/dev/null 2>&1; then
             echo "qemu-regress: --mode ${MODE} needs python3" >&2
             exit 2
+        fi
+        ;;
+    wait-many)
+
+        # 257 children spawned before any is reaped, about 2 MiB each while
+        # alive, which the default 256 MiB guest cannot hold (the suite's copy
+        # of the case skips there).
+        if [ "${EMU_MEM_MB:-0}" -lt 1024 ]; then
+            export EMU_MEM_MB=1024
         fi
         ;;
     rt-check-instr)

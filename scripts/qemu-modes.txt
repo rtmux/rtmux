@@ -201,3 +201,4 @@ tracelogger-lkl-netd-default  run instrumentation lkl-servers timeout=120 netd-a
 tracelogger-pi                run instrumentation timeout=60 cpus=4
 # The timeout is check-version-skew.sh's own, scaled.
 version-skew                  timeout=120
+wait-many                     run cpus=1
