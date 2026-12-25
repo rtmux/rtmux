@@ -721,23 +721,34 @@ static const struct object_info obj_info[] = {
 };
 
 
+/* Make an object of type.
+ *
+ * Returns it, or NULL with errno saying why: ENOBUFS when roottask's own heap,
+ * a fixed arena (heap.c), had no room for it, so that no memory a process gives
+ * back would help; otherwise the error of its type's create, ENOMEM when its
+ * backing found no memory.
+ */
 path_object_t *object_create(int type, void *extra, pid_t creator_pid)
 {
     const struct object_info *info;
     unsigned len;
     path_object_t *obp;
+    int r;
 
     info = &obj_info[type];
     len = info->len;
     if (len == 0) {
         int create_len = info->create(NULL, extra);
-        if (create_len < 0)
+        if (create_len < 0) {
+            errno = EINVAL;
             return NULL;
+        }
         len = (unsigned) create_len;
         if (len > PATH_MAX_OBJECT_LEN) {
             /* too big to fit into hdr.len. We can simply return because nothing
              * was alloced since we passed NULL for obp
              */
+            errno = EINVAL;
             return NULL;
         }
     }
@@ -748,10 +759,14 @@ path_object_t *object_create(int type, void *extra, pid_t creator_pid)
         obp->hdr.len = (uint8_t) len;
         obp->hdr.creator = creator_pid;
 
-        if (info->create(obp, extra) != EOK) {
+        r = info->create(obp, extra);
+        if (r != EOK) {
             _sfree(obp, obp->hdr.len);
             obp = NULL;
+            errno = r > 0 ? r : EINVAL;
         }
+    } else {
+        errno = ENOBUFS;
     }
     return obp;
 }

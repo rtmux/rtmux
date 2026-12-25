@@ -149,6 +149,11 @@ struct mm_pte_manipulate {
     unsigned special;
     unsigned shmem_flags;
     unsigned tlb_flush_pending;
+
+    /* CONFIG_DEBUG_INJECT: set on return from __KSYS_PRIV_MANIPULATE when its
+     * failure was injected by a test, not a want of memory; else unused.
+     */
+    unsigned injected;
     /* PTE_OP_CLEAN, PEEK and a tracked UNMAP: bit n is the range's page n */
     uint64_t dirty;
 };
@@ -245,6 +250,10 @@ extern int pte_prot(unsigned *deferred,
                     uintptr_t,
                     unsigned,
                     path_object_t *);
+#ifdef CONFIG_DEBUG_INJECT
+/* How many page-table manipulations have failed by a test's injection. */
+unsigned long pte_injected_failures(void);
+#endif
 
 /* Whether stores through a mapping of a file with these flags are tracked, by
  * the dirty bit of its page table entries (PTE_SW_TRK), and are to reach the
@@ -374,8 +383,8 @@ bool as_stack_cache_take(pid_t pid,
                          size_t size,
                          size_t guard,
                          uintptr_t *basep);
-void as_stack_cache_purge(pid_t pid, process_t *prp);
-bool as_stack_cache_held(pid_t pid);
+unsigned as_stack_cache_purge(pid_t pid);
+bool as_stack_cache_reclaim(pid_t self);
 void as_stack_cache_forget(pid_t pid);
 
 /* map_spin (intrspin_t) was replaced with map_mutex (pthread_mutex_t) for
