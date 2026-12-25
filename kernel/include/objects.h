@@ -1135,7 +1135,6 @@ typedef struct timer_entry {
         ktimer_t *next;
         ktimer_t *prev;
     } link;
-    ktimer_t *pending;
     struct timer_queue *queue;
     thread_t *thread;
 

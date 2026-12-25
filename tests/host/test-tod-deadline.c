@@ -30,9 +30,35 @@ int main(void)
     /* A deadline below the new TOD maps below now, so it reads overdue. */
     assert(tod_deadline_mono(0, adj) == now - 1 * SEC);
 
-    /* An offset of zero passes deadlines through. */
+    /* An offset of zero passes deadlines through, however far out. */
     assert(tod_deadline_mono(42, 0) == 42);
     assert(tod_deadline_mono(0, 0) == 0);
+    assert(tod_deadline_mono((1ULL << 63) + 5, 0) == (1ULL << 63) + 5);
+
+    /* Past the end of the counter it stops there rather than wrapping. */
+    assert(tod_deadline_mono(~0ULL - 1, adj) == ~0ULL);
+
+    /* It never decreases with the deadline (the timer wheel's slots are
+     * sorted by TOD deadline and read in the monotonic timebase), for an
+     * ordinary, a zero and a wrapped offset, across both 2^63 boundaries.
+     */
+    {
+        static const uint64_t adjs[] = {1700000000ULL * SEC, 0,
+                                        1 * SEC - 10 * SEC};
+        static const uint64_t ds[] = {0,
+                                      1 * SEC,
+                                      1700000000ULL * SEC,
+                                      (1ULL << 63) - 1,
+                                      1ULL << 63,
+                                      (1ULL << 63) + 1700000000ULL * SEC,
+                                      ~0ULL - 10 * SEC,
+                                      ~0ULL};
+
+        for (unsigned a = 0; a < sizeof adjs / sizeof adjs[0]; a++)
+            for (unsigned i = 1; i < sizeof ds / sizeof ds[0]; i++)
+                assert(tod_deadline_mono(ds[i - 1], adjs[a]) <=
+                       tod_deadline_mono(ds[i], adjs[a]));
+    }
 
     printf("tod-deadline-test: ok\n");
     return 0;
