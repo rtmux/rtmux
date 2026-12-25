@@ -415,8 +415,8 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
     }
 
     /* Debug builds can make a MAP run dry part of the way (ENOMEM). */
-    if (mop == PTE_OP_MAP)
-        cut = inject_pte_map_stop(adp, start, &end);
+    if (mop == PTE_OP_MAP && (cut = inject_pte_map_stop(adp, start, &end)))
+        data->injected = 1;
     r = sv39_manip_pages(pgdir, (enum pte_op) mop, &start, end, &paddr, bits,
                          pte_reserve_active ? sv39_reserved_table
                                             : sv39_new_table,

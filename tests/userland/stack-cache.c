@@ -14,7 +14,9 @@
  * thread stack carries one guard entry, so the guards beyond those a fresh
  * process has are the stacks mapped for live threads plus the cached ones. A
  * child process runs the cases so that it starts with an empty cache, and the
- * parent checks that the stacks a child leaves cached are freed with it.
+ * parent checks that the stacks a child leaves cached are freed with it, and
+ * that a mapping which finds no memory takes back the stacks another process
+ * keeps.
  */
 
 #include <errno.h>
@@ -23,6 +25,7 @@
 #include <sched.h>
 #include <spawn.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -404,6 +407,515 @@ int stack_cache_exit_child(void)
     return 0;
 }
 
+/* Mark the lowest word of the stack, which no frame reaches, then hold it. */
+static void *sc_hold_marked(void *arg)
+{
+    *(volatile uint64_t *) __tls()->__stackaddr = SC_MARK;
+    return sc_hold(arg);
+}
+
+/* Whether the thread's stack bears the mark of one an earlier thread held. */
+static void *sc_marked(void *arg)
+{
+    *(int *) arg = *(volatile uint64_t *) __tls()->__stackaddr == SC_MARK;
+    return NULL;
+}
+
+/* The size each reclaim case asks for: less than the SC_MAX stacks a holder
+ * keeps, more than the memory left once the fill has run.
+ */
+#define SC_WANT (768 * 1024)
+/* Past the 16 TiB a shared-memory object can index (memobj_offset_check). */
+#define SC_HUGE ((size_t) 1 << 45)
+
+/* A child that keeps a full cache while memory runs out (sc_reclaim). Fd 3
+ * carries the parent's steps, fd 4 the child's answers: R when SC_MAX threads
+ * hold fresh stacks; K once they are joined and their stacks kept; for an S
+ * (or an X), whether a shared anonymous mapping of SC_WANT (SC_HUGE) bytes the
+ * child makes itself succeeds (1) or not (0), and the number of stacks it
+ * keeps after; and for the last step, the number still kept and how a thread
+ * made then fares: 1 on a new stack, 2 on one an earlier thread marked, 0 not
+ * run.
+ */
+int stack_cache_hold_child(void)
+{
+    pthread_t t[SC_MAX];
+    unsigned char out[2];
+    char step;
+    int marked = 1;
+    int g0 = sc_guards(NULL), g;
+
+    if (g0 < 0)
+        return SC_NO_MAPS;
+    atomic_store(&sc_release, 0);
+    atomic_store(&sc_started, 0);
+    for (int i = 0; i < SC_MAX; i++) {
+        if (pthread_create(&t[i], NULL, sc_hold_marked, (void *) (intptr_t) i))
+            return SC_THREAD;
+    }
+    for (int i = 0; i < 20000 && atomic_load(&sc_started) < SC_MAX; i++)
+        sleep_ms(1);
+    if (atomic_load(&sc_started) != SC_MAX || write(4, "R", 1) != 1)
+        return SC_THREAD;
+    if (read(3, &step, 1) != 1 || sc_release_all(t, SC_MAX) ||
+        write(4, "K", 1) != 1)
+        return SC_THREAD;
+    if (read(3, &step, 1) != 1)
+        return SC_THREAD;
+    if (step == 'S' || step == 'X') {
+        size_t len = step == 'S' ? SC_WANT : SC_HUGE;
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANON, -1, 0);
+
+        out[0] = p != MAP_FAILED;
+        if (p != MAP_FAILED) {
+            ((volatile char *) p)[0] = 1;
+            (void) munmap(p, len);
+        }
+        g = sc_guards(NULL);
+        out[1] = (unsigned char) (g < g0 ? 0xff : g - g0);
+        if (write(4, out, 2) != 2 || read(3, &step, 1) != 1)
+            return SC_THREAD;
+    }
+    g = sc_guards(NULL);
+    out[0] = (unsigned char) (g < g0 ? 0xff : g - g0);
+    out[1] = 0;
+    if (pthread_create(&t[0], NULL, sc_marked, &marked) == 0 &&
+        pthread_join(t[0], NULL) == 0)
+        out[1] = marked ? 2 : 1;
+    return write(4, out, 2) == 2 ? 0 : SC_THREAD;
+}
+
+/* A child that creates and joins threads from SC_STRESS_THREADS threads for
+ * SC_CHURN_LAPS laps each while the parent keeps the memory nearly full
+ * (sc_reclaim_churn), so that the reclaim runs between its stacks being kept
+ * and taken. The workers are made first, and R on fd 4 says so; G on fd 3
+ * starts them. A create refused for want of memory is tried again for the same
+ * lap, so that every lap makes a thread; a worker refused for SC_CHURN_WAIT_MS
+ * in all, longer than the parent keeps the memory full, fails the child, and so
+ * does a stack handed to two live threads, or unmapped under one.
+ */
+#define SC_CHURN_LAPS 150
+#define SC_CHURN_WAIT_MS 90000
+#define SC_CHURN_ROOM (2U << 20)
+static atomic_int sc_churn_made;
+
+static atomic_int sc_churn_go;
+
+static void *sc_churn(void *arg)
+{
+    int waited = 0;
+
+    (void) arg;
+    while (!atomic_load(&sc_churn_go))
+        sleep_ms(1);
+    for (int lap = 0; lap < SC_CHURN_LAPS;) {
+        pthread_t t;
+        int rc = pthread_create(&t, NULL, sc_leaf, NULL);
+
+        if (rc == EAGAIN && waited < SC_CHURN_WAIT_MS) {
+            sleep_ms(1);
+            waited++;
+            continue;
+        }
+        if (rc || pthread_join(t, NULL)) {
+            atomic_store(&sc_bad, 1);
+            break;
+        }
+        atomic_fetch_add(&sc_churn_made, 1);
+        lap++;
+    }
+    return NULL;
+}
+
+int stack_cache_churn_child(void)
+{
+    pthread_t s[SC_STRESS_THREADS];
+    char step;
+
+    for (int i = 0; i < SC_STRESS_THREADS; i++) {
+        if (pthread_create(&s[i], NULL, sc_churn, NULL))
+            return SC_THREAD;
+    }
+    if (write(4, "R", 1) != 1 || read(3, &step, 1) != 1)
+        return SC_THREAD;
+    atomic_store(&sc_churn_go, 1);
+    for (int i = 0; i < SC_STRESS_THREADS; i++) {
+        if (pthread_join(s[i], NULL))
+            atomic_store(&sc_bad, 1);
+    }
+    printf("stack-cache: churn child made %d threads\n",
+           atomic_load(&sc_churn_made));
+    if (atomic_load(&sc_bad) ||
+        atomic_load(&sc_churn_made) != SC_STRESS_THREADS * SC_CHURN_LAPS)
+        return SC_STRESS;
+    return 0;
+}
+
+/* Whether this process may map without a limit, so that a fill ends where the
+ * system's memory does: a limit's refusal gives back only the process's own
+ * kept stacks.
+ */
+static bool sc_unlimited(void)
+{
+    struct rlimit as, data;
+
+    return getrlimit(RLIMIT_AS, &as) == 0 && getrlimit(RLIMIT_DATA, &data) == 0 &&
+           as.rlim_cur == RLIM_INFINITY && data.rlim_cur == RLIM_INFINITY;
+}
+
+/* Map anonymous chunks of size bytes until a mapping fails, into fill from *n.
+ * Returns the errno of the mapping that failed.
+ */
+#define SC_FILL_MAX 8192
+static void *sc_fill[SC_FILL_MAX];
+static size_t sc_fill_size[SC_FILL_MAX];
+
+static int sc_fill_up(size_t size, unsigned *n)
+{
+    while (*n < SC_FILL_MAX) {
+        void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+
+        if (p == MAP_FAILED)
+            return errno;
+        sc_fill[*n] = p;
+        sc_fill_size[(*n)++] = size;
+    }
+    return 0;
+}
+
+#define SC_SHM_NAME "/stack-cache-reclaim"
+
+/* Grow (F_ALLOCSP) or shrink (F_FREESP) the object fd to len bytes. */
+static int sc_shm_size(int fd, int cmd, off_t len)
+{
+    flock_t space;
+
+    memset(&space, 0, sizeof space);
+    space.l_whence = SEEK_SET;
+    space.l_start = cmd == F_FREESP ? len : 0;
+    space.l_len = cmd == F_FREESP ? 0 : len;
+    return fcntl(fd, cmd, &space);
+}
+
+/* How long a child has for each answer: one that hangs fails its case instead
+ * of holding up the suite.
+ */
+#define SC_ANSWER_MS 30000
+
+/* A child run with steps on fd 3 (go) and answers on fd 4 (back), through
+ * sc_child_start and sc_child_end.
+ */
+struct sc_child {
+    int go;     /* write end of the steps */
+    int back;   /* read end of the answers */
+    pid_t pid;  /* -1 when not running */
+    bool hung;  /* an answer did not come in time */
+};
+
+/* Read an answer of n bytes, noting a child that gave none in time. */
+static bool sc_answer(struct sc_child *c, void *buf, size_t n)
+{
+    if (test_read_full(c->back, buf, n, SC_ANSWER_MS))
+        return true;
+    c->hung = true;
+    return false;
+}
+
+/* Spawn syscall_testing flag and wait for its R. Returns whether it came. */
+static bool sc_child_start(struct sc_child *c, const char *flag)
+{
+    char *argv[] = {"syscall_testing", (char *) flag, NULL};
+    posix_spawn_file_actions_t fa;
+    int go[2], back[2];
+    char r = 0;
+
+    c->go = c->back = -1;
+    c->pid = -1;
+    c->hung = false;
+    if (pipe(go) != 0)
+        return false;
+    if (pipe(back) != 0) {
+        (void) close(go[0]);
+        (void) close(go[1]);
+        return false;
+    }
+    /* The child must not hold this side's ends: with go[1] open in it, closing
+     * c->go would not end a child waiting for its next step.
+     */
+    if (posix_spawn_file_actions_init(&fa) == 0) {
+        if (posix_spawn_file_actions_addclose(&fa, go[1]) != 0 ||
+            posix_spawn_file_actions_addclose(&fa, back[0]) != 0 ||
+            posix_spawn_file_actions_adddup2(&fa, go[0], 3) != 0 ||
+            posix_spawn_file_actions_adddup2(&fa, back[1], 4) != 0 ||
+            posix_spawn(&c->pid, "/bin/syscall_testing", &fa, NULL, argv,
+                        NULL))
+            c->pid = -1;
+        (void) posix_spawn_file_actions_destroy(&fa);
+    }
+    (void) close(go[0]);
+    (void) close(back[1]);
+    c->go = go[1];
+    c->back = back[0];
+    if (c->pid == -1)
+        return false;
+    return sc_answer(c, &r, 1) && r == 'R';
+}
+
+/* Send step s and read its answer of n bytes. */
+static bool sc_ask(struct sc_child *c, char s, void *buf, size_t n)
+{
+    return write(c->go, &s, 1) == 1 && sc_answer(c, buf, n);
+}
+
+/* Close the pipes and reap the child: at once with SIGKILL if it hung, else
+ * after up to a minute. Returns its wait status, -1 if it was never run.
+ */
+static int sc_child_end(struct sc_child *c)
+{
+    int status = -1;
+
+    if (c->go >= 0)
+        (void) close(c->go);
+    if (c->pid != -1) {
+        if (c->hung || !test_waitpid_ms(c->pid, &status, 60000))
+            (void) test_kill_reap_ms(c->pid, &status, 5000);
+    }
+    if (c->back >= 0)
+        (void) close(c->back);
+    return status;
+}
+
+/* How sc_reclaim asks for the memory only the holder's kept stacks can give. */
+enum sc_need {
+    SC_NEED_MAP,    /* this process maps it */
+    SC_NEED_SHM,    /* this process grows a shared-memory object by it */
+    SC_NEED_OWN,    /* the holder makes a shared anonymous mapping of it */
+};
+
+/* Process A keeps SC_MAX stacks; then, with all the memory there is mapped by
+ * this process, B, something asks for more than anything but A's stacks can
+ * give: a mapping or the growth of a shared-memory object by B, or a shared
+ * anonymous mapping by A itself, whose backing is made under A's own
+ * address-space lock. It must take A's stacks back and succeed, and A must
+ * find none kept after, and make a thread on a new stack.
+ *
+ * The fill runs while A's threads still hold their stacks, so it cannot take
+ * them; they are kept only once the system has no memory left.
+ */
+static void sc_reclaim(enum sc_need need)
+{
+    static const char *const names[] = {
+        [SC_NEED_MAP] = "stack cache of another process taken back on ENOMEM",
+        [SC_NEED_SHM] = "stack cache of another process taken back for shm",
+        [SC_NEED_OWN] = "stack cache of the mapper taken back for its shared map",
+    };
+    const char *name = names[need];
+    struct sc_child a;
+    int status, err1 = 0, err2 = 0, err = 0, fd = -1;
+    unsigned n = 0;
+    unsigned char got[2] = {0xfe, 0}, own[2] = {0, 0};
+    char c = 0;
+    void *p = MAP_FAILED;
+    bool ok = false;
+
+    if (!sc_unlimited()) {
+        test_skip(name, "RLIMIT_AS or RLIMIT_DATA is set");
+        return;
+    }
+    if (need == SC_NEED_SHM) {
+        (void) shm_unlink(SC_SHM_NAME);
+        fd = shm_open(SC_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            test_fail(name, "shm_open failed");
+            return;
+        }
+    }
+    if (!sc_child_start(&a, "--stack-cache-hold-child")) {
+        test_fail(name, "holder child did not start its threads");
+        goto out;
+    }
+
+    err1 = sc_fill_up(1 << 20, &n);
+    err2 = sc_fill_up(64 * 1024, &n);
+    if (!sc_ask(&a, 'J', &c, 1) || c != 'K') {
+        test_fail(name, "holder child did not keep its stacks");
+        goto out;
+    }
+    errno = 0;
+    if (need == SC_NEED_OWN) {
+        ok = sc_ask(&a, 'S', own, 2) && own[0] == 1;
+    } else if (need == SC_NEED_SHM) {
+        ok = sc_shm_size(fd, F_ALLOCSP, SC_WANT) == 0;
+    } else {
+        p = mmap(NULL, SC_WANT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                 -1, 0);
+        ok = p != MAP_FAILED;
+    }
+    err = need == SC_NEED_OWN ? 0 : errno;
+    if (p != MAP_FAILED)
+        (void) munmap(p, SC_WANT);
+    if (fd >= 0)
+        (void) sc_shm_size(fd, F_FREESP, 0);
+    for (unsigned i = 0; i < n; i++)
+        (void) munmap(sc_fill[i], sc_fill_size[i]);
+    printf("stack-cache: filled %u chunks (%d, %d); %u KiB %s %s (%d)\n", n,
+           err1, err2, SC_WANT / 1024,
+           need == SC_NEED_OWN ? "holder's shared map"
+                               : need == SC_NEED_SHM ? "shm growth" : "map",
+           ok ? "ok" : "failed", err);
+    n = 0;
+    if (a.hung || !sc_ask(&a, 'C', got, 2)) {
+        test_fail(name, "holder child gave no answer");
+        goto out;
+    }
+    printf("stack-cache: holder keeps %d stacks after, new thread %d\n",
+           got[0], got[1]);
+    if (err2 != ENOMEM) {
+        /* More memory than SC_FILL_MAX chunks. */
+        test_skip(name, "the fill did not run out of memory");
+        goto out;
+    }
+    check(ok, name, "the allocation failed while A kept its stacks");
+    check(got[0] == 0, "stack cache of the holder emptied by the reclaim",
+          "the holder still keeps stacks");
+    check(got[1] == 1 || (got[0] > 0 && got[1] == 2),
+          "stack cache holder runs threads after the reclaim",
+          got[1] == 2 ? "it ran on a kept stack" : "thread failed");
+out:
+    for (unsigned i = 0; i < n; i++)
+        (void) munmap(sc_fill[i], sc_fill_size[i]);
+    status = sc_child_end(&a);
+    if (a.pid != -1)
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "stack cache holder child exits cleanly", "holder child failed");
+    if (fd >= 0) {
+        (void) close(fd);
+        (void) shm_unlink(SC_SHM_NAME);
+    }
+}
+
+/* A shared anonymous mapping no object can back fails for its size alone, and
+ * must leave the mapper's kept stacks where they are.
+ */
+static void sc_oversized(void)
+{
+    const char *name = "stack cache kept past an oversized shared map";
+    struct sc_child a;
+    unsigned char got[2] = {1, 0xfe}, end[2];
+    int status;
+    char c = 0;
+
+    if (!sc_child_start(&a, "--stack-cache-hold-child") ||
+        !sc_ask(&a, 'J', &c, 1) || c != 'K' || !sc_ask(&a, 'X', got, 2) ||
+        !sc_ask(&a, 'C', end, 2)) {
+        test_fail(name, "holder child gave no answer");
+    } else {
+        printf("stack-cache: %zu GiB shared map %s; holder keeps %d\n",
+               SC_HUGE >> 30, got[0] ? "made" : "refused", got[1]);
+        check(got[0] == 0 && got[1] == SC_MAX, name,
+              got[0] ? "the mapping was made" : "the refusal took its stacks");
+    }
+    status = sc_child_end(&a);
+    if (a.pid != -1)
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "stack cache holder child exits cleanly", "holder child failed");
+}
+
+/* A child whose steps are closed before it is sent one must see the end and
+ * exit at once, with SC_THREAD from its first read, not wait for sc_child_end
+ * to kill it. The extra fd moves the pipes up, as an open shm fd does in
+ * sc_reclaim, so that no dup2 of the spawn lands on this side's ends by chance.
+ */
+static void sc_child_eof(void)
+{
+    const char *name = "stack cache child ends when its steps close";
+    struct sc_child a;
+    int status = -1, extra = dup(0);
+    bool ended = false;
+
+    if (sc_child_start(&a, "--stack-cache-hold-child")) {
+        (void) close(a.go);
+        a.go = -1;
+        ended = test_waitpid_ms(a.pid, &status, 10000);
+        if (ended)
+            a.pid = -1;
+    }
+    (void) sc_child_end(&a);
+    if (extra >= 0)
+        (void) close(extra);
+    check(ended && WIFEXITED(status) && WEXITSTATUS(status) == SC_THREAD, name,
+          ended ? "the child did not end at its first read"
+                : "the child still waited for a step");
+}
+
+/* The reclaim against a process that keeps and takes stacks meanwhile: with
+ * the memory full, map and unmap a region again and again, each map taking
+ * back whatever the child has just kept, until the child is done.
+ */
+static void sc_reclaim_churn(void)
+{
+    const char *name = "stack cache reclaim beside creates and joins";
+    struct sc_child a;
+    int status = -1, maps = 0, tries = 0;
+    unsigned n = 0;
+    bool reaped = false, full;
+
+    if (!sc_unlimited()) {
+        test_skip(name, "RLIMIT_AS or RLIMIT_DATA is set");
+        return;
+    }
+    if (!sc_child_start(&a, "--stack-cache-churn-child")) {
+        (void) sc_child_end(&a);
+        test_fail(name, "churn child did not start its workers");
+        return;
+    }
+    (void) sc_fill_up(1 << 20, &n);
+    full = sc_fill_up(64 * 1024, &n) == ENOMEM;
+    /* Room for a few stacks, so that the child's creates and these maps
+     * contend for it and the maps find the child's kept stacks to take.
+     */
+    for (unsigned freed = 0; n > 0 && freed < SC_CHURN_ROOM;) {
+        freed += (unsigned) sc_fill_size[--n];
+        (void) munmap(sc_fill[n], sc_fill_size[n]);
+    }
+    if (write(a.go, "G", 1) == 1) {
+        uint64_t end = test_mono_ns() + 60ULL * 1000000000ULL;
+
+        while (!reaped && test_mono_ns() < end) {
+            void *p = mmap(NULL, SC_WANT, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+
+            tries++;
+            if (p != MAP_FAILED) {
+                maps++;
+                ((volatile char *) p)[0] = 1;
+                (void) munmap(p, SC_WANT);
+            }
+            sleep_ms(2);
+            reaped = waitpid(a.pid, &status, WNOHANG) == a.pid;
+        }
+    }
+    for (unsigned i = 0; i < n; i++)
+        (void) munmap(sc_fill[i], sc_fill_size[i]);
+    if (reaped) {
+        a.pid = -1;
+        (void) sc_child_end(&a);
+    } else {
+        status = sc_child_end(&a);
+    }
+    printf("stack-cache: churn with %u chunks held: %d of %d maps ok\n", n,
+           maps, tries);
+    if (!full && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        /* Memory never ran out, so no map needed the child's stacks. */
+        test_skip(name, "the fill did not run out of memory");
+        return;
+    }
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, name,
+          "the churn child failed or crashed");
+}
+
 /* pa.free_bytes once it is back within bound of base, or as it is at the end of
  * ms. waitpid reaps a child once its exit status is published, which is before
  * roottask has unmapped its address space, so the last child's memory may still
@@ -469,4 +981,11 @@ void test_stack_cache(void)
     check(free0 > 0 && free1 > 0 && free0 - free1 < 4 * 1024 * 1024,
           "stack cache freed with its process",
           "memory kept by exited processes");
+
+    sc_reclaim(SC_NEED_MAP);
+    sc_reclaim(SC_NEED_SHM);
+    sc_reclaim(SC_NEED_OWN);
+    sc_oversized();
+    sc_child_eof();
+    sc_reclaim_churn();
 }
