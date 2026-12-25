@@ -395,10 +395,14 @@ idle_dispatch(unsigned cpu, thread_t *thp)
     if (pcpu_array[cpu].pc_idle_thp)
         pcpu_array[cpu].pc_idle_thp->state = STATE_READY;
     pcpu_array[cpu].pc_active_prp = thp->process;
-    if (!kopt.disable_timer)
-        arch_timer_reload(qtimeptr);
     in_kcall_inc();
     in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+    /* In the kernel context, so a timer found overdue is expired by kernel_exit
+     * (clock_catch_up), not pushed out by a whole tick on each pass through
+     * here.
+     */
+    if (!kopt.disable_timer)
+        arch_timer_reload(qtimeptr);
     kernel_exit();
 }
 
