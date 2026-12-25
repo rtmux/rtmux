@@ -124,8 +124,14 @@ static inline uint64_t timebase_ns_to_ticks_up(uint64_t ns,
     uint64_t t = timebase_scale(ns, mult, pre);
     timebase_u128_t need = (timebase_u128_t) ns * freq;
 
-    while (t != UINT64_MAX && (timebase_u128_t) t * TIMEBASE_NS_PER_SEC < need)
+    while (t != UINT64_MAX &&
+           (timebase_u128_t) t * TIMEBASE_NS_PER_SEC < need) {
         t++;
+#ifdef __clang__
+        /* Keep Clang from replacing this loop with a call to __udivti3. */
+        __asm__ volatile("" : "+r"(t));
+#endif
+    }
     return t;
 }
 
