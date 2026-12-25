@@ -1153,7 +1153,14 @@ The I/O service implements open, unlink, rename, readlink, read, write, readdir,
 stat, lseek, sync, and mount-flag/statvfs devctl by translating RTMux I/O
 messages to LKL syscalls.  It creates files with the mode the client sends, which
 already has the client's umask applied, and gives a file an open creates to the
-client's effective user and group.
+client's effective user and group. A directory is read with `getdents64` at the
+LKL descriptor's own offset, so its `lseek` serves only a rewind (`SEEK_SET` to
+0, what `rewinddir` sends: the descriptor goes back to the first entry and the
+buffered entries are dropped) and a query (`SEEK_CUR` by 0); both answer 0, and
+any other seek fails `EINVAL`, as there is no `seekdir`. A rewind waits for the
+request in flight rather than failing `EAGAIN`, since `rewinddir` cannot report
+an error. `lkl-fsd-tricky` checks a rewind part way through and after the end
+of a 200-entry directory.
 `scripts/qemu-regress.sh --mode syscall-testing-disk` runs the conformance suite
 with ext4 mounted, including its rename cases, when `CONFIG_LKL_SERVERS=y` is set
 in the environment or in `.config`, and
