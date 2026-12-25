@@ -130,28 +130,24 @@ static size_t BufferSize, AtomicSize;
 static int SelWrite1;
 static int NotifyCounts[IOSERV_NOTIFY_COUNT];
 
-/* The lock inherits priority (pipe_attr_mutex_init), and a contended one can
- * fail where a plain one would have blocked: EAGAIN when the kernel has no
- * turnstile to give, EDEADLK when its priority walk meets a cycle, which can be
- * one already gone: the walk reads each owner and wait in turn, unlocked.
- * Sleep, letting a lower-priority owner run and release it, as roottask's
- * root_mutex_lock does, and try again. A re-lock by the owner, or any other
- * error, goes back to the caller.
+/* The lock inherits priority (pipe_attr_mutex_init); take it as libc's
+ * __libc_pi_lock does: sleep and try again on EAGAIN, when the kernel has no
+ * turnstile to give, and trap on any other error, since the callers go on as
+ * the owner (EDEADLK: a re-lock, or a cycle of mutexes the kernel saw hold at
+ * once).
  */
 static int pipe_attr_lock(pipe_attr_t *attr)
 {
-    /* The lock is private to this process: the owner word's tid is enough. */
-    const unsigned long tid_mask = (1UL << RTMUX_SYNC_OWNER_PID_SHIFT) - 1;
     int status;
 
-    while ((status = pthread_mutex_lock(&attr->mutex)) == EAGAIN ||
-           (status == EDEADLK &&
-            (attr->mutex.owner & tid_mask) != (unsigned long) pthread_self())) {
+    while ((status = pthread_mutex_lock(&attr->mutex)) == EAGAIN) {
         struct timespec delay = {.tv_nsec = 1000000};
 
         (void) nanosleep(&delay, NULL);
     }
-    return status;
+    if (status != EOK)
+        __builtin_trap();
+    return EOK;
 }
 
 static int pipe_attr_trylock(pipe_attr_t *attr)
@@ -162,9 +158,14 @@ static int pipe_attr_trylock(pipe_attr_t *attr)
     return status == EOK ? EOK : EBUSY;
 }
 
+/* An unlock fails only on a lock the caller does not hold, which leaves the
+ * lists in a state no caller expects: trap, as pipe_attr_lock does.
+ */
 static int pipe_attr_unlock(pipe_attr_t *attr)
 {
-    return pthread_mutex_unlock(&attr->mutex);
+    if (pthread_mutex_unlock(&attr->mutex) != EOK)
+        __builtin_trap();
+    return EOK;
 }
 
 /* Workers serving clients of any priority take the lock, and one that answers
@@ -600,13 +601,14 @@ static pipe_t *lookup_fifo(pipe_t *head, const char *name)
     return p;
 }
 
-/* create_pipe() - allocate a new pipe/fifo and add it to the list
+/* create_pipe() - allocate a new pipe/fifo, not yet on any list
  *
- * @head: list head (Pipes or Fifos) @name: pathname (NULL for unnamed pipes,
- * strdup'd for FIFOs) @mode: permission bits @owner: client info for ownership
- * (may be NULL)
+ * @head: list head (Pipes or Fifos) the pipe is for, read for its defaults
+ * @name: pathname (NULL for unnamed pipes, strdup'd for FIFOs) @mode:
+ * permission bits @owner: client info for ownership (may be NULL)
  *
- * Returns the new pipe (locked), or NULL on failure.
+ * Takes no lock: nothing else can reach the pipe until link_pipe adds it.
+ * Returns the new pipe, or NULL on failure.
  */
 static pipe_t *create_pipe(pipe_t *head,
                            char *name,
@@ -628,12 +630,6 @@ static pipe_t *create_pipe(pipe_t *head,
                 p->waiting[IOSERV_NOTIFY_OUTPUT] = NULL;
                 p->waiting[IOSERV_NOTIFY_OBAND] = NULL;
                 p->rd = p->wr = 0;
-                pipe_attr_lock(&p->attr);
-                LOCK(head);
-                p->link = head->link;
-                head->link = p;
-                ++head->attr.nbytes;
-                UNLOCK(head);
                 return p;
             }
             free(p->name);
@@ -643,10 +639,42 @@ static pipe_t *create_pipe(pipe_t *head,
     return NULL;
 }
 
+/* link_pipe() - lock a pipe create_pipe made and add it to the list
+ *
+ * @head: list head, locked by the caller, which also unlocks it @p: the pipe
+ *
+ * Head before pipe, the order a lookup takes them in. The pipe is not on the
+ * list yet, so taking it the other way round could not deadlock, but the
+ * lock-order checker tracks locks by address, and a pipe reuses a freed one's.
+ */
+static void link_pipe(pipe_t *head, pipe_t *p)
+{
+    pipe_attr_lock(&p->attr);
+    p->link = head->link;
+    head->link = p;
+    ++head->attr.nbytes;
+}
+
+/* add_pipe() - link_pipe for a caller that does not hold the head
+ *
+ * @head: list head @p: a pipe create_pipe made, or NULL
+ *
+ * Returns p, locked and on the list, or NULL if p was.
+ */
+static pipe_t *add_pipe(pipe_t *head, pipe_t *p)
+{
+    if (p) {
+        LOCK(head);
+        link_pipe(head, p);
+        UNLOCK(head);
+    }
+    return p;
+}
+
 /* destroy_pipe() - release a pipe/fifo and remove it from the list
  *
- * @head: list head (locked by caller) @p: pipe to destroy @error: status to
- * return
+ * @head: list head, locked by the caller, which also unlocks it @p: pipe to
+ * destroy @error: status to return
  *
  * Returns error.
  */
@@ -654,16 +682,12 @@ static int destroy_pipe(pipe_t *head, pipe_t *p, int error)
 {
     pipe_t **pp;
 
-    LOCK(head);
     for (pp = &head->link; *pp != p; pp = &(*pp)->link) {
-        if (!*pp) {
-            UNLOCK(head);
+        if (!*pp)
             return error;
-        }
     }
     *pp = p->link;
     --head->attr.nbytes;
-    UNLOCK(head);
     if (error == EOK)
         pipe_time_update(&p->attr);
     if (p->fd != -1)
@@ -694,6 +718,7 @@ static int acquire_pipe(pipe_t *head, char *name, pipe_t **pipe)
         *pipe = p;
         error = EOK;
     } else if ((p = create_pipe(head, name, head->attr.mode, NULL))) {
+        link_pipe(head, p);
         *pipe = p;
         error = EOK;
     } else {
@@ -1001,8 +1026,9 @@ static int pipe_service_open(ioserv_context_t *ctp,
             error = ESRCH;
         else if (ioflag != _IO_FLAG_RD)
             error = EINVAL;
-        else if ((pipe = create_pipe(&Pipes, NULL, Pipes.attr.mode, &info)) ==
-                 NULL)
+        else if ((pipe = add_pipe(&Pipes,
+                                  create_pipe(&Pipes, NULL, Pipes.attr.mode,
+                                              &info))) == NULL)
             error = ENOMEM;
         else if ((error = pipe_open_check(ctp, msg, &pipe->attr, &info)) != EOK)
             release_pipe(pipe, error);

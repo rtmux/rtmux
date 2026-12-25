@@ -2796,6 +2796,7 @@ static const struct mode modes[] = {
     CASE("--stack-cache", "[stack_cache]\n", test_stack_cache),
     CHILD0("--stack-cache-child", stack_cache_child),
     CHILD0("--stack-cache-exit-child", stack_cache_exit_child),
+    CHILD0("--pipe-churn-child", pipe_churn_child),
     CHILDV("--named-sem-timedwait", 3, 3, mode_named_sem_timedwait),
     CASE("--mutex-owner-death", NULL, test_mutex_owner_death),
     WINDOW("--mutex-waiting-republish", "mutex_waiting_republish", mutex_waiting_republish,
