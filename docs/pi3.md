@@ -138,10 +138,12 @@ image/config hashes, injection handshakes and trace-class counts in JSON.
 
 The full SMP suite uses main's current tests, including `spawn_concurrent`.
 The gate requires zero failures and gaps and checks every PASS record against
-the summary. The only accepted skips are PCI ownership without `/dev/pci`
-and the rename and vi-save cases without an LKL/ext4 mount. Names, reasons
-and counts are checked. The profile named `lkl`
-selects an API option surface; it does not enable Linux services.
+the summary. Both boards place all RAM below 4 GiB, so the two high-RAM
+`/dev/mem` checks skip. The kernel image and process frame checks must pass.
+The only other accepted skips are PCI ownership without `/dev/pci` and the
+rename and vi-save cases without an LKL/ext4 mount. Names, reasons and
+counts are checked. The `lkl` profile selects an API option surface and
+keeps Linux services disabled.
 
 Recheck existing images without rebuilding:
 
