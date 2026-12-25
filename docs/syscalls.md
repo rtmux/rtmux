@@ -102,21 +102,24 @@ nanosleep, which returns the sleep's result, it returns the thread's previous
 timeout flags, which a new timeout replaces (a disarm can also report
 `RTMUX_TIMEOUT_LOCAL_EXPIRED`, for roottask), so a caller treats only a negative
 return as an error. A call with flags 0 disarms and leaves nothing armed. A call
-with flags and no time expires at once: some paths (IPC, join and interrupt
-waits) return before blocking in a state the flags name, and a wait that blocks
-in such a state (a mutex lock, for one) starts the thread's timer with a
-deadline of now, never the one left from the thread's previous timed wait, so
-the timer expires as soon as the wait starts it and, with the default
-`SIGEV_UNBLOCK` event, wakes the thread. A reply wait forwarded to the remote
-IPC service is the exception: the expiry can come before the wait is published,
-and the thread then waits for the reply. The kernel ends the timeout when the
-wait it bounds ends, when a mutex, condition variable or semaphore call fails
-(other calls, such as a join, can fail with it still armed), and when a mutex
-lock the flags name takes the mutex without blocking; another call that returns
-without blocking can leave it armed, so libc disarms after a lock taken in user
-space or a wait that can succeed at once. `__KSYS_SYNC_MUTEX_TRYLOCK`
-(101) is a mutex lock that never blocks: a busy mutex is `EBUSY`, with no waiter
-queued and no priority lent, so it needs no timeout.
+with flags and no time, or a deadline already past, expires at once: some paths
+(IPC, join, interrupt and mutex waits) return `ETIMEDOUT` before blocking in a
+state the flags name, whatever the timeout's event (a `SIGEV_NONE` or
+notification event is then not delivered; a mutex lock queues no waiter and
+lends no priority, as a trylock does), and a wait that blocks in such a state (a
+condition variable, for one) starts the thread's timer with a deadline of now,
+never the one left from the thread's previous timed wait, so the timer expires
+as soon as the wait starts it and, with the default `SIGEV_UNBLOCK` event, wakes
+the thread. A reply wait forwarded to the remote IPC service is the exception:
+the expiry can come before the wait is published, and the thread then waits for
+the reply. The kernel ends the timeout when the wait it bounds ends, when a
+mutex, condition variable or semaphore call fails (other calls, such as a join,
+can fail with it still armed), and when a mutex lock the flags name takes the
+mutex without blocking; another call that returns without blocking can leave it
+armed, so libc disarms after a lock taken in user space or a wait that can
+succeed at once. `__KSYS_SYNC_MUTEX_TRYLOCK` (101) is a mutex lock that never
+blocks: a busy mutex is `EBUSY`, with no waiter queued and no priority lent, so
+it needs no timeout.
 
 `connect_flags` rejects undefined bits in its mask and value before modifying
 the connection. Its defined bits are CLOEXEC and REVOKE_SEND.

@@ -5807,7 +5807,10 @@ The rows below are the segments gated so far:
   own blocked lock; a blocked wait and a wake in each direction, and two context
   switches. The uncontended fast path never enters the kernel and is not this
   row's. It rose by 22 when each blocking lock came to test whether it may wait
-  at all (a trylock fails without queueing).
+  at all (a trylock fails without queueing), and by 6 more when it came to test
+  whether its mutex timeout had already passed (an expired deadline fails
+  without queueing), with its kernel call ending in a tail call shared with the
+  trylock (`mutex_lock_call`).
 - stepped message transfer: the direct round trip with a 256 KiB send, which
   the kernel copies in steps (`xfermsg_bounded`, `xfer_piece_done`): a step
   ends when another thread wants the hart or when the entry's 100 us budget is
@@ -6132,9 +6135,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6577
-p99-count: 6577
-budget-count: 6577
+max-count: 6583
+p99-count: 6583
+budget-count: 6583
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
