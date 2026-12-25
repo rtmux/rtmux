@@ -2668,6 +2668,7 @@ struct mode {
 /* Child fixtures dispatched before main() records the initial environment. */
 static const struct mode early_modes[] = {
     CHILD0("--loader-fd-baseline", loader_fd_baseline),
+    CHILD0("--timer-overdue", timer_overdue),
     CHILD1("--loader-fd-baseline-probe", loader_fd_baseline_probe),
     CHILD0("--debug-stale-child", debug_stale_child),
     CHILD0("--debug-lifetime-target", debug_lifetime_target_child),

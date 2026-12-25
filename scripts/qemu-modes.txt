@@ -187,6 +187,7 @@ syslog-wrap                   run syslog-small
 tickless-idle                 run instrumentation
 timebase-24mhz                cpus=2
 timer-coupling                run cpus=4 min-cpus=4    # waived: reports lateness figures with no pass criterion; run on demand on the instruction-count clock (docs/rt-budgets.md, Timer wheel coupling)
+timer-overdue                 run cpus=1
 toolbox                       run
 # The trace payload cases (full-width user pointers, payload caps) only run
 # on an instrumented kernel; syscall-testing skips them on a stub.
