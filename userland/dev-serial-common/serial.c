@@ -37,38 +37,14 @@
 #include <devctl/tty.h>
 #include <sys/ioserv-devctl.h>
 #include "serial.h"
+#include "serial-rxbuf.h"
 
 /* Notification code used by the IST to notify the dispatch thread. */
 #define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
 
-#define RTMUX_SERIAL_RXBUF_SIZE 256
-
-/* The raw RX ring: the IST writes bytes with rxbuf_put(); the dispatch thread
- * consumes them through rxbuf_get() before the line discipline cooks them.
- */
-static uint8_t rxbuf[RTMUX_SERIAL_RXBUF_SIZE];
-static volatile unsigned rx_head;
-static volatile unsigned rx_tail;
-
-static int rxbuf_get(void)
-{
-    uint8_t c;
-
-    if (rx_head == rx_tail)
-        return -1;
-    c = rxbuf[rx_tail % RTMUX_SERIAL_RXBUF_SIZE];
-    rx_tail++;
-    return c;
-}
-
 void rxbuf_put(uint8_t c)
 {
-    unsigned next = rx_head + 1;
-
-    if ((next - rx_tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
-        rxbuf[rx_head % RTMUX_SERIAL_RXBUF_SIZE] = c;
-        rx_head = next;
-    }
+    rxbuf_push(c);
 }
 
 static const char *serial_name; /* the driver's, for its messages */
@@ -840,10 +816,10 @@ static void serial_log(const char *what)
     dbgprintf("%s: %s\n", serial_name, what);
 }
 
-/* The interrupt service thread: drain the RX FIFO into the receive buffer and
- * wake the dispatch thread, once before the first unmask and again after every
- * interrupt. It returns, leaving /dev/ser1 with no RX, when it cannot be given
- * its priority, I/O privilege or the UART's interrupt.
+static int ist_ready;
+
+/* Drain the RX FIFO into the receive buffer and wake the dispatch thread, once
+ * before the first unmask and again after every interrupt.
  */
 static void *serial_ist(void *arg)
 {
@@ -853,20 +829,20 @@ static void *serial_ist(void *arg)
     (void) arg;
     if (__sched_set(0, 0, SCHED_RR, &sp) == -1) {
         dbgprintf("serial: cannot set interrupt thread priority\n");
-        return NULL;
+        goto fail;
     }
 
     /* The IST needs I/O privilege for interrupt_attach_thread/interrupt_wait.
      */
     if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
         serial_log("thread_ctl IO failed");
-        return NULL;
+        goto fail;
     }
 
     iid = interrupt_attach_thread(uart_vector, 0);
     if (iid == -1) {
         serial_log("interrupt_attach_thread failed");
-        return NULL;
+        goto fail;
     }
 
     /* Drain once before first unmask; UART state and notification channel are
@@ -875,7 +851,11 @@ static void *serial_ist(void *arg)
     if (uart_drain_rx())
         msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
                               NOTIFICATION_CODE_RX, 0);
-    __interrupt_unmask(uart_vector, iid);
+    if (__interrupt_unmask(uart_vector, iid) == -1) {
+        serial_log("initial interrupt unmask failed");
+        goto fail;
+    }
+    __atomic_store_n(&ist_ready, 1, __ATOMIC_RELEASE);
 
     for (;;) {
         interrupt_wait(0, NULL);
@@ -885,10 +865,12 @@ static void *serial_ist(void *arg)
         __interrupt_unmask(uart_vector, iid);
     }
 
+fail:
+    __atomic_store_n(&ist_ready, -1, __ATOMIC_RELEASE);
     return NULL;
 }
 
-int serial_serve(const char *name, int vector)
+int serial_serve(const char *name, int vector, bool foreground)
 {
     dispatch_t *dpp;
     dispatch_context_t *dctp;
@@ -924,8 +906,11 @@ int serial_serve(const char *name, int vector)
         return 1;
     }
 
-    notification_attach(dpp, 0, NOTIFICATION_CODE_RX, rx_notification_handler,
-                        NULL);
+    if (notification_attach(dpp, 0, NOTIFICATION_CODE_RX,
+                            rx_notification_handler, NULL) == -1) {
+        serial_log("notification_attach failed");
+        return 1;
+    }
 
     if (pthread_create(&ist_tid, NULL, serial_ist, NULL) != 0) {
         serial_log("pthread_create failed");
@@ -939,8 +924,23 @@ int serial_serve(const char *name, int vector)
         return 1;
     }
 
-    /* Detach from parent after initialization is complete. */
-    rtmux_detach(EXIT_SUCCESS);
+    /* Wait up to five seconds for the IST to attach and unmask. */
+    for (int i = 0; i < 500 && !__atomic_load_n(&ist_ready, __ATOMIC_ACQUIRE);
+         i++) {
+        struct timespec delay = {.tv_nsec = 10000000};
+        (void) nanosleep(&delay, NULL);
+    }
+
+    if (foreground) {
+        if (__atomic_load_n(&ist_ready, __ATOMIC_ACQUIRE) != 1)
+            return 1;
+        serial_log("READY");
+    } else {
+        /* Keep serving writes even if the interrupt thread failed. */
+        if (__atomic_load_n(&ist_ready, __ATOMIC_ACQUIRE) != 1)
+            serial_log("interrupt thread not ready; serving without RX");
+        rtmux_detach(EXIT_SUCCESS);
+    }
 
     (void) dispatch_serve(dctp);
     dbgprintf("%s: receive failed: %s\n", serial_name, strerror(errno));

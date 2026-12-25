@@ -12,7 +12,7 @@
 #ifdef CONFIG_DEBUG_INJECT
 #include "as.h"
 #include <ipc/reply-client.h>
-#include <sv39-lookup.h>
+#include <pte-walk.h>
 #include <private/inject.h>
 #include <page-refresh.h>
 #include <private/kstats.h>
@@ -366,7 +366,7 @@ bool inject_idle_hold(unsigned cpu)
             &idle_hold, &v, 0, memory_order_relaxed, memory_order_relaxed);
         return false;
     }
-    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+    if (!atomic_load_explicit(&prio_defer_pending[cpu], memory_order_relaxed))
         return false;
     now = r_time();
     end = now + (v & ~IDLE_HOLD_ARMED) * (qtimeptr->cycles_per_sec / 1000);
@@ -906,16 +906,6 @@ bool inject_note_rcu_wait(unsigned cpu)
     return true;
 }
 
-/* The time, read after every memory read before it. The time CSR counts as
- * device input, which an acquire load does not order, so a time read could
- * otherwise come from before a load that precedes it in program order.
- */
-static inline uint64_t inject_time_after_reads(void)
-{
-    __asm__ volatile("fence r, i" ::: "memory");
-    return r_time();
-}
-
 /* Hold as inject_stall_until does, and also end the hold once done(arg). */
 static bool inject_stall_pred(enum inject_site site,
                               int prp_pid,
@@ -960,7 +950,7 @@ static bool inject_stall_pred(enum inject_site site,
          */
         release_seen = atomic_load_explicit(&stall_site[site].release,
                                             memory_order_acquire);
-        expired = inject_time_after_reads() >= end;
+        expired = cpu_time_after_reads() >= end;
 
         /* After the release is read: done() may have come true just before a
          * release this hart was late to see.
@@ -2214,7 +2204,7 @@ INJECT_PRP_HOOK(inject_attach_publish_window,
 void inject_event_copied_window(const process_t *prp)
 {
     if (inject_stall_until(STALL_EVENT_COPIED, prp, NULL, NULL))
-        sfence_vma();
+        cpu_tlb_flush();
 }
 
 /* Connect detach claimed its slot, and after each thread it wakes. Preempt
@@ -3229,7 +3219,7 @@ bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp)
          * past.
          */
         if (start < va || start > stop ||
-            (start != va && (start & (sv39_leaf_size(1) - 1))) ||
+            (start != va && (start & (pte_walk_leaf_size(1) - 1))) ||
             *endp < stop + __PAGESIZE - 1)
             return false;
         pages = (unsigned) ((stop - start) / __PAGESIZE);
@@ -3260,7 +3250,7 @@ static int inject_pte(unsigned op, uint64_t pid, uint64_t va, int *probedp)
     bool flush = false;
 
     if (pid > INT32_MAX || va >= MAXVA ||
-        (op != INJECT_OP_PTE_PROBE && (va & (sv39_leaf_size(1) - 1))))
+        (op != INJECT_OP_PTE_PROBE && (va & (pte_walk_leaf_size(1) - 1))))
         return EINVAL;
     /* mm_mdestroy takes prp->memory and its tables away under as_slock. */
     kspinlock_lock(&as_slock);
@@ -3269,23 +3259,24 @@ static int inject_pte(unsigned op, uint64_t pid, uint64_t va, int *probedp)
     if (!pgdir) {
         ret = ESRCH;
     } else if (op == INJECT_OP_PTE_PROBE) {
-        *probedp = sv39_lookup_leaf(pgdir, (uintptr_t) va, NULL, NULL) != NULL;
+        *probedp =
+            pte_walk_lookup_leaf(pgdir, (uintptr_t) va, NULL, NULL) != NULL;
     } else {
         pte_t top = pgdir[PX(2, va)];
 
-        SV39_POISON_CHECK(&pgdir[PX(2, va)], top);
-        if (!(top & PTE_V) || sv39_is_leaf(top)) {
+        PTE_WALK_POISON_CHECK(&pgdir[PX(2, va)], top);
+        if (!(top & PTE_V) || pte_walk_is_leaf(top, 2)) {
             ret = EINVAL;
         } else {
             pte_t *slot = &((pagetable_t) PA_TO_VA(PTE2PA(top)))[PX(1, va)];
 
-            SV39_POISON_CHECK(slot, *slot);
+            PTE_WALK_POISON_CHECK(slot, *slot);
             if (op == INJECT_OP_PTE_SUPERPAGE && !(*slot & PTE_V)) {
-                *slot = PA2PTE(0) | PTE_V | PTE_R | PTE_U | PTE_A;
+                *slot = cpu_pte_test_block();
                 atomic_store_explicit(&manip_partial, 0, memory_order_relaxed);
                 flush = true;
             } else if (op == INJECT_OP_PTE_CLEAR_SUPERPAGE && (*slot & PTE_V) &&
-                       sv39_is_leaf(*slot)) {
+                       pte_walk_is_leaf(*slot, 1)) {
                 *slot = 0;
                 flush = true;
             } else {

@@ -10,7 +10,7 @@
 
 #include <core/globals.h>
 #include "as.h"
-#include <sv39-lookup.h> /* PTE_*, cpu_pte_lookup, sv39_leaf_paddr */
+#include <pte-walk.h> /* PTE_*, cpu_pte_lookup, pte_walk_leaf_paddr */
 #include <sys/mman.h>
 
 /* *lenp receives the bytes from vaddr to the end of its leaf.
@@ -57,17 +57,18 @@ unsigned mm_vaddrinfo(pid_t pid,
     /* Every caller asks about user memory: report a supervisor-only leaf
      * unmapped so its frame is never named (a backstop; none exists today).
      */
-    if (!(pv & PTE_U))
+    pte_t perm = cpu_pte_prot(pv);
+    if (!(perm & PTE_U))
         return PROT_NONE;
 
-    if (pv & PTE_R)
+    if (perm & PTE_R)
         prot |= PROT_READ;
-    if (pv & PTE_W)
+    if (perm & PTE_W)
         prot |= PROT_WRITE;
-    if (pv & PTE_X)
+    if (perm & PTE_X)
         prot |= PROT_EXEC;
 
-    paddr_t paddr = (paddr_t) sv39_leaf_paddr(pv, level, vaddr, lenp);
+    paddr_t paddr = (paddr_t) pte_walk_leaf_paddr(pv, level, vaddr, lenp);
     if (paddrp)
         *paddrp = paddr;
 

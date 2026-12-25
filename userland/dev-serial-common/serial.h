@@ -8,6 +8,7 @@
 #ifndef DEV_SERIAL_COMMON_SERIAL_H
 #define DEV_SERIAL_COMMON_SERIAL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Provided by the driver. */
@@ -24,15 +25,12 @@ int uart_drain_rx(void);
  */
 void rxbuf_put(uint8_t c);
 
-/* Serve /dev/ser1 on a UART whose hardware is set up, as name, taking its
- * interrupt on vector: attach the device, start the interrupt thread, detach
- * from the parent and run the dispatch loop.
+/* Serve /dev/ser1 on a configured UART. Foreground drivers report READY only
+ * after the interrupt thread is ready. Background drivers still serve writes if
+ * the interrupt thread cannot start receiving.
  *
- * Returns 1, before detaching, if serving could not start; does not return
- * otherwise. The interrupt thread sets itself up after it starts: one that
- * cannot get its priority, I/O privilege or the interrupt logs it and ends, and
- * /dev/ser1 is then served with no RX.
+ * Return 1 on error.
  */
-int serial_serve(const char *name, int vector);
+int serial_serve(const char *name, int vector, bool foreground);
 
 #endif /* DEV_SERIAL_COMMON_SERIAL_H */

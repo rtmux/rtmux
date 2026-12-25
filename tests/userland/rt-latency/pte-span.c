@@ -53,7 +53,11 @@ static uint64_t ts_ns(const struct timespec *t)
 static uint64_t ticks(void)
 {
     uint64_t t;
+#ifdef __aarch64__
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t)::"memory");
+#else
     __asm__ volatile("rdtime %0" : "=r"(t)::"memory");
+#endif
     return t;
 }
 

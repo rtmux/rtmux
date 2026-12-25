@@ -26,6 +26,11 @@ vi editing + failure handling:
 
 Build first (kernel + initramfs), then run:
     make -j && python3 scripts/vi-test.py     # or: make tty-smoke
+For a native Pi3 image built with configs/pi3_defconfig:
+    RTMUX_TTY_PI3_OUT=build/pi3 python3 scripts/vi-test.py
+The same backend also runs scripts/tty-jobctl-test.py. RTMUX_TTY_LOG saves the
+serial transcript on both success and failure. Leave instrumentation off for
+these screen-rendering assertions so diagnostic output does not overwrite vi.
 
 Exit status is nonzero if any check fails. RTMUX_TIMEOUT_SCALE (an integer or
 decimal >= 1, default 1) stretches every wait for output on a loaded host; the
@@ -33,6 +38,8 @@ latency it measures keeps its bound.
 """
 import math
 import os
+import importlib.util
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -75,8 +82,15 @@ def timeout_scale():
 
 class Qemu:
     def __init__(self):
+        cmd = ["bash", EMU]
+        if os.environ.get("RTMUX_TTY_PI3_OUT"):
+            spec = importlib.util.spec_from_file_location("pi3_runner", Path(TOP) / "scripts/run-pi3.py")
+            runner = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(runner)
+            cmd = runner.command(Path(os.environ["RTMUX_TTY_PI3_OUT"]).resolve(),
+                                 os.environ.get("QEMU_AARCH64", "qemu-system-aarch64"))
         self.proc = subprocess.Popen(
-            ["bash", EMU],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -84,7 +98,8 @@ class Qemu:
         self.buf = bytearray()
         self.pos = 0
         self.lock = threading.Lock()
-        threading.Thread(target=self._reader, daemon=True).start()
+        self.reader = threading.Thread(target=self._reader, daemon=True)
+        self.reader.start()
 
     def _reader(self):
         while True:
@@ -132,6 +147,12 @@ class Qemu:
             self.proc.wait(timeout=5)
         except Exception:
             self.proc.kill()
+            self.proc.wait(timeout=5)
+        self.reader.join(timeout=2)
+        if os.environ.get("RTMUX_TTY_LOG"):
+            log = Path(os.environ["RTMUX_TTY_LOG"])
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_bytes(self.slice(0))
 
 
 class Checks:
@@ -164,7 +185,15 @@ def malformed_cups(data):
 
 def login(q, c):
     print("== boot + login ==")
-    if not c.ok(q.expect("Starting on-disk sysinit level 1.", 90), "on-disk sysinit started"):
+    if os.environ.get("RTMUX_TTY_PI3_OUT"):
+        if not c.ok(q.expect("RTMux Pi 3: native services ready", 90) and
+                    q.expect(b"# ", 20), "native Pi3 shell ready"):
+            return False
+        # The standalone image boots a shell. Enter the same getty/name-reader
+        # used by RISC-V. Replace the shell so init reclaims the console when
+        # getty exits, just as the shared fallback-shell test requires.
+        q.send("exec /sbin/getty\n")
+    elif not c.ok(q.expect("Starting on-disk sysinit level 1.", 90), "on-disk sysinit started"):
         return False
     if not c.ok(q.expect("login:", 20), "reached login prompt"):
         return False
@@ -525,7 +554,8 @@ def main():
     TIMEOUT_SCALE = timeout_scale()
     if sys.argv[1:] == ["--serial-priority"]:
         return serial_priority()
-    if not os.path.exists(os.path.join(TOP, "build", "initramfs.cpio")):
+    out = os.environ.get("RTMUX_TTY_PI3_OUT", os.path.join(TOP, "build"))
+    if not os.path.exists(os.path.join(out, "initramfs.cpio")):
         print("initramfs.cpio missing — run `make -j` first", file=sys.stderr)
         return 2
     q = Qemu()

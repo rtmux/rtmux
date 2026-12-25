@@ -9,7 +9,6 @@
  */
 
 #include <core/globals.h>
-#include <sbi.h>
 
 extern unsigned hart_ids[];
 
@@ -112,7 +111,7 @@ static void smp_inject_late_restart(unsigned cpu, uint64_t ticks)
 
     if (CPU_VADDR_IN_RANGE(start))
         start = CPU_V2P(start);
-    (void) sbi_hart_start(hart_ids[cpu], start, cpu);
+    (void) cpu_start_hart(cpu, start);
     t0 = cpu_clock_ticks();
     while (!(arrived = __atomic_load_n(&smp_slot[cpu], __ATOMIC_ACQUIRE) ==
                        SMP_SLOT_ARRIVED) &&

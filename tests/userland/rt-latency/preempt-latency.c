@@ -860,7 +860,7 @@ static int rtc_open(void)
     struct rtmux_resource_handle h;
     void *regs;
 
-    if (rtmux_delegate_device(RTMUX_DEVICE_GOLDFISH_RTC, 0x1000,
+    if (rtmux_delegate_device(TEST_ALARM_DEVICE, 0x1000,
                               RTMUX_DELEGATE_ANY_BASE, &h) != EOK)
         return 0;
     regs = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE,
@@ -906,7 +906,7 @@ static int run_irq_source(void)
     uint64_t maxns;
 
     if (!rtc.base) {
-        printf("preempt-latency: irq SKIP no delegated goldfish-rtc\n");
+        printf("preempt-latency: irq SKIP no delegated %s\n", TEST_ALARM_NAME);
         return 2;
     }
     late_reset();
@@ -1087,7 +1087,12 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host-audit") == 0) {
+#ifdef __aarch64__
+            printf("preempt-latency: FAIL host audit requires goldfish-rtc\n");
+            return EXIT_FAILURE;
+#else
             host_audit = 1;
+#endif
         } else if (strcmp(argv[i], "--inject-stall") == 0 && i + 1 < argc) {
             inject_stall_ms = (unsigned) strtoul(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--drop-reply") == 0) {

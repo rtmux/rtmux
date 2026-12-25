@@ -45,7 +45,7 @@ void rdecl clock_catch_up(void)
     systime_t *qtp = qtimeptr;
     unsigned long sie;
 
-    if (!__atomic_exchange_n(&clock_boot_missed, 0, __ATOMIC_ACQ_REL))
+    if (!atomic_exchange_explicit(&clock_boot_missed, 0, memory_order_acq_rel))
         return;
     sie = interrupt_save();
     {

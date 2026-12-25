@@ -226,5 +226,5 @@ int main(int argc, char *argv[])
     /* Initialize UART hardware */
     uart_hw_init(baud);
 
-    return serial_serve("dev-serial-8250", PLIC_VECTOR_BASE + irq);
+    return serial_serve("dev-serial-8250", PLIC_VECTOR_BASE + irq, false);
 }

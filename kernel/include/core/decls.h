@@ -428,6 +428,9 @@ void cpu_thread_align_fault(thread_t *thp);
 void cpu_thread_destroy(thread_t *thp);
 /* cpu_signal_save/restore removed — signals eliminated */
 void cpu_intr_attach(interrupt_t *itp, thread_t *thp);
+long cpu_start_hart(unsigned cpu, uintptr_t start);
+void cpu_board_interrupt_init(void);
+void cpu_console_write(const char *s, unsigned long n);
 void cpu_greg_load(thread_t *thp, CPU_REGISTERS *regs);
 void cpu_reboot(void);
 void cpu_shutdown(void);

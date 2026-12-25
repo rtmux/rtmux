@@ -55,7 +55,8 @@ static inline int sleep_ms(unsigned ms)
     return 0;
 }
 
-/* Read the time counter (rdtime), not rdcycle, in ticks of cycles_per_sec().
+/* Read the shared time counter in ticks of cycles_per_sec(). AArch64 uses
+ * the virtual counter. On RISC-V read rdtime, not rdcycle.
  * It is the one mtime source every hart shares, exposed to U-mode through
  * scounteren, so a delta stays valid when the thread migrates between harts
  * and keeps advancing when the boot CPU's software clock stalls; rdcycle is per
@@ -67,7 +68,11 @@ static inline uint64_t read_time(void)
 {
     uint64_t t;
 
+#if defined(__aarch64__)
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+#else
     __asm__ volatile("rdtime %0" : "=r"(t));
+#endif
     return t;
 }
 

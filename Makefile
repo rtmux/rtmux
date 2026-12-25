@@ -70,6 +70,15 @@ endif
 HOOK_STAMP := $(BUILD_DIR)/.hooks-installed
 all: $(AUTOCONF_H) $(VER_FILE) startup initramfs | $(HOOK_STAMP)
 
+# Experimental AArch64 platform bootstrap; intentionally not part of `all`.
+# Its private include path does not switch the RISC-V include/arch symlink.
+.PHONY: pi3-bringup check-pi3-bringup
+pi3-bringup:
+	$(Q)$(MAKE) -f mk/pi3-bringup.mk all
+
+check-pi3-bringup:
+	$(Q)$(MAKE) -f mk/pi3-bringup.mk check
+
 # Verify QEMU is available. OpenSBI ships with QEMU 11+ (and macOS
 # Homebrew packages it that way), so we only check for the QEMU binary
 # itself; scripts/emu.sh auto-detects opensbi (default = bundled; the Debian
@@ -165,7 +174,22 @@ endif
 # roottask embeds the bootstrap capability manifest for boot-image payloads.
 # Build those payloads first so the linked manifest matches the archive created
 # by the same `make initramfs` run.
-servers/roottask: userland userland-tests servers/logger servers/pci servers/virtio-mmio $(INITRAMFS_LKL_DEP)
+ifeq ($(ARCH),aarch64)
+$(call RTMUX_RECURSE_ALIAS,pi3-runtime-tests,tests/arch/aarch64/runtime,libc)
+BOOT_TESTS = userland-tests pi3-runtime-tests
+startup: initramfs
+PI3_ROMFS = $(OUT)/pi3-root.romfs
+$(PI3_ROMFS): $(OUT)/tools/host/mkromfs userland-tests scripts/mkusr.sh scripts/gen-perm-fixtures.sh scripts/gen-zoneinfo.sh scripts/zoneinfo-2025b.zi
+	$(msg) ROMFS $@
+	$(Q)cp $(OUT)/tests/userland/syscall_testing $(OUT)/pi3-syscall-testing
+	$(Q)$(STRIP) --strip-unneeded $(OUT)/pi3-syscall-testing
+	$(Q)scripts/mkusr.sh -s 2 -a $(OUT)/pi3-syscall-testing:bin/syscall_testing $(MKROMFS) $@
+$(INITRAMFS_CPIO): $(PI3_ROMFS)
+else
+BOOT_TESTS = userland-tests
+endif
+
+servers/roottask: userland $(BOOT_TESTS) servers/logger servers/pci servers/virtio-mmio $(INITRAMFS_LKL_DEP)
 
 servers: $(SERVER_DIRS)
 lkl-servers: $(LKL_SERVER_DIRS)
@@ -208,7 +232,7 @@ initramfs: $(INITRAMFS_CPIO)
 # binaries don't haunt the next archive, and writes the CPIO via a
 # tempfile so an interrupted run never leaves a half-written archive
 # at the canonical path.
-$(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
+$(INITRAMFS_CPIO): servers/roottask libc ldso userland $(BOOT_TESTS) servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
 	$(msg) MKDIR $(INITRAMFS_DIR)/
 	$(Q)rm -rf $(INITRAMFS_DIR)
 	$(Q)mkdir -p $(INITRAMFS_DIR)/boot $(INITRAMFS_DIR)/lib $(INITRAMFS_DIR)/sbin
@@ -231,12 +255,19 @@ ifeq ($(CONFIG_LKL_SERVERS),y)
 endif
 	$(Q)$(MAKE) -C userland install
 	$(Q)$(MAKE) -C tests/userland install
+ifeq ($(ARCH),aarch64)
+	$(Q)$(MAKE) -C tests/arch/aarch64/runtime install
+	$(Q)cp $(PI3_ROMFS) $(INITRAMFS_DIR)/usr.romfs
+	$(Q)chmod 600 $(INITRAMFS_DIR)/usr.romfs
+endif
 	$(msg) BINLIST $(INITRAMFS_DIR)/bin.list
 	$(Q)LC_ALL=C ls -A $(INITRAMFS_DIR)/bin > $(INITRAMFS_DIR)/bin.list
+ifneq ($(ARCH),aarch64)
 ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
 	$(msg) MKUSR $(INITRAMFS_DIR)/usr.romfs
 	$(Q)scripts/mkusr.sh -s $(or $(CONFIG_USR_ROMFS_SIZE),1) $(MKROMFS) \
 	    $(INITRAMFS_DIR)/usr.romfs
+endif
 endif
 	$(msg) PLTREL $(INITRAMFS_DIR)
 	$(Q)$(PYTHON) scripts/validate-plt-relocs.py --readelf "$(READELF)" \
@@ -247,7 +278,7 @@ endif
 	    --root $(INITRAMFS_DIR) --out $(INITRAMFS_DIR)/boot-manifest.hashes
 	$(msg) CPIO $@
 	$(Q)chmod -R a+rX,go-w $(INITRAMFS_DIR)
-ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
+ifneq ($(filter y,$(CONFIG_USR_IN_INITRAMFS) $(CONFIG_ARCH_AARCH64)),)
 	$(Q)chmod 600 $(INITRAMFS_DIR)/usr.romfs
 endif
 	$(Q)tmp=$(abspath $@).tmp; trap 'rm -f "$$tmp"' EXIT; \
@@ -541,7 +572,7 @@ check-porting-contract: libc
 
 check-kernel-nofp:
 	$(msg) CHECK "kernel executes no FP instructions"
-	$(Q)OBJDUMP="$(OBJDUMP)" scripts/check-kernel-nofp.sh
+	$(Q)OBJDUMP="$(OBJDUMP)" KERNEL="$(OUT)/arch/$(ARCH)/rtmux-kernel" scripts/check-kernel-nofp.sh
 
 check-lkl-scripts:
 	$(msg) CHECK LKL source fetch and patch scripts
@@ -1135,7 +1166,7 @@ check-libc-abi: libc ldso
 	$(msg) CHECK "libc.so export surface"
 	$(Q)$(PYTHON) scripts/check-libc-abi.py --self-test
 	$(Q)$(PYTHON) scripts/check-libc-abi.py --readelf "$(READELF)" --so "$(LIBC_SO)"
-	$(Q)$(PYTHON) scripts/check-public-prototypes.py --cc "$(CC)" --libc "$(LIBC_SO)" --ldso "$(LDSO_SO)"
+	$(Q)$(PYTHON) scripts/check-public-prototypes.py --cc "$(CC)" --arch "$(ARCH)" --libc "$(LIBC_SO)" --ldso "$(LDSO_SO)"
 	$(Q)$(PYTHON) scripts/check-sysconf-names.py
 	$(Q)$(PYTHON) scripts/check-strerror-names.py
 
@@ -1299,3 +1330,33 @@ check-quick: check-memory-safety-inventory check-map-phys-inventory check-crash-
 check-quick: check-lock-rank check-driver-priorities check-prio-writes check-proc-flags
 check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
 check-quick: check-soak-checker check-sh-test-ops check-client-info
+
+# Native RTMux kernel + roottask + dynamically linked userland on AArch64 QEMU.
+.PHONY: pi3 qemu-pi3 check-pi3 check-pi3-coverage check-pi3-profiles
+.PHONY: arm64-virt qemu-arm64-virt check-arm64-virt check-arm64-virt-coverage
+ifeq ($(CONFIG_ARM64_VIRT),y)
+AARCH64_BOARD := arm64-virt
+else ifeq ($(ARCH),aarch64)
+AARCH64_BOARD := pi3
+endif
+
+pi3 arm64-virt:
+	$(if $(filter $@,$(AARCH64_BOARD)),,$(error Select the $@ defconfig first))
+	$(Q)$(MAKE) all
+	$(Q)cp .config $(OUT)/build.config
+
+qemu-pi3: pi3
+qemu-arm64-virt: arm64-virt
+qemu-pi3 qemu-arm64-virt:
+	$(Q)python3 scripts/run-pi3.py --out "$(OUT)"
+check-pi3: pi3
+check-arm64-virt: arm64-virt
+check-pi3 check-arm64-virt:
+	$(Q)python3 scripts/run-pi3.py --check --out "$(OUT)"
+check-arm64-virt-coverage: arm64-virt
+	$(Q)python3 scripts/check-pi3-coverage.py --out "$(OUT)" --virt
+check-pi3-coverage: pi3
+	$(Q)python3 tests/arch/aarch64/test-coverage-runner.py
+	$(Q)python3 scripts/check-pi3-coverage.py --out "$(OUT)" $(ARGS)
+check-pi3-profiles:
+	$(Q)python3 scripts/check-pi3-profiles.py --out "$(OUT)/pi3-profiles" $(ARGS)

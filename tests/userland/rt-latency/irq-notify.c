@@ -87,7 +87,7 @@ static struct rtc_probe probe; /* shared RTC state (rtc-probe.h) */
 static int rtc_delegate(unsigned long *phys, int *irq)
 {
     struct rtmux_resource_handle h;
-    int rc = rtmux_delegate_device(RTMUX_DEVICE_GOLDFISH_RTC, 0x1000,
+    int rc = rtmux_delegate_device(TEST_ALARM_DEVICE, 0x1000,
                                    RTMUX_DELEGATE_ANY_BASE, &h);
 
     if (rc != EOK)
@@ -339,7 +339,7 @@ static int test_channel_priority(int vector, struct path_result *res)
     }
 
     recv_ns = rtc_now(&probe);
-    armed = rtc_rd(&probe, RTC_ALARM_STATUS);
+    armed = alarm_pending(probe.base);
     memset(&n, 0, sizeof n);
     if (rtc_probe_deadline(RTMUX_TIMEOUT_RECEIVE) == -1 ||
         msg_receive_notification(chid, &n, sizeof n, NULL) != 0) {

@@ -1162,7 +1162,8 @@ static bool cputime_clock_resolves_bursts(void)
     if (cmdline_has_icount())
         return true;
     return sys_file_line("/sys/board", board, sizeof board) &&
-           strcmp(board, "unknown\n") != 0 && !strstr(board, "riscv-virtio");
+           strcmp(board, "unknown\n") != 0 && !strstr(board, "riscv-virtio") &&
+           !strstr(board, "qemu,raspi3b");
 }
 
 static void test_cputime_short_bursts(void)

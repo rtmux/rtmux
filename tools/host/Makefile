@@ -24,7 +24,7 @@ HOST_CC      ?= cc
 PYTHON       ?= python3
 ROMFS_DIR     = ../../userland/romfs
 TEST_DIR      = ../../tests/host
-HOST_CFLAGS   = -Wall -Wextra -O2
+HOST_CFLAGS   = -Wall -Wextra -O2 -DRTMUX_HOST_TEST
 HOST_CPPFLAGS = -I$(ROMFS_DIR) -I../../servers/roottask/include -I../../kernel/include
 LDSO_CPPFLAGS = -I../../lib/common -I../../lib/ldso -I../../lib/ldso/riscv \
                 -I../../lib/ldso/machine
@@ -204,10 +204,15 @@ fdmem-index-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS)
 SERIAL_DIR = ../../userland/dev-serial-common
 HOST_TESTS += serial-reply-test
 serial-reply-test_SRCS = ../../lib/libc/ioserv/notify-list.c ../../lib/libc/ioserv/tty-ldisc.c
-serial-reply-test_DEPS = $(SERIAL_DIR)/serial.c ../../internal/include/sys/ioserv-tty.h \
+serial-reply-test_DEPS = $(SERIAL_DIR)/serial.c $(SERIAL_DIR)/serial-rxbuf.h \
+                         ../../internal/include/sys/ioserv-tty.h \
                          ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
 serial-reply-test_FLAGS = -I$(SERIAL_DIR) -I../../include -I../../internal/include \
                           $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+HOST_TESTS += serial-rxbuf-test
+serial-rxbuf-test_DEPS = $(SERIAL_DIR)/serial-rxbuf.h
+serial-rxbuf-test_FLAGS = -I$(SERIAL_DIR) $(HOST_CFLAGS) -pthread
 
 # libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
 # value needs many continuation requests.
@@ -265,6 +270,12 @@ sv39-poison-test_FLAGS = $(SV39_FLAGS)
 HOST_TESTS += page-merge-test
 page-merge-test_DEPS = ../../kernel/include/page-merge.h
 page-merge-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread
+
+HOST_TESTS += aarch64-pte-test
+aarch64-pte-test_DEPS = ../../internal/include/pte-op.h \
+                        ../../arch/aarch64/include/pte-walk.h \
+                        ../../arch/aarch64/include/cpu-paging.h
+aarch64-pte-test_FLAGS = -I../../arch/aarch64/include -iquote ../../internal/include $(HOST_CFLAGS)
 
 # libc strftime against the host headers, renamed so the host copy is never
 # called. When the host compiler supports AddressSanitizer a second build runs

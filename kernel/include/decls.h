@@ -385,7 +385,7 @@ void rdecl clock_catch_up(void);
  */
 #define clock_catch_up_due(cpu) \
     ((cpu) == boot_cpunum &&    \
-     __atomic_load_n(&clock_boot_missed, __ATOMIC_RELAXED))
+     atomic_load_explicit(&clock_boot_missed, memory_order_relaxed))
 void rdecl timeout_stop(thread_t *thp);
 
 /* reserved != 0 routes a SIGEV_NOTIFICATION through the allocation-free reserve
