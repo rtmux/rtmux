@@ -684,6 +684,150 @@ static void test_posix_io_size_overflow_guards(void)
     (void) fclose(fp);
 }
 
+/* Write size bytes (at most 8 KiB) of a fixture, byte i 'a' + i % 26, to path. */
+static int ungetc_fixture(const char *path, size_t size)
+{
+    static char buf[8192];
+    size_t done = 0;
+    int fd;
+
+    for (size_t i = 0; i < size && i < sizeof buf; i++)
+        buf[i] = (char) ('a' + i % 26);
+    (void) unlink(path);
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd == -1)
+        return -1;
+    while (done < size) {
+        ssize_t got = write(fd, buf + done, size - done);
+
+        if (got == -1 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            break;
+        done += (size_t) got;
+    }
+    (void) close(fd);
+    return done == size ? 0 : -1;
+}
+
+/* A new stream on path with a 512-byte buffer, so an 8 KiB fixture spans
+ * refills and the pre-fix ungetc, which took the unread bytes of that buffer
+ * for push-back, misreads rather than writing before its heap buffer.
+ */
+static FILE *ungetc_open(const char *path)
+{
+    FILE *fp = fopen(path, "r");
+
+    if (fp && setvbuf(fp, NULL, _IOFBF, 512) != 0) {
+        (void) fclose(fp);
+        return NULL;
+    }
+    return fp;
+}
+
+/* Read the rest of fp; 1 when it is pushed (in order) followed by the fixture
+ * from offset from to size, then EOF.
+ */
+static int ungetc_reads_back(FILE *fp, const char *pushed, size_t from, size_t size)
+{
+    for (const char *p = pushed; *p; p++)
+        if (fgetc(fp) != (unsigned char) *p)
+            return 0;
+    for (size_t i = from; i < size; i++)
+        if (fgetc(fp) != 'a' + (int) (i % 26))
+            return 0;
+    return fgetc(fp) == EOF && feof(fp) && !ferror(fp);
+}
+
+/* On a new stream: read nread bytes, push back push (last byte first, so it
+ * reads back in order) and read the rest. 1 when it all reads back.
+ */
+static int ungetc_case(const char *path, size_t size, size_t nread, const char *push,
+                       long *pos)
+{
+    size_t n = strlen(push);
+    FILE *fp = ungetc_open(path);
+    int ok = fp != NULL;
+
+    for (size_t i = 0; ok && i < nread; i++)
+        ok = fgetc(fp) == 'a' + (int) (i % 26);
+    for (size_t i = n; ok && i > 0; i--)
+        ok = ungetc((unsigned char) push[i - 1], fp) == (unsigned char) push[i - 1];
+    if (pos)
+        *pos = ok ? ftell(fp) : -2;
+    ok = ok && ungetc_reads_back(fp, push, nread, size);
+    if (fp)
+        (void) fclose(fp);
+    return ok;
+}
+
+/* The first ungetc of a byte other than the one just read switches to the
+ * push-back buffer and saves the read state; a second one pushes in front of
+ * it, and more than the three-byte inline buffer grows it on the heap, which
+ * fclose frees when the bytes are still pending. This libc's malloc has no
+ * debug mode; the allocator check is its byte count.
+ */
+static void test_ungetc_other_byte(void)
+{
+    static const size_t sizes[] = {6, 8192};
+    static const struct {
+        size_t nread;
+        const char *push, *label;
+    } cases[] = {
+        {1, "X", "ungetc of another byte reads back"},
+        {1, "XY", "two ungetc calls read back in reverse"},
+        {2, "ABCDEFGH", "eight ungetc calls grow the buffer"},
+    };
+    struct __rtmux_mallocstats before, base, grown, closed;
+    char path[64], name[96];
+    FILE *fp;
+    int ok;
+
+    snprintf(path, sizeof path, "/dev/shmem/rtmux-ungetc-%d", (int) getpid());
+    for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        size_t size = sizes[k];
+        long pos;
+
+        if (ungetc_fixture(path, size) != 0) {
+            test_fail("ungetc fixture", strerror(errno));
+            return;
+        }
+        for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+            char why[64];
+
+            snprintf(name, sizeof name, "%s (%zu bytes)", cases[c].label, size);
+            snprintf(why, sizeof why, "expected %s then the rest", cases[c].push);
+            ok = ungetc_case(path, size, cases[c].nread, cases[c].push, c ? NULL : &pos);
+            if (c == 0 && ok && pos != 0)
+                test_fail(name, "ftell after ungetc is not 0");
+            else
+                check(ok, name, why);
+        }
+    }
+
+    /* The 8 KiB fixture is in place. A first stream warms stdio's retained
+     * allocations; then a grown push-back buffer still pending at fclose.
+     */
+    fp = ungetc_open(path);
+    if (fp)
+        (void) fclose(fp);
+    __rtmux_mallocstats(&before);
+    fp = ungetc_open(path);
+    ok = fp && fgetc(fp) == 'a';
+    __rtmux_mallocstats(&base);
+    for (const char *p = "HGFEDCBA"; ok && *p; p++)
+        ok = ungetc(*p, fp) == *p;
+    __rtmux_mallocstats(&grown);
+    if (fp)
+        (void) fclose(fp);
+    __rtmux_mallocstats(&closed);
+    check(ok && grown.bytes_in_use > base.bytes_in_use, "ungetc grows its buffer on the heap",
+          "no allocation for eight pushed-back bytes");
+    check(ok && closed.bytes_in_use == before.bytes_in_use, "fclose frees a pending ungetc buffer",
+          "bytes in use did not return to the count before the open");
+    (void) unlink(path);
+}
+
 static void test_posix_memalign_contract(void)
 {
     void *ptr = NULL;
@@ -16036,6 +16180,7 @@ void test_vfs(void)
     test_pipe_read_write_transport();
     test_native_file_io();
     test_posix_io_size_overflow_guards();
+    test_ungetc_other_byte();
     test_posix_memalign_contract();
     test_posix_umask_contract();
     test_posix_memlock_contract();
