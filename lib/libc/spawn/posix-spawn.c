@@ -102,8 +102,12 @@ int posix_spawn(pid_t *restrict pid,
     int r;
     bool env_locked = false;
 
-    if (!path || *path == '\0')
+    if (!path)
         return EINVAL;
+
+    /* An empty path names no file, as for exec. */
+    if (*path == '\0')
+        return ENOENT;
     if (!pid)
         pid = &_pid;
 

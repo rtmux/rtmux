@@ -88,6 +88,8 @@ void test_signals(void);
 void test_orphan_hup(void);
 int orphan_leaf_child(const char *what, const char *name);
 int orphan_mid_child(const char *what, const char *name);
+void test_exec_path_max(void);
+int path_max_exec_child(const char *what);
 void test_jobctl_stop_continue(void);
 void test_vfs(void);
 void test_perm(void);
