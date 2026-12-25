@@ -5809,6 +5809,11 @@ The rows below are the segments gated so far:
   priority, so it first runs when the join blocks. The stack comes from
   roottask's cache once the warm-up has filled it; a create that has to map a
   new stack is not this row's.
+  The row fell from 36112 to 32577 when the reap stopped walking every
+  process's capability table for caps naming the thread while no THREAD cap
+  has been made (`rtmux_cap_type_minted`): that walk visited each process slot,
+  so its share grew with the number of processes (about 4600 instructions a
+  reap with 13 slots, about 68000 with 73).
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6143,9 +6148,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 36112
-p99-count: 36112
-budget-count: 36112
+max-count: 32577
+p99-count: 32577
+budget-count: 32577
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
