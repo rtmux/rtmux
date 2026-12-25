@@ -256,11 +256,12 @@ void pa_free_info(struct pa_restrict *restriction,
  *
  * Parameters:
  *   res : restriction entry to test
- * Return value: non-zero if the range overlaps a system-RAM region.
+ * Return value: 1 if the range overlaps a system-RAM region, else 0 (also when
+ * the kernel refuses the entry, with a negative errno).
  */
 int pa_sysram_overlap(struct pa_restrict *res)
 {
-    return (int) syscall_priv(__KSYS_PRIV_PA_SYSRAM_OVERLAP, res);
+    return syscall_priv(__KSYS_PRIV_PA_SYSRAM_OVERLAP, res) > 0;
 }
 
 
