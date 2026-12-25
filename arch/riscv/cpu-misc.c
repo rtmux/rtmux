@@ -845,13 +845,18 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
          * its in_kernel_context() bailout, so mid-kernel-call it would re-fire
          * before the call advances (a livelock). An overdue deadline met
          * inside a kernel call is instead expired at the call's exit
-         * (clock_catch_up).
+         * (clock_catch_up). Met outside one (an IPI_CLOCK_LOAD taken in user
+         * mode, which also clears a pending tick), it gets the bounded short
+         * delta the idle path uses, not a whole tick.
          */
         if (next != ~(uint64_t) 0 && next > now && next - now < delta_ns)
             delta_ns = next - now;
         if (next != ~(uint64_t) 0 && next <= now && in_kernel_context() &&
             qtp->timer_scale == -9)
             __atomic_store_n(&clock_boot_missed, 1, __ATOMIC_RELEASE);
+        else if (next != ~(uint64_t) 0 && next <= now && qtp->timer_scale == -9 &&
+                 delta_ns > TIMER_BACKLOG_DELTA_NS)
+            delta_ns = TIMER_BACKLOG_DELTA_NS;
         if (timer_backlog && delta_ns > TIMER_BACKLOG_DELTA_NS)
             delta_ns = TIMER_BACKLOG_DELTA_NS;
     }
