@@ -130,9 +130,12 @@ int main(void)
             total += n;
         }
     }
-    printf("  INFO read %lld bytes in 1 MiB read() calls in %lld us\n", total,
+    printf("  INFO read %lld bytes in 1 MiB pread() calls in %lld us\n", total,
            (long long) (ticks_to_ns(read_time() - t0, cycles_per_sec()) /
                         1000));
+    check(total == (long long) TIMED_READS * BIG,
+          "the timed reads move every byte", (long) total,
+          (long) TIMED_READS * BIG);
 
     close(fd);
     (void) unlink(PATH);

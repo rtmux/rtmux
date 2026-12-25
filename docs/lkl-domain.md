@@ -611,7 +611,7 @@ the bytes received with it. A transfer in pieces stops between pieces when the
 client asks to be unblocked (a signal or a timeout), with the bytes moved so far
 or `EINTR` if none.
 
-Reading 16 MiB from `/fs/root` in 1 MiB `read()` calls took 6.53 s when each
+Reading 16 MiB from `/fs/root` in 1 MiB `pread()` calls took 6.53 s when each
 reply carried at most one receive buffer (1573 bytes) and takes 0.164 s with
 whole transfers (`lkl-fsd-whole-io-test` in `lkl-fsd-tree`, QEMU TCG, one hart,
 both runs at once on a host with a load average of about 40, 2026-12-24).
@@ -620,7 +620,9 @@ lkl-fsd opens its LKL descriptors without `O_APPEND` and applies `O_APPEND`
 itself, from the open's flags, so `F_SETFL` turns it on and off and a `pwrite()`
 lands at its offset, as POSIX requires (Linux would append it). A plain
 `write()` on an `O_APPEND` open takes the size with `fstat` and writes there,
-two LKL calls under the admission lock; any other write is one. An inode marked
+one LKL call more than the same write without `O_APPEND`, which is one LKL write
+when its payload arrived in the receive buffer and one per 64 KiB piece
+otherwise, all under the admission lock. An inode marked
 append-only (`chattr +a`), which refuses a writable open without `O_APPEND`, is
 opened with LKL's `O_APPEND` instead, and Linux then appends every write to it;
 as on Linux, `F_SETFL` cannot clear `O_APPEND` on that open (`EPERM`).

@@ -8,9 +8,10 @@
  *   - F_SETFL clearing O_APPEND makes write() land at the offset again;
  *   - a reader opened before a second descriptor appends sees the new bytes,
  *     SEEK_END and fstat report the new size;
- *   - /stats counts one LKL call per non-append write, two per append write.
- * Prints one PASS/FAIL line and exits non-zero on any failure so the init
- * chain gates on it.
+ *   - /stats counts one LKL call per small non-append write, two per small
+ *     append write (one more for each further 64 KiB piece of a large one).
+ * Prints one PASS/FAIL line and exits non-zero on any failure so the init chain
+ * gates on it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
