@@ -1164,10 +1164,10 @@ run_lkl_regress() {
         # also across the default journal commit interval of 5 s. The host reads
         # the sweep of the closing shutdown out of QEMU's trace: the last copy
         # is left for it.
-        lkl-fsd-flush) run_lkl_selftest lkl-fsd-flush 'lkl_start_pipe && lkl_start_fsd_deferred && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/sleep 7 && /bin/nvmestat /dev/nvme0n1 && /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/sweep.txt && /bin/nvmestat /dev/nvme0n1 && /bin/sync && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/last.txt && /bin/nvmestat /dev/nvme0n1' ;;
+        lkl-fsd-flush) run_lkl_selftest lkl-fsd-flush 'lkl_start_pipe && lkl_start_fsd_deferred && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/sleep 7 && /bin/nvmestat /dev/nvme0n1 && /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/sweep.txt && /bin/nvmestat /dev/nvme0n1 && /bin/sync && /bin/nvmestat /dev/nvme0n1 && /bin/lkl-fsd-sync-test && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/last.txt && /bin/nvmestat /dev/nvme0n1' ;;
         # Every FLUSH of the disk after the mount fails here (the host sets that
         # up).
-        lkl-fsd-flush-fail) run_lkl_selftest lkl-fsd-flush-fail 'lkl_start_pipe && lkl_start_fsd && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/not /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1' ;;
+        lkl-fsd-flush-fail) run_lkl_selftest lkl-fsd-flush-fail 'lkl_start_pipe && lkl_start_fsd && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/lkl-fsd-sync-test fail && /bin/not /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1' ;;
         lkl-fsd-tricky) run_lkl_selftest lkl-fsd-tricky 'lkl_start_pipe && lkl_start_fsd && /bin/ls /fs/root && /bin/lkl-fsd-read-test' ;;
         lkl-fsd-vi-reset) run_lkl_selftest lkl-fsd-vi-reset 'lkl_start_pipe && lkl_start_fsd && /bin/vi-save-reset' ;;
         lkl-fsd-restart) run_lkl_selftest lkl-fsd-restart '/bin/lkl-supervisor /fs/root 1 /fs/root/crashme /sbin/lkl-fsd --serve-ext4-crash-on-open /dev/nvme0n1p1 /fs/root' ;;

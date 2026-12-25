@@ -837,9 +837,11 @@ Options:
                     span in a fragmented bank, a bank whose larger pieces are
                     taken, and oversized or malformed -R arguments),
                     lkl-host-selftest, lkl-fsd-crash, lkl-fsd-tree,
-                    lkl-fsd-flush (fsync, sync and shutdown on the LKL ext4
-                    mount each reach the NVMe disk as FLUSH),
-                    lkl-fsd-flush-fail (every FLUSH fails and fsync gets EIO),
+                    lkl-fsd-flush (fsync, sync, O_SYNC and O_DSYNC writes and
+                    shutdown on the LKL ext4 mount each reach the NVMe disk as
+                    FLUSH),
+                    lkl-fsd-flush-fail (every FLUSH fails, and fsync and an
+                    O_DSYNC write get EIO),
                     lkl-fsd-tree-split (pins lkl-measure load to CPU1 and the
                     native RT probe to CPU0), lkl-fsd-tree-isolated (also pins
                     lkl-fsd to CPU1), lkl-fsd-tricky (lkl-fsd reads a
@@ -3461,12 +3463,14 @@ check_nvme_flushes()
     fi
 
     # lkl-fsd-flush: the guest's counter before and after a copy, after a sync
-    # of that file, after another copy, after a sync() and after a last copy.
-    # The LKL kernel's periodic write-back is off, and the guest waits past its
-    # default journal commit interval after the first copy, so each copy must
-    # leave the counter alone, both syncs must raise it, and QEMU must see more
-    # FLUSH commands than the last reading, from the shutdown. Neither a FLUSH
-    # nor the sweep's sync of a mount may fail or time out.
+    # of that file, after another copy, after a sync(), after lkl-fsd-sync-test
+    # (O_SYNC and O_DSYNC writes, which checks its own FLUSHes) and after a last
+    # copy. The LKL kernel's periodic write-back is off, and the guest waits
+    # past its default journal commit interval after the first copy, so each
+    # copy must leave the counter alone, both syncs and the test must raise it,
+    # and QEMU must see more FLUSH commands than the last reading, from the
+    # shutdown. Neither a FLUSH nor the sweep's sync of a mount may fail or time
+    # out.
     if grep -a -q -e 'nvme: Flush .*returned status' -e 'I/O error' \
         -e 'sync timeout: ' -e 'sync: budget exhausted' \
         -e 'sync: .*: error [0-9]' "$log"; then
@@ -3477,14 +3481,16 @@ check_nvme_flushes()
     read -r -a counts <<<"$(tr -d '\r' <"$log" |
         sed -nE 's/^nvmestat: vwc=1 flushes=([0-9]+) errors=0$/\1/p' |
         tr '\n' ' ')"
-    if [ "${#counts[@]}" -ne 6 ] ||
+    if [ "${#counts[@]}" -ne 7 ] ||
        [ "${counts[1]}" -ne "${counts[0]}" ] ||
        [ "${counts[2]}" -le "${counts[1]}" ] ||
        [ "${counts[3]}" -ne "${counts[2]}" ] ||
        [ "${counts[4]}" -le "${counts[3]}" ] ||
-       [ "${counts[5]}" -ne "${counts[4]}" ] ||
-       [ "$seen" -le "${counts[5]}" ]; then
-        echo "  FAIL     ${MODE} want a FLUSH from fsync, sync and shutdown only:" \
+       [ "${counts[5]}" -le "${counts[4]}" ] ||
+       [ "${counts[6]}" -ne "${counts[5]}" ] ||
+       [ "$seen" -le "${counts[6]}" ]; then
+        echo "  FAIL     ${MODE} want a FLUSH from fsync, sync, lkl-fsd-sync-test" \
+             "and shutdown only:" \
              "counter ${counts[*]:-none}, QEMU saw ${seen}"
         tail -n 160 "$log"
         return 1
@@ -4091,6 +4097,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "lkl-fsd-flush-fail" ]; then
         require_log_patterns "$log" "failed FLUSH" \
             'nvme: Flush nsid=1 returned status ' \
+            'lkl-fsd-sync-test: PASS' \
             'sync: /fs/root/flush[.]txt: Input/output error' \
             'nvmestat: vwc=1 flushes=[0-9]+ errors=[1-9]' || return 1
     fi
