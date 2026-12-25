@@ -47,20 +47,25 @@ crash_signature_report()
 # A suite that runs sub-cases (the exec cases of the vfs suite) flushes
 # "START exec-case NAME" and "TIME exec-case NAME N ms" around each; those are
 # tracked apart from the suite lines and printed after them, so a hang inside
-# the suite names the case as well.
+# the suite names the case as well. A case that says how far it got with
+# "MARK exec-case NAME TEXT" lines gets the last of them printed, when it is
+# the open case's.
 case_progress_report()
 {
     awk -v secs="$2" '
         { sub(/\r$/, "") }
         /^START [^ ]+$/ { start = $2; sline = NR }
         /^TIME [^ ]+ [0-9]+ ms$/ { time = $2 " " $3 " ms"; tline = NR }
-        /^START exec-case [^ ]+$/ { cstart = $2 " " $3; csline = NR }
+        /^START exec-case [^ ]+$/ { cstart = $2 " " $3; cname = $3; csline = NR }
         /^TIME exec-case [^ ]+ [0-9]+ ms$/ { ctime = $2 " " $3 " " $4 " ms"; ctline = NR }
+        /^MARK exec-case [^ ]+ / { mark = substr($0, 6); mname = $3; mline = NR }
         END {
             if (sline > tline)
                 printf "  last START  %s (log line %d)\n", start, sline
             if (csline > ctline)
                 printf "  last START  %s (log line %d)\n", cstart, csline
+            if (csline > ctline && mline > csline && mname == cname)
+                printf "  last MARK   %s (log line %d)\n", mark, mline
             if (tline)
                 printf "  last TIME   %s (log line %d)\n", time, tline
             if (ctline)

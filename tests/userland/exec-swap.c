@@ -36,6 +36,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,32 @@
 #define EXEC_DIR "/bin"
 #define EXEC_CHAIN_LEN "20" /* execs in a chain, one image after another */
 #define EXEC_CONCURRENT 6   /* children exec'ing at the same time */
+#define EXEC_MARK_ENV "EXEC_MARK=with-creator" /* the new image says it ran */
+
+/* A line on the console (stderr, not the report pipe on stdout), written whole
+ * at once, saying how far the with-creator case got: a run that stops inside
+ * it ends on the last of these.
+ */
+static void exec_mark(const char *fmt, ...)
+{
+    char line[160];
+    va_list ap;
+    int m;
+    int n = snprintf(line, sizeof line,
+                     "MARK exec-case with-creator pid=%d t=%llums ",
+                     (int) getpid(),
+                     (unsigned long long) (test_mono_ns() / 1000000U));
+
+    va_start(ap, fmt);
+    m = vsnprintf(line + n, sizeof line - (size_t) n, fmt, ap);
+    va_end(ap);
+    if (m > 0)
+        n += m;
+    if (n > (int) sizeof line - 2) /* cut short: keep room for the newline */
+        n = (int) sizeof line - 2;
+    line[n++] = '\n';
+    (void) write(STDERR_FILENO, line, (size_t) n);
+}
 
 static void exec_usr2_handler(int signo)
 {
@@ -146,6 +173,7 @@ static void *exec_creator_thread(void *arg)
     pthread_t th;
 
     (void) arg;
+    exec_mark("creator thread started");
     for (;;) {
         if (pthread_create(&th, NULL, exec_nop_thread, NULL) == 0) {
             (void) pthread_join(th, NULL);
@@ -160,6 +188,7 @@ int exec_swap_child(const char *what)
 {
     char *report[] = {"syscall_testing", "--exec-report", EXEC_ARG, NULL};
     char *envp[] = {EXEC_ENV, NULL};
+    char *marked_envp[] = {EXEC_ENV, EXEC_MARK_ENV, NULL};
     pthread_t th;
 
     if (!strcmp(what, "true")) {
@@ -211,11 +240,17 @@ int exec_swap_child(const char *what)
             return 95;
         /* Exec only once the creator is creating threads, for 5 s at most. */
         for (int i = 0; atomic_load(&exec_created) < 2; i++) {
-            if (i == 5000)
+            if (i == 5000) {
+                exec_mark("creator made %d threads in 5 s, no exec",
+                          atomic_load(&exec_created));
                 return 94;
+            }
             sleep_ms(1);
         }
-        (void) execve("/bin/syscall_testing", report, envp);
+        exec_mark("%d create/join iterations done, execve entered",
+                  atomic_load(&exec_created));
+        (void) execve("/bin/syscall_testing", report, marked_envp);
+        exec_mark("execve returned in the old image, errno=%d", errno);
         return 97;
     }
     if (!strcmp(what, "fail")) {
@@ -304,10 +339,14 @@ int exec_swap_report(const char *arg)
     char cwd[64];
     mode_t um;
     const char *env = getenv("EXEC_TEST");
+    const char *mark = getenv("EXEC_MARK");
+    int traced = mark != NULL && !strcmp(mark, "with-creator");
     int usr1 = -1, usr2 = -1, hup = -1, thread = 0;
     pthread_t th;
     void *rv = NULL;
 
+    if (traced)
+        exec_mark("new image started");
     if (sigaction(SIGUSR1, NULL, &sa) == 0)
         usr1 = sa.sa_handler == SIG_IGN ? 1 : sa.sa_handler == SIG_DFL ? 0 : 2;
     if (sigaction(SIGUSR2, NULL, &sa) == 0)
@@ -321,6 +360,8 @@ int exec_swap_report(const char *arg)
     if (pthread_create(&th, NULL, exec_nop_thread, &thread) == 0 &&
         pthread_join(th, &rv) == 0 && rv == &thread)
         thread = 1;
+    if (traced)
+        exec_mark("new image made its thread, thread=%d", thread);
 
     printf(
         "pid=%d ppid=%d kept=%d closed=%d usr1=%d usr2=%d hup=%d "
@@ -329,6 +370,8 @@ int exec_swap_report(const char *arg)
         fcntl(EXEC_FD_CLOSED, F_GETFD) >= 0, usr1, usr2, hup, (unsigned) um,
         thread, cwd, arg, env ? env : "(none)");
     fflush(stdout);
+    if (traced)
+        exec_mark("new image reported, exiting");
     return 0;
 }
 
@@ -336,6 +379,7 @@ struct exec_run {
     pid_t pid;
     int status;
     int rfd;
+    bool traced; /* the with-creator case: say how far it got */
     char out[512];
 };
 
@@ -351,12 +395,15 @@ static int exec_start(const char *what, struct exec_run *r)
 
     memset(r, 0, sizeof *r);
     r->rfd = -1;
+    r->traced = !strcmp(what, "with-creator");
     if (pipe(p) != 0)
         return -1;
     (void) fcntl(p[0], F_SETFD, FD_CLOEXEC);
     (void) posix_spawn_file_actions_init(&fa);
     (void) posix_spawn_file_actions_adddup2(&fa, p[1], STDOUT_FILENO);
     (void) posix_spawn_file_actions_addclose(&fa, p[1]);
+    if (r->traced) /* before the spawn: the child's own marks follow it */
+        exec_mark("parent: spawning child");
     rc = posix_spawn(&r->pid, "/bin/syscall_testing", &fa, NULL, argv, NULL);
     (void) posix_spawn_file_actions_destroy(&fa);
     (void) close(p[1]);
@@ -374,7 +421,7 @@ static int exec_start(const char *what, struct exec_run *r)
 static int exec_finish(struct exec_run *r)
 {
     size_t n = 0;
-    ssize_t got;
+    ssize_t got = 1;
 
     while (n < sizeof r->out - 1 &&
            (got = read(r->rfd, r->out + n, sizeof r->out - 1 - n)) > 0)
@@ -382,8 +429,20 @@ static int exec_finish(struct exec_run *r)
     r->out[n] = '\0';
     (void) close(r->rfd);
     r->rfd = -1;
+    if (r->traced) {
+        if (got == 0)
+            exec_mark("parent: report pipe at EOF after %zu bytes, child %d",
+                      n, (int) r->pid);
+        else
+            exec_mark("parent: report pipe read ended after %zu bytes (%s), "
+                      "child %d",
+                      n, got < 0 ? "error" : "buffer full", (int) r->pid);
+        exec_mark("parent: waitpid entered, child %d", (int) r->pid);
+    }
     if (waitpid(r->pid, &r->status, 0) != r->pid)
         return -1;
+    if (r->traced)
+        exec_mark("parent: waitpid returned, status %#x", r->status);
     return 0;
 }
 
