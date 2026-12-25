@@ -7120,7 +7120,11 @@ What is kept, and for whom:
   only one that the address-space map still shows as it was made: a guard entry
   (flags exactly `MAP_STACK`, no backing) leading writable anonymous `MAP_STACK`
   entries. The same read-back runs when a stack is taken, so a range the process
-  unmapped or remapped since is dropped and a new stack is mapped. A reused
+  unmapped or remapped since is dropped and a new stack is mapped. A kept
+  stack's map entries also carry a mark (`EXTRA_FLAG_STACK_KEPT`) that a take
+  requires: a mapping the process makes over the range, with `MAP_FIXED` and
+  the very shape of the stack, has entries of its own without it, and is never
+  handed to a thread. A reused
   stack therefore has the guard it was made with, and the guard is never unmapped
   while the stack is kept.
 - At most `ROOT_STACK_CACHE_MAX` = 2 stacks per process, the first two to be

@@ -41,6 +41,9 @@
 #define SC_MAX 2
 #define SC_BURST (SC_MAX + 3)
 #define SC_MAPS 512
+#define SC_MARK 0x5ca1ab1e5ca1ab1eULL
+/* DEF_VIRTUAL_THREAD_STACKSIZE, the default stack the cache keeps */
+#define SC_STACK (512 * 1024)
 
 enum {
     SC_NO_MAPS = 10,
@@ -53,6 +56,7 @@ enum {
     SC_PURGE,
     SC_LIMIT,
     SC_THREAD,
+    SC_REMAP,
 };
 
 static procfs_mapinfo sc_maps[SC_MAPS];
@@ -352,6 +356,35 @@ int stack_cache_child(void)
                    p == MAP_FAILED ? "failed" : "ok", after - g0,
                    q == MAP_FAILED ? "failed" : "ok");
             return SC_PURGE;
+        }
+    }
+
+    /* A mapping the process makes over a kept stack, of the very shape the
+     * stack had, is the process's and never a thread's.
+     */
+    {
+        uintptr_t first = 0, next = 0;
+        volatile uint64_t *mine;
+
+        if (pthread_create(&t[0], NULL, sc_note, &first) ||
+            pthread_join(t[0], NULL))
+            return SC_THREAD;
+        mine = mmap((void *) first, SC_STACK,
+                    PROT_READ | PROT_WRITE,
+                    MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_STACK, -1, 0);
+        if (mine == MAP_FAILED)
+            return SC_REMAP;
+        *mine = SC_MARK;
+        if (pthread_create(&t[0], NULL, sc_note, &next) ||
+            pthread_join(t[0], NULL))
+            return SC_THREAD;
+        int kept = *mine == SC_MARK;
+
+        (void) munmap((void *) (first - __PAGESIZE),
+                      __PAGESIZE + SC_STACK);
+        if (next == first || !kept) {
+            printf("stack-cache: a thread ran on the process's own mapping\n");
+            return SC_REMAP;
         }
     }
 
