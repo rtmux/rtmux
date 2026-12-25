@@ -31,12 +31,13 @@ static int shm_name_ok(const char *path)
     return 1;
 }
 
+/* Close-on-exec, as POSIX has it. */
 int shm_open(const char *path, int oflag, mode_t mode)
 {
     if (!shm_name_ok(path))
         return -1;
-    return _connect_object(path, SHM_PREFIX, mode, oflag, _FTYPE_SHMEM, 0, 0,
-                           NULL);
+    return _connect_object(path, SHM_PREFIX, mode, oflag | O_CLOEXEC,
+                           _FTYPE_SHMEM, 0, 0, NULL);
 }
 
 int shm_unlink(const char *path)

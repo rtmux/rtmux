@@ -367,7 +367,9 @@ mqd_t mq_open(const char *name, int oflag, ...)
         attr = va_arg(ap, const struct mq_attr *);
         va_end(ap);
 
-        /* Create exclusively first so exactly one opener initializes it. */
+        /* Create exclusively first so exactly one opener initializes it. The
+         * queue is close-on-exec, as shm_open opens it so.
+         */
         fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, mode);
         if (fd != -1) {
             if (mq_init(fd, attr) == -1) {

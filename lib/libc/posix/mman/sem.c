@@ -102,8 +102,10 @@ sem_t *sem_open(const char *name, int oflag, ...)
         return SEM_FAILED;
     }
 
-    fd = _connect_object(name, SEM_PREFIX, mode, oflag | O_RDWR, _FTYPE_SEM,
-                         _IO_CONNECT_EXTRA_SEM, sizeof(initial), &initial);
+    /* Close-on-exec: POSIX closes a named semaphore at exec. */
+    fd = _connect_object(name, SEM_PREFIX, mode, oflag | O_RDWR | O_CLOEXEC,
+                         _FTYPE_SEM, _IO_CONNECT_EXTRA_SEM, sizeof(initial),
+                         &initial);
     if (fd == -1) {
         free(sem);
         return SEM_FAILED;
