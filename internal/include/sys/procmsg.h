@@ -518,7 +518,9 @@ struct _proc_syschan {
 };
 
 struct _proc_syschan_reply {
-    uint32_t zero; /* EOK on success */
+    uint32_t zero;  /* EOK on success */
+    int32_t sender; /* the last sender of a signal in sigs */
+    uint64_t sigs;  /* signals kept until now: signal n at bit n */
 };
 
 typedef union {

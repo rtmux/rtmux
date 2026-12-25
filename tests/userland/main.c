@@ -2669,6 +2669,10 @@ struct mode {
 
 /* Child fixtures dispatched before main() records the initial environment. */
 static const struct mode early_modes[] = {
+    /* Early, so that each image execs before it sends any message, and so
+     * before its system thread has had a chance to receive.
+     */
+    CHILD1("--xsig-loop", exec_signal_loop),
     CHILD0("--loader-fd-baseline", loader_fd_baseline),
     CHILD0("--timer-overdue", timer_overdue),
     CHILD1("--loader-fd-baseline-probe", loader_fd_baseline_probe),
@@ -2893,7 +2897,6 @@ static const struct mode modes[] = {
     CHILD1("--path-max-exec", path_max_exec_child),
     CHILD1("--xsig-child", exec_signal_child),
     CHILD1("--xsig-chain", exec_signal_chain),
-    CHILD1("--xsig-loop", exec_signal_loop),
     CHILD1("--exec-chain", exec_swap_chain),
     CHILD1("--exec-report", exec_swap_report),
     CHILD0("--pgrp-exec-hold", pgrp_exec_hold),
