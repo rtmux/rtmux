@@ -210,6 +210,12 @@ so nested unlocks cannot enable interrupts before the handoff completes.
 Page-table reclamation returns each page to its original allocator after an
 inner-shareable TLB invalidation has completed.
 
+The architectural timer uses the counter frequency reported by
+`CNTFRQ_EL0`. As on RV64, the clock converts ticks to nanoseconds with
+the shared timebase helpers and rounds deadlines up to whole ticks.
+`timer_rate` reports the rounded resolution, so a fractional tick period
+does not accumulate a rounding error on every tick.
+
 The dynamic loader uses integer address arithmetic for objects with zero
 relocation bias. The shared serial receive ring publishes bytes and consumed
 slots with release/acquire ordering between the IST and dispatch thread.

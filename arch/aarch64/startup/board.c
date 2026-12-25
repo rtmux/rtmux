@@ -113,6 +113,8 @@ void init_asinfo(unsigned mem)
 void init_clocks(void)
 {
     __asm__ volatile("mrs %0,cntfrq_el0" : "=r"(kopt.timebase_freq));
+    if (!kopt.timebase_freq)
+        crash("CNTFRQ_EL0 is zero\n");
 }
 void read_rtc_boot_time(void) {}
 void print_syspage(void) {}
@@ -146,9 +148,16 @@ void init_qtime(void)
 {
     set_syspage_section(&lsp.qtime, sizeof(struct qtime_entry));
     systime_t *q = lsp.qtime.p;
+    struct timebase tb;
+
     memset(q, 0, sizeof(*q));
     q->cycles_per_sec = kopt.timebase_freq;
-    q->timer_rate = 1000000000UL / kopt.timebase_freq;
+    timebase_init(&tb, q->cycles_per_sec);
+    q->ns_mult = tb.ns_mult;
+    q->ns_pre = tb.ns_pre;
+    q->cyc_mult = tb.cyc_mult;
+    q->cyc_pre = tb.cyc_pre;
+    q->timer_rate = tb.res_ns;
     q->timer_scale = -9;
     q->intr = ARM64_TIMER_IRQ;
     q->epoch = 1970;
