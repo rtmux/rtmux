@@ -81,6 +81,20 @@ root:x:0:
 rtmuxuser:x:1000:
 EOF
 
+# The commands that cannot run as they are, for the exec status cases of
+# tests/userland/sh-posix/gaps.sh: noexec is not executable (0644 below, as a+rX
+# leaves a file nobody may execute), noshebang is a script with no #!, and
+# badelf is a binary the loader refuses (sh-posix test.sh); bin/noexec is an
+# executable of the same name later in a search.
+mkdir -p "$root/share/sh-exec/bin"
+printf '%s\n' 'echo found' > "$root/share/sh-exec/bin/noexec"
+printf '%s\n' 'echo noexec ran' > "$root/share/sh-exec/noexec"
+printf '%s\n' 'echo ok "$@"' > "$root/share/sh-exec/noshebang"
+chmod 0644 "$root/share/sh-exec/noexec"
+printf '\177ELF\002\001\000echo ran\n' > "$root/share/sh-exec/badelf"
+chmod 0755 "$root/share/sh-exec/noshebang" "$root/share/sh-exec/badelf" \
+    "$root/share/sh-exec/bin/noexec"
+
 # Last, so that an -a file wins over a built-in one.
 OPTIND=1
 while getopts s:a: opt; do

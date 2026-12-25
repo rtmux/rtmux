@@ -426,6 +426,126 @@ for invalid in 'echo before; fi' 'echo before; ; true' 'if true; then fi'; do
     ck malformed-compound "rc=2" "$out"
 done
 
+# How a command that cannot run ends: 127 when it is not found, 126 when it is
+# found and cannot be executed, and a file without #! runs as a shell script.
+# The guest's /usr image holds the files (scripts/mkusr.sh); elsewhere they are
+# made here. noexec is mode 0644, noshebang is 0755 and starts with no #!, and
+# bin/noexec is an executable of the same name later in a search.
+X=/usr/share/sh-exec
+if test -e "$X/noshebang"; then
+    :
+else
+    X=$P-x
+    mkdir "$X" "$X/bin"
+    printf '%s\n' 'echo noexec ran' > "$X/noexec"
+    printf '%s\n' 'echo found' > "$X/bin/noexec"
+    chmod 0755 "$X/bin/noexec"
+    printf '%s\n' 'echo ok "$@"' > "$X/noshebang"
+    chmod 0644 "$X/noexec"
+    chmod 0755 "$X/noshebang"
+fi
+out=$($SH -c 'gaps-no-such-command' 2>/dev/null; echo "rc=$?")
+ck exec-status-not-found "rc=127" "$out"
+
+# 126 for a file found in the search that cannot be executed, as POSIX gives,
+# and as dash 0.5.10 and 0.5.12 do. Ubuntu's dash 0.5.12 passes over such a file
+# in the search and answers 127, so only dash is let off with that.
+noexec_want() {
+    case $SH:$1 in
+    dash:rc=127 | */dash:rc=127) echo rc=127 ;;
+    *) echo rc=126 ;;
+    esac
+}
+out=$(PATH=$X:$PATH $SH -c 'noexec' 2>/dev/null; echo "rc=$?")
+ck exec-status-not-executable "$(noexec_want "$out")" "$out"
+out=$($SH -c "$X/noexec" 2>/dev/null; echo "rc=$?")
+ck exec-status-not-executable-path "rc=126" "$out"
+out=$(PATH=$X:$PATH $SH -c 'noshebang a b' 2>/dev/null; echo "rc=$?")
+ck exec-script-without-hashbang "$(printf 'ok a b\nrc=0')" "$out"
+out=$($SH -c "$X/noshebang c" 2>/dev/null; echo "rc=$?")
+ck exec-script-without-hashbang-path "$(printf 'ok c\nrc=0')" "$out"
+out=$(PATH=$X:$PATH $SH -c 'exec noshebang d' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-script-without-hashbang "$(printf 'ok d\nrc=0')" "$out"
+out=$(PATH=$X:$PATH $SH -c 'exec noexec; echo after' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-not-executable "rc=126" "$out"
+out=$($SH -c 'exec gaps-no-such-command; echo after' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-not-found "rc=127" "$out"
+out=$(PATH=$X:$PATH $SH -c 'noshebang -c "echo option"' 2>/dev/null; echo "rc=$?")
+ck exec-script-dash-argument "$(printf 'ok -c echo option\nrc=0')" "$out"
+out=$($SH -c "unset PATH; PATH=$X; noexec" 2>/dev/null; echo "rc=$?")
+ck exec-status-shell-path "$(noexec_want "$out")" "$out"
+out=$($SH -c "X=y : < $X/missing & wait; echo after" 2>/dev/null; echo "rc=$?")
+ck special-builtin-redirect-error-background "$(printf 'after\nrc=0')" "$out"
+out=$($SH -c "exec true < $X/missing | true; echo after" 2>/dev/null; echo "rc=$?")
+ck exec-builtin-redirect-error-pipeline "$(printf 'after\nrc=0')" "$out"
+out=$($SH -c 'true | exec gaps-no-such-command; echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-pipeline-last "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c "true | : < $X/missing; echo \"after \$?\"" 2>/dev/null; echo "rc=$?")
+ck special-builtin-redirect-error-pipeline-last "$(printf 'after 2\nrc=0')" "$out"
+long=/$(printf '%0300d' 0)
+out=$($SH -c "PATH=$X:$long:$X/bin; noexec" 2>/dev/null; echo "rc=$?")
+ck exec-search-past-long-entry "$(printf 'found\nrc=0')" "$out"
+out=$($SH -c "PATH=$long:$X/bin; gaps-no-such-command" 2>/dev/null; echo "rc=$?")
+ck exec-search-long-entry-not-found "rc=127" "$out"
+out=$($SH -c '{ :; } | exec gaps-no-such-command; echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-compound-pipeline-last "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c 'true | command exec gaps-no-such-command; echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck command-exec-pipeline-last "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c 'true | command export GAPS_PIPE=leaked; echo "[$GAPS_PIPE]"')
+ck command-export-pipeline-last "[]" "$out"
+out=$($SH -c 'f() { true | return 3; echo "in f $?"; }; f')
+ck return-pipeline-last "in f 3" "$out"
+out=$($SH -c 'cat <<EOF | exec gaps-no-such-command
+x
+EOF
+echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-heredoc-pipeline-last "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c 'true | { exec gaps-no-such-command; }; echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-group-pipeline-last "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c 'true | { exec gaps-no-such-command; echo inside; }; echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-group-pipeline-last-ends-stage "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c "true | { : < $X/missing; echo inside; }; echo \"after \$?\"" 2>/dev/null; echo "rc=$?")
+ck special-builtin-redirect-error-group-pipeline-last "$(printf 'after 2\nrc=0')" "$out"
+out=$($SH -c 'f() { exec gaps-no-such-command; }; true | f; echo "after $?"' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-function-pipeline-last "$(printf 'after 127\nrc=0')" "$out"
+out=$($SH -c 'for i in 1 2; do true | break; echo "$i"; done')
+ck break-pipeline-last "$(printf '1\n2')" "$out"
+out=$($SH -c "command exec true < $X/missing; echo \"after \$?\"" 2>/dev/null; echo "rc=$?")
+ck command-exec-redirect-error "$(printf 'after 2\nrc=0')" "$out"
+out=$($SH -c 'exec gaps-no-such-command 2>/dev/null; echo after' 2>&1; echo "rc=$?")
+ck exec-builtin-diagnostic-redirected "rc=127" "$out"
+out=$($SH -c 'set -e; true | { exec gaps-no-such-command; }; echo after' 2>/dev/null; echo "rc=$?")
+ck errexit-group-pipeline-last "rc=127" "$out"
+out=$($SH -c 'set -e; true | { false; } || echo handled; echo after' 2>/dev/null; echo "rc=$?")
+ck errexit-group-pipeline-last-handled "$(printf 'handled\nafter\nrc=0')" "$out"
+out=$($SH -c 'f() { set -e; false; echo inner; }; true | f || echo handled; echo after')
+ck errexit-suppressed-function-pipeline-last "$(printf 'inner\nafter')" "$out"
+out=$($SH -c 'true | { set -e; false; echo inner; } || echo handled; echo after')
+ck errexit-suppressed-group-pipeline-last "$(printf 'inner\nafter')" "$out"
+out=$($SH -c 'if x=$(set -e; false; echo wrong); then echo "success $x"; else echo "failed $?"; fi')
+ck errexit-substitution-in-condition "failed 1" "$out"
+out=$($SH -c 'f() { set -e; false; echo wrong; }; if f & wait $!; then echo success; else echo "failed $?"; fi')
+ck errexit-background-in-condition "failed 1" "$out"
+out=$($SH -c 'true | { cat <<EOF; }
+hello
+EOF
+')
+ck heredoc-group-pipeline-last hello "$out"
+out=$($SH -c '""' 2>/dev/null; echo "rc=$?")
+ck exec-status-empty-name "rc=127" "$out"
+out=$($SH -c 'if exec gaps-no-such-command; then :; fi; echo after' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-in-condition "rc=127" "$out"
+out=$($SH -c 'while exec gaps-no-such-command; do :; done; echo after' 2>/dev/null; echo "rc=$?")
+ck exec-builtin-in-loop-condition "rc=127" "$out"
+out=$($SH -c "exec true < $X/missing; echo after" 2>/dev/null; echo "rc=$?")
+ck exec-builtin-redirect-error "rc=2" "$out"
+out=$($SH -c ": < $X/missing; echo after" 2>/dev/null; echo "rc=$?")
+ck special-builtin-redirect-error "rc=2" "$out"
+if test "$X" = "$P-x"; then
+    rmf "$X/noexec" "$X/noshebang" "$X/bin/noexec"
+    rmdir "$X/bin" "$X"
+fi
+
 echo "  $n gap cases"
 if test -z "$bad"; then
     echo "gaps: PASS"

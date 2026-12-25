@@ -801,6 +801,13 @@ test "$tail" != "$out" && test "${tail#*after}" != "$tail" &&
     test "${head#*after}" = "$head" && echo "  ok trap-read-interrupt" ||
     res="${res}trap-read-interrupt "
 
+# --- a binary the loader refuses is not run as a script ------------------------
+# badelf (scripts/mkusr.sh) is executable and fails ENOEXEC, as a script with
+# no #! does, but its first line holds a NUL: like bash, the shell reports 126
+# rather than feed it to the parser.
+out=$(/usr/share/sh-exec/badelf 2>/dev/null; echo "rc=$?")
+test "$out" = "rc=126" && echo "  ok exec-binary-not-script" ||
+    res="${res}exec-binary-not-script "
 # --- the quote and substitution scanner, against a reference shell ------------
 # 260 cases: each line goes through eval here, and its fields must be the ones
 # dash made of it (tests/host/gen-sh-quote-cases.py)
