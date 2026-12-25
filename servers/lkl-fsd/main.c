@@ -690,9 +690,17 @@ static int lklfs_rename(ioserv_context_t *ctp,
     return lkl_errno(ret);
 }
 
+/* Whether a seek of a directory is a rewind, the one that moves it. */
+static bool dir_rewind(const io_lseek_t *msg)
+{
+    return msg->i.whence == SEEK_SET && msg->i.offset == 0;
+}
+
 /* Unlink, rename, readlink, lstat and the stat of an open file wait for the
  * request in flight, as a close does, instead of failing with EAGAIN: a caller
  * does not expect that of them, and could be left with half of a replacement.
+ * So does the rewind of a directory: rewinddir returns nothing, so a refused
+ * one would leave the stream where it was without a word.
  */
 static int lklfs_admission_lock(ioserv_context_t *ctp,
                                 void *msg,
@@ -703,7 +711,10 @@ static int lklfs_admission_lock(ioserv_context_t *ctp,
      */
     const void *part = (const char *) ctp->msg + ctp->offset;
 
-    if (*(const uint16_t *) part == _IO_STAT)
+    uint16_t type = *(const uint16_t *) part;
+
+    if (type == _IO_STAT || (type == _IO_LSEEK && ocb && ocb->is_dir &&
+                             dir_rewind((const io_lseek_t *) part)))
         return rtmux_lkl_admission_wait(ctp, msg, ocb);
     return rtmux_lkl_admission_lock(ctp, msg, ocb);
 }
@@ -1241,6 +1252,31 @@ static int lklfs_lseek(ioserv_context_t *ctp,
         if (msg->i.combine_len & _IO_COMBINE_FLAG)
             return EOK;
         msg->o = (uint64_t) ocb->pos;
+        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
+    }
+
+    /* A directory is read through getdents64 at the LKL descriptor's own
+     * offset, a piece at a time into dirbuf, so ocb->pos means nothing for it.
+     * A rewind (rewinddir) sends the descriptor back to the first entry and
+     * drops the buffered piece; a query (SEEK_CUR by 0, as ftell makes) moves
+     * nothing. Both answer 0, as readdir keeps no byte position. Any other seek
+     * is EINVAL until seekdir has offsets to seek to.
+     */
+    if (ocb->is_dir) {
+        if (msg->i.offset != 0 ||
+            (msg->i.whence != SEEK_SET && msg->i.whence != SEEK_CUR))
+            return EINVAL;
+        if (msg->i.whence == SEEK_SET) {
+            long long ret = lkl_sys_lseek((unsigned int) ocb->fd, 0, SEEK_SET);
+
+            if (ret < 0)
+                return lkl_errno((long) ret);
+            ocb->dirbuf_pos = 0;
+            ocb->dirbuf_len = 0;
+        }
+        if (msg->i.combine_len & _IO_COMBINE_FLAG)
+            return EOK;
+        msg->o = 0;
         return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
     }
 
