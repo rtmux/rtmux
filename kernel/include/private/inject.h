@@ -832,6 +832,20 @@ enum {
  */
 #define INJECT_OP_STALL_XFER_STORE 264
 
+/* STALL_PI_WALK_OWNER(pid, ms): the next priority walk a contended PI lock by
+ * pid starts holds once it has read a turnstile's owner, before it reads what
+ * that owner waits on, until the site is released or ms milliseconds pass. No
+ * spinlock is held there.
+ */
+#define INJECT_OP_STALL_PI_WALK_OWNER 265
+
+/* STALL_PI_CYCLE_CONFIRM(pid, ms): the next priority walk a contended PI lock
+ * by pid starts that reads a cycle of mutexes back to its waiter holds before
+ * it checks the cycle again, until the site is released or ms milliseconds
+ * pass. No spinlock is held there.
+ */
+#define INJECT_OP_STALL_PI_CYCLE_CONFIRM 266
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -907,6 +921,8 @@ enum inject_site {
     STALL_REMOTE_FORWARD,
     STALL_PAGE_REFRESH,
     STALL_XFER_STORE,
+    STALL_PI_WALK_OWNER,
+    STALL_PI_CYCLE_CONFIRM,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

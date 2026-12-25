@@ -16373,6 +16373,7 @@ void test_vfs(void)
     test_select_error_sets();
     test_posix_at_fd_relative();
     test_posix_pipe_access_mode();
+    test_pipe_list_churn();
     test_posix_lstat();
     test_posix_rewinddir();
     test_posix_readdir_r();

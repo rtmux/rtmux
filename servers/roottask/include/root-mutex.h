@@ -9,24 +9,15 @@
 #include <stdint.h>
 #include <time.h>
 
-/* A contended PI mutex can fail where a plain one would block: EAGAIN when the
- * kernel has no turnstile to give, EDEADLK when its priority walk meets a
- * cycle, which can be one already gone (the walk reads each owner and wait in
- * turn, unlocked). Sleep so a lower-priority owner can run and release it.
- * Callers may only proceed with ownership: a re-lock by the owner, or any other
- * error, traps. Roottask's mutexes are private, so the owner word's tid is
- * enough.
+/* As libc's __libc_pi_lock: a contended PI mutex can fail with EAGAIN where a
+ * plain one would block, when the kernel has no turnstile to give, so sleep,
+ * letting a lower-priority owner run and release it, and try again. Callers may
+ * only proceed with ownership, so any other error traps, EDEADLK included: a
+ * re-lock, or a cycle of PI mutexes the kernel saw hold at once. The timed proc
+ * mux lock is not a PI mutex, so its timeout cannot be what ends such a cycle.
  */
-static inline bool root_mutex_lock_again(int err, const pthread_mutex_t *mutex)
+static inline bool root_mutex_lock_again(int err)
 {
-#ifdef RTMUX_SYNC_OWNER_PID_SHIFT
-    const unsigned long tid_mask = (1UL << RTMUX_SYNC_OWNER_PID_SHIFT) - 1;
-
-    if (err == EDEADLK)
-        return (mutex->owner & tid_mask) != (unsigned long) pthread_self();
-#else
-    (void) mutex; /* host tests: a plain lock */
-#endif
     return err == EAGAIN;
 }
 
@@ -34,7 +25,7 @@ static inline void root_mutex_lock(pthread_mutex_t *mutex)
 {
     int err;
 
-    while (root_mutex_lock_again(err = pthread_mutex_lock(mutex), mutex)) {
+    while (root_mutex_lock_again(err = pthread_mutex_lock(mutex))) {
         struct timespec delay = {.tv_nsec = 1000000};
         nanosleep(&delay, NULL);
     }

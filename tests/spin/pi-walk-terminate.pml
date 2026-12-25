@@ -9,9 +9,10 @@
  *
  * Models sync_pi_propagate (kernel/sync/wait.c:537): the walk follows
  * waiter -> blocked_on_turnstile -> owner -> blocked_on_turnstile, recording a
- * visited stamp and stopping at depth SYNC_PI_MAX_DEPTH or on a revisit,
- * returning EDEADLK.  Over any chain shape -- acyclic, over-deep, or cyclic --
- * the walk must terminate (reach an unblocked owner => EOK, else EDEADLK).
+ * visited stamp and stopping at depth SYNC_PI_MAX_DEPTH or on a revisit (the
+ * waiter then stays queued; only a mutex-only cycle confirmed under the PI
+ * lock fails it with EDEADLK).  Over any chain shape -- acyclic, over-deep, or
+ * cyclic -- the walk must terminate (reach an unblocked owner, else stop).
  *
  * NODES is the number of chain nodes and CAP the depth cap; NODES > CAP so an
  * over-deep ACYCLIC chain (which hits the cap) is distinct from a cycle (which
@@ -30,7 +31,7 @@
 byte blocked_on[NODES]; /* blocked_on[i] = turnstile node i's owner is blocked
                          * on, or NODES to mean the owner is not blocked */
 bool walk_done = false;
-byte result; /* 0 = EOK (reached an unblocked owner), 1 = EDEADLK */
+byte result; /* 0 = reached an unblocked owner, 1 = stopped at a cycle or the cap */
 
 active proctype walk() {
     byte i = 0;
@@ -55,11 +56,11 @@ active proctype walk() {
 #ifndef NO_GUARD
         if
         :: depth == CAP -> /* checked first, as at wait.c:551 */
-            result = 1; walk_done = true; break /* depth cap: EDEADLK */
+            result = 1; walk_done = true; break /* depth cap: stop */
         :: depth != CAP ->
             if
             :: visited[cur] ->
-                result = 1; walk_done = true; break /* revisit: EDEADLK */
+                result = 1; walk_done = true; break /* revisit: stop */
             :: else ->
                 visited[cur] = true;
                 depth = depth + 1;

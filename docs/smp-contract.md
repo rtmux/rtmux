@@ -637,7 +637,7 @@ scope).
 A second Z3 model (`make check-srr-pi-smt`, `tests/smt/srr-pi-safety.smt2`)
 covers the N-hart SRR + bounded-PI safety invariants: no priority leak (deboost
 returns to base), a boost never lowers the owner below its waiter, the PI walk
-is bounded (a cycle or over-deep chain returns `EDEADLK`), no thread runs on two
+is bounded (a cycle or over-deep chain stops it), no thread runs on two
 harts, and no transition acts on a stale (recycled) receiver.  Each invariant
 maps to its concrete function, linearization point, and covering `rt-check` /
 `CONFIG_LOCK_DEBUG` probe in the section 13 refinement table in
@@ -663,7 +663,7 @@ liveness the SMT and litmus models cannot: `ipc-rendezvous.pml` proves the SRR
 rendezvous makes progress (a sender and receiver never both block forever with a
 partner available, because of the under-lock re-probe), and `pi-walk-terminate.pml`
 proves the PI boost walk terminates over any wait-chain shape (`EOK` at an
-unblocked owner, else `EDEADLK`).  Each has a committed non-vacuity witness: with
+unblocked owner, else a stop at the cycle or the cap).  Each has a committed non-vacuity witness: with
 the guard removed (`-DNO_REPROBE` / `-DNO_GUARD`) the property is violated, so it
 is falsifiable, not vacuously true.
 

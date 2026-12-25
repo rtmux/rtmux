@@ -1982,6 +1982,21 @@ void inject_xfer_store_window(const process_t *dprp)
                                  inject_refresh_poll, NULL);
 }
 
+/* A contended lock's priority walk, a turnstile's owner read and pinned, before
+ * it checks that the turnstile still names that owner and reads what the owner
+ * waits on; no spinlock held.
+ */
+INJECT_THP_HOOK(inject_pi_walk_owner_window,
+                STALL_PI_WALK_OWNER,
+                const thread_t)
+
+/* A contended lock's priority walk that read a cycle of mutexes back to its
+ * waiter, before it checks the cycle again; no spinlock held.
+ */
+INJECT_THP_HOOK(inject_pi_cycle_confirm_window,
+                STALL_PI_CYCLE_CONFIRM,
+                const thread_t)
+
 /* thread_create: new thread published, not yet counted active. */
 INJECT_PRP_HOOK(inject_thread_create_published,
                 STALL_THREAD_CREATE,
@@ -3373,6 +3388,8 @@ static const uint8_t arm_op[] = {
     [INJECT_OP_STALL_REMOTE_FORWARD] = STALL_REMOTE_FORWARD + 1,
     [INJECT_OP_STALL_PAGE_REFRESH] = STALL_PAGE_REFRESH + 1,
     [INJECT_OP_STALL_XFER_STORE] = STALL_XFER_STORE + 1,
+    [INJECT_OP_STALL_PI_WALK_OWNER] = STALL_PI_WALK_OWNER + 1,
+    [INJECT_OP_STALL_PI_CYCLE_CONFIRM] = STALL_PI_CYCLE_CONFIRM + 1,
     [INJECT_OP_STALL_KEYDATA] = STALL_KEYDATA + 1,
     [INJECT_OP_STALL_IMTO_BOUNCE] = STALL_IMTO_BOUNCE + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_BLOCK_RECHECK] = STALL_BLOCK_RECHECK + 1 + ARM_OP_TID,

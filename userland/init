@@ -419,9 +419,13 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --cow-privatize-failure
     # A waiter that must lend its priority but is not yet queued still counts
     # when the owner hands the mutex on, and a contended lock that cannot get a
-    # turnstile takes back the WAITING bit it published.
+    # turnstile takes back the WAITING bit it published. A priority walk that
+    # reads an owner that has since released the mutex, or a cycle of mutexes
+    # gone by the time it checks it again, still takes the lock.
     stage suite --mutex-handoff-loan
     stage suite --mutex-waiting-withdrawn
+    stage suite --pi-stale-cycle
+    stage suite --pi-gone-cycle
     # setpgid and tcsetsid(-1) racing a reap and a rebind, each held open at the
     # point where it has checked and not yet changed. The case spawns children
     # that wait on pipes, and binds a terminal the init session does not own.

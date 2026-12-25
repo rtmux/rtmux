@@ -80,16 +80,16 @@
 ; Invariant 3: bounded PI-walk termination.  The walk records each turnstile in
 ; a visited stamp and stops on a revisit (prio_chain_walk), at depth 16
 ; (SYNC_PI_MAX_DEPTH), or when the owner is the original waiter.  So a
-; cyclic or over-deep wait chain terminates with EDEADLK instead of spinning
-; unbounded under the chain lock (unbounded propagation there is a realtime
-; bug).  result: 0 = EOK (reached an unblocked owner), 1 = EDEADLK.
+; cyclic or over-deep wait chain stops the walk instead of spinning unbounded
+; under the chain lock (unbounded propagation there is a realtime bug).
+; result: 0 = no revisit or cap was observed, 1 = stopped at a revisit or the cap.
 (push 1)
 (declare-const revisit Bool) ; a turnstile repeated within the walk
 (declare-const cap_hit Bool) ; depth reached 16 without resolving
 (declare-const result (_ BitVec 2))
 (assert (= result (ite (or revisit cap_hit) #b01 #b00)))
 (assert revisit) ; a cyclic wait chain
-(check-sat) ; sanity: sat (EDEADLK on a cycle is reachable)
+(check-sat) ; sanity: sat (a stop on a cycle is reachable)
 (pop 1)
 
 (push 1)
@@ -98,7 +98,7 @@
 (declare-const result (_ BitVec 2))
 (assert (= result (ite (or revisit cap_hit) #b01 #b00)))
 (assert (or revisit cap_hit))  ; a cycle or an over-deep chain
-(assert (not (= result #b01))) ; negation: it did NOT return EDEADLK
+(assert (not (= result #b01))) ; negation: it did NOT stop
 (check-sat) ; unsat
 (pop 1)
 
