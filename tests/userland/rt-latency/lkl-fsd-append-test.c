@@ -57,7 +57,8 @@ static void native_hdr(struct _io_native_hdr *hdr, uint16_t subtype, size_t len)
 /* A native WRITE of n bytes at offset; replies with the count. */
 static int native_write(int fd, uint64_t offset, const void *data, uint32_t n)
 {
-    unsigned char buf[sizeof(struct _io_native_write) + 64];
+    _Alignas(struct _io_native_write) unsigned char
+        buf[sizeof(struct _io_native_write) + 64];
     struct _io_native_write *wr = (struct _io_native_write *) (void *) buf;
     size_t total = sizeof(*wr) + n;
 
