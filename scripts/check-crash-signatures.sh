@@ -104,9 +104,11 @@ fi
 
 # A hang inside a suite's sub-cases names the case after the suite.
 printf 'START vfs\nSTART exec-case true\nTIME exec-case true 4 ms\n' >"$log"
-printf 'START exec-case with-creator\n' >>"$log"
+printf 'START exec-case with-creator\nMARK exec-case with-creator pid=7 a\n' >>"$log"
+printf 'MARK exec-case with-creator pid=7 execve entered\n' >>"$log"
 report="$(case_progress_report "$log" 300)"
 for want in '  last START  vfs (log line 1)' '  last START  exec-case with-creator (log line 4)' \
+            '  last MARK   exec-case with-creator pid=7 execve entered (log line 6)' \
             '  last TIME   exec-case true 4 ms (log line 3)'; do
     if ! grep -qxF -- "$want" <<<"$report"; then
         echo "check-crash-signatures: case report lacks: $want" >&2
@@ -115,8 +117,15 @@ for want in '  last START  vfs (log line 1)' '  last START  exec-case with-creat
     fi
 done
 printf 'START vfs\nSTART exec-case true\nTIME exec-case true 4 ms\n' >"$log"
-if grep -q 'last START  exec-case' <<<"$(case_progress_report "$log" 5)"; then
+printf 'MARK exec-case true pid=7 late\n' >>"$log"
+if grep -q 'last START  exec-case\|last MARK' <<<"$(case_progress_report "$log" 5)"; then
     echo "check-crash-signatures: progress report names a finished case" >&2
+    fail=1
+fi
+# A line of another case is not the open case's progress.
+printf 'START exec-case chain\nMARK exec-case with-creator pid=7 stale\n' >>"$log"
+if grep -q 'last MARK' <<<"$(case_progress_report "$log" 5)"; then
+    echo "check-crash-signatures: progress report names another case's mark" >&2
     fail=1
 fi
 
