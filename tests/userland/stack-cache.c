@@ -371,6 +371,23 @@ int stack_cache_exit_child(void)
     return 0;
 }
 
+/* pa.free_bytes once it is back within bound of base, or as it is at the end of
+ * ms. waitpid reaps a child once its exit status is published, which is before
+ * roottask has unmapped its address space, so the last child's memory may still
+ * be held when the wait returns.
+ */
+static long sc_free_settled(long base, long bound, unsigned ms)
+{
+    uint64_t end = test_mono_ns() + (uint64_t) ms * 1000000ULL;
+    long now = kstats_value("pa.free_bytes");
+
+    while (now > 0 && base - now >= bound && test_mono_ns() < end) {
+        sleep_ms(20);
+        now = kstats_value("pa.free_bytes");
+    }
+    return now;
+}
+
 static int sc_run(const char *flag)
 {
     char *argv[] = {"syscall_testing", (char *) flag, NULL};
@@ -402,8 +419,9 @@ void test_stack_cache(void)
     }
 
     /* The two stacks a child leaves kept go with its address space: eight
-     * children would hold eight megabytes if they did not. Exited processes
-     * give back some of their other memory late and other servers take memory
+     * children would hold eight megabytes if they did not. A child is reaped
+     * before roottask has unmapped it, so the check gives the last ones up to
+     * five seconds to give their memory back; other servers take memory
      * meanwhile, so the bound is half that.
      */
     (void) sc_run("--stack-cache-exit-child");
@@ -411,7 +429,7 @@ void test_stack_cache(void)
     free0 = kstats_value("pa.free_bytes");
     for (int i = 0; i < CHILDREN; i++)
         bad += sc_run("--stack-cache-exit-child") != 0;
-    free1 = kstats_value("pa.free_bytes");
+    free1 = sc_free_settled(free0, 4 * 1024 * 1024, 5000);
     printf("stack-cache: pa.free_bytes %ld -> %ld over %d children\n", free0,
            free1, CHILDREN);
     check(bad == 0, "stack cache exit children run", "a child failed");
