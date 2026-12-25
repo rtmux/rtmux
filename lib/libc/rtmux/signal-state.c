@@ -36,6 +36,7 @@
 #include "signal-state.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <unistd.h>
 #include <string.h>
@@ -117,6 +118,9 @@ static struct {
      */
     int stopped;
     int stop_req; /* a default stop picked by drain() on the system thread */
+    int carrying; /* __libc_signal_carried is draining, before the system
+                   * thread exists: a stop is left in stop_req for it
+                   */
     unsigned tty_hold;
     pthread_t sys_tid; /* the system thread, once it runs */
 
@@ -488,6 +492,22 @@ static void drain(void);
  * receive, and what was held is delivered.
  */
 
+/* Carry out a default stop drain() left in stop_req. System thread, with the
+ * lock held, which the stop keeps until SIGCONT.
+ *
+ * Returns whether it stopped.
+ */
+static int take_stop_req_locked(void)
+{
+    int sig = state.stop_req;
+
+    if (!sig)
+        return 0;
+    state.stop_req = 0;
+    jobctl_stop_locked(sig);
+    return 1;
+}
+
 /* The system thread calls this before every receive on the system channel. */
 void __libc_signal_recv_enter(void)
 {
@@ -498,6 +518,13 @@ void __libc_signal_recv_enter(void)
         return;
     pthread_mutex_lock(&state.lock);
     state.sys_tid = pthread_self();
+
+    /* A stop the image was started with (__libc_signal_carried): carried out
+     * before anything newer is received, as it was sent first. The lock is kept
+     * until SIGCONT, as for any stop.
+     */
+    if (take_stop_req_locked())
+        return;
     if (state.exec_hold) {
         state.sys_parked = 1;
         while (state.exec_hold)
@@ -678,7 +705,7 @@ static int deliver_one(int signo)
              */
             if (getpid() == ROOTTASK_PID)
                 return 0;
-            if (pthread_self() == state.sys_tid) {
+            if (pthread_self() == state.sys_tid || state.carrying) {
                 state.stop_req = signo;
             } else {
                 pthread_mutex_unlock(&state.lock);
@@ -843,14 +870,68 @@ void __libc_signal_notification_recv(int signo, pid_t sender)
     sigset_set(&state.pending, signo);
     state.pending_pid[signo] = sender;
     drain();
-    if (state.stop_req) {
-        int sig = state.stop_req;
-
-        state.stop_req = 0;
-        jobctl_stop_locked(sig); /* keeps the lock until SIGCONT */
+    if (take_stop_req_locked())
         return;
-    }
     pthread_mutex_unlock(&state.lock);
+}
+
+/* The signals sent to this image before it had a system channel, among them
+ * those an exec carried from the image before (see proc_syschan). They arrive
+ * in the registration's reply, before main, rather than on the channel, where
+ * one could still be queued when a main that execs at once asks for its exec,
+ * to be carried to the next image again. Called before the system thread is
+ * created, so that none of them is taken after a newer one it receives. No
+ * handler is installed yet, so each is left pending if blocked, or acted on at
+ * its disposition here as raise() does: ignored, or ended on. A stop is left in
+ * stop_req, for the system thread to carry out before its first receive
+ * (__libc_signal_recv_enter), ahead of any SIGCONT sent since.
+ */
+void __libc_signal_carried(uint64_t sigs, pid_t sender)
+{
+    if (!sigs)
+        return;
+
+    /* A stop and a SIGCONT both here came in one set whose order is not known
+     * (roottask discards the older of the two whenever it knows which). SIGCONT
+     * wins: delivered in turn, the stop would stop the process and the SIGCONT
+     * would find nothing to continue, leaving it stopped for good.
+     */
+    if (sigs & (1ULL << SIGCONT))
+        sigs &= ~((1ULL << SIGSTOP) | (1ULL << SIGTSTP) | (1ULL << SIGTTIN) |
+                  (1ULL << SIGTTOU));
+    pthread_mutex_lock(&state.lock);
+    for (int signo = 1; signo < NSIG; signo++) {
+        if (!(sigs & (1ULL << signo)))
+            continue;
+        sigset_set(&state.pending, signo);
+        state.pending_pid[signo] = sender;
+    }
+    state.carrying = 1;
+    drain();
+    state.carrying = 0;
+    pthread_mutex_unlock(&state.lock);
+}
+
+/* Wait until a stop __libc_signal_carried left has taken effect, now that the
+ * system thread was created (started), or drop it if it was not. The system
+ * thread takes the stop and holds the other threads under the lock, which it
+ * keeps until SIGCONT: a stop_req read as 0 under the lock is one that took
+ * effect, the process since continued.
+ */
+void __libc_signal_carried_wait(bool started)
+{
+    for (;;) {
+        int left;
+
+        pthread_mutex_lock(&state.lock);
+        if (!started)
+            state.stop_req = 0;
+        left = state.stop_req;
+        pthread_mutex_unlock(&state.lock);
+        if (!left)
+            return;
+        (void) sched_yield();
+    }
 }
 
 /* raise() — synchronous in-thread dispatch. No notification needed; we already

@@ -25,9 +25,9 @@
  *
  * Registers the calling process's system channel with the kernel (via
  * __KSYS_PRIV_PROC_REGISTER_SYSCHAN) so the kernel can deliver termination and
- * shutdown notifications to it directly, delivers the signals that were sent to
- * the process before it had one (signal_flush_early_locked), then replies
- * success.
+ * shutdown notifications to it directly, then replies success with the signals
+ * that were sent to the process before it had one (signal_take_early_locked),
+ * which its libc acts on before main.
  *
  * Parameters:
  *   ctp : I/O service context (ctp->info.pid = calling process)
@@ -38,20 +38,22 @@ int proc_syschan(ioserv_context_t *ctp, proc_syschan_t *msg)
 {
     struct kcall_args_proc_register_syschan args;
     process_t *prp;
+    uint64_t sigs = 0;
+    pid_t sender = 0;
     int r, killed = 0;
 
     args.pid = ctp->info.pid;
     args.chid = msg->i.chid;
 
-    /* Register and deliver the signals sent before now under the process's
-     * lock, the one signal_one posts under: a signal either finds the channel
-     * or is kept and flushed here, never neither.
+    /* Register and take the signals sent before now under the process's lock,
+     * the one signal_one posts under: a signal either finds the channel or is
+     * kept and taken here, never neither.
      */
     if (!(prp = root_proc_lock(ctp->info.pid)))
         return ESRCH;
     r = (int) syscall_priv(__KSYS_PRIV_PROC_REGISTER_SYSCHAN, &args);
     if (r == EOK)
-        killed = signal_flush_early_locked(ctp->info.pid);
+        killed = signal_take_early_locked(ctp->info.pid, &sigs, &sender);
     root_proc_unlock(ctp->info.pid);
     if (killed)
         proc_exit_finish(ctp->info.pid);
@@ -64,8 +66,10 @@ int proc_syschan(ioserv_context_t *ctp, proc_syschan_t *msg)
     root_trace("proc_syschan: pid %d registered system channel (chid=%d)\n",
                ctp->info.pid, msg->i.chid);
 
-    /* Reply with success */
+    /* Reply with success, and the signals kept until now. */
     msg->o.zero = EOK;
+    msg->o.sender = (int32_t) sender;
+    msg->o.sigs = sigs;
     msg_reply(ctp->rcvid, EOK, &msg->o, sizeof(msg->o));
     return IOSERV_NOREPLY;
 }
