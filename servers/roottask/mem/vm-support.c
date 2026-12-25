@@ -137,7 +137,9 @@ void rdecl proc_slot_tag(root_process_t *tmp, pid_t pid)
     int r;
 
     mm_mutex_lock_checked("proc_slot_tag", pid, tmp);
-    tmp->pid = pid;
+
+    /* Atomic: table walks read the tag with no lock (root_slot_pid). */
+    __atomic_store_n(&tmp->pid, pid, __ATOMIC_RELAXED);
     if (pid)
         tmp->exec_gen++;
     r = pthread_mutex_unlock(&mm_mux);

@@ -311,7 +311,7 @@ int proc_signal(ioserv_context_t *ctp, proc_kill_t *msg)
     }
 
     for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
-        pid_t pid = root_process[i].pid;
+        pid_t pid = root_slot_pid(i);
 
         if (pid == 0)
             continue;

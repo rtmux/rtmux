@@ -663,6 +663,11 @@ void proc_terminate_pid(pid_t pid)
     /* Held now, while the slot is surely the process's, for the end. */
     leads = proc_session_leader_link(pid);
 
+    /* A stopped group this exit orphans is hung up, while the children still
+     * name this process as their parent (it is reparented when reaped).
+     */
+    proc_jobctl_orphan_exit(pid);
+
     while (process_shutdown(prp, 0) == -1 && errno == EAGAIN)
         ;
 

@@ -166,8 +166,10 @@ void proc_session_unref(session_t *sep);
 session_t *proc_session_leader_link(pid_t pid);
 void proc_session_leader_hangup(session_t *sep, pid_t pid);
 void proc_jobctl_hangup(pid_t sid, pid_t fg);
+void proc_jobctl_orphan_exit(pid_t pid);
 session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid);
 void root_process_ids(pid_t pid, pid_t *sid, pid_t *pgrp);
+pid_t root_process_parent(pid_t pid);
 
 /* exit.c */
 int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg);

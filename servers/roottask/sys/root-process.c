@@ -176,6 +176,25 @@ void root_process_ids(pid_t pid, pid_t *sid, pid_t *pgrp)
     pthread_mutex_unlock(&slot_lock);
 }
 
+/* The parent process pid was created for, as root_process_init recorded it,
+ * read under slot_lock; 0 for a process that no longer owns its slot. Stale
+ * once the kernel reparents pid (when that parent is reaped), so only a filter
+ * that the caller confirms against the kernel's record.
+ */
+pid_t root_process_parent(pid_t pid)
+{
+    const root_process_t *p = root_proc(pid);
+    pid_t ppid = 0;
+
+    if (pid <= 0)
+        return 0;
+    pthread_mutex_lock(&slot_lock);
+    if (p->pid == pid)
+        ppid = p->parent_pid;
+    pthread_mutex_unlock(&slot_lock);
+    return ppid;
+}
+
 /* Take one link on the session of process pid, and report its session id, in
  * one hold of slot_lock: root_process_fini clears the slot and takes its
  * session away under the same lock, so a parent that is being torn down cannot
