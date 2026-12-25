@@ -66,6 +66,18 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.validate(data.replace(b'1 skipped', b'0 skipped'), allowed_skips=allowed)
 
+    def test_devmem_skips_only_above_4g(self):
+        data = (b'  PASS  one\n'
+                b'  SKIP  /dev/mem over RAM above 4 GiB is refused (no RAM above 4 GiB)\n'
+                b'  SKIP  /dev/mem size covers RAM above 4 GiB (no RAM above 4 GiB)\n'
+                b'=== Results: 1 tests, 1 passed, 0 failed, 0 gap, 2 skipped ===')
+        allowed = COVERAGE.conformance()['allowed_skips']
+        self.validate(data, allowed_skips=allowed)
+        with self.assertRaises(RuntimeError):
+            self.validate(data.replace(b'over RAM above 4 GiB', b'over the kernel image'), allowed_skips=allowed)
+        with self.assertRaises(RuntimeError):
+            self.validate(data.replace(b'no RAM above 4 GiB', b'no /dev/mem'), allowed_skips=allowed)
+
     def test_numbered_serial_input(self):
         data = b'serial-inject: 0 78\r\nserial-inject: 1 04\r\n'
         self.assertEqual(RUNNER.serial_bytes(data, 0), b'x\x04')

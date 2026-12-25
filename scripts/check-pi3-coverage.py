@@ -32,9 +32,13 @@ def conformance(path='/bin/syscall_testing'):
     # setsid test must start as a non-process-group-leader.
     step = probe('syscall-conformance', f'/bin/sh -c {path}',
                  *[f'\n[{suite}]\r\n' for suite in SUITES],
+                 '  PASS  /dev/mem over the kernel image is refused',
+                 "  PASS  /dev/mem over another process's frame is refused",
                  timeout=900, allow_skips=True)
-    # Neither Arm64 image starts a PCI server or mounts LKL ext4.
-    step['allowed_skips'] = ('pci_owner (no /dev/pci)',
+    # Both boards place all RAM below 4 GiB and have no PCI server or LKL ext4.
+    step['allowed_skips'] = ('/dev/mem over RAM above 4 GiB is refused (no RAM above 4 GiB)',
+                             '/dev/mem size covers RAM above 4 GiB (no RAM above 4 GiB)',
+                             'pci_owner (no /dev/pci)',
                              'rename on ext4 (no LKL ext4 mount)',
                              'vi save on ext4 (no LKL ext4 mount)')
     return step
