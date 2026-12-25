@@ -211,18 +211,21 @@ static inline pte_t *pte_walk_walk_slot(pagetable_t pgdir,
 /* Break before changing a valid descriptor's output address or memory type. The
  * caller holds as_slock; a concurrent dirty fault can only change AP/D.
  */
-static inline pte_t pte_walk_prepare(pte_t *slot, pte_t next)
+static inline pte_t pte_walk_prepare(pte_t *slot, pte_t next, uintptr_t va)
 {
     pte_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
 
     if ((old & PTE_V) && ((old ^ next) & (PTE_PADDR_BITS | (7UL << 2)))) {
+        /* VAAE1IS takes VA[55:12], including for kernel addresses. */
+        uintptr_t page = (va >> PGSHIFT) & ((1UL << 44) - 1);
+
         old = __atomic_exchange_n(slot, 0, __ATOMIC_ACQ_REL);
 #ifdef RTMUX_HOST_TEST
-        extern void aarch64_pte_test_sync(const pte_t *slot);
-        aarch64_pte_test_sync(slot);
+        extern void aarch64_pte_test_sync(const pte_t *slot, uintptr_t page);
+        aarch64_pte_test_sync(slot, page);
 #else
-        __asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::
-                             : "memory");
+        __asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" ::"r"(page)
+                         : "memory");
 #endif
     }
     return old;
@@ -363,7 +366,8 @@ static inline int pte_walk_manip_pages(pagetable_t pgdir,
                 PTE_WALK_POISON_CHECK(&pte[i], pte[i]);
                 if (op == PTE_OP_MAP) {
                     pte_t new = PA2PTE(*paddrp) | bits;
-                    pte_t before = pte_walk_prepare(&pte[i], new);
+                    pte_t before =
+                        pte_walk_prepare(&pte[i], new, va + i * PGSIZE);
                     if (!(bits & PTE_SW_TRK)) {
                         pte[i] = new;
                     } else {
