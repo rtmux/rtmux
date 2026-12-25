@@ -5813,7 +5813,9 @@ The rows below are the segments gated so far:
   process's capability table for caps naming the thread while no THREAD cap
   has been made (`rtmux_cap_type_minted`): that walk visited each process slot,
   so its share grew with the number of processes (about 4600 instructions a
-  reap with 13 slots, about 68000 with 73).
+  reap with 13 slots, about 68000 with 73). It rose by 56 when a kept stack's
+  map entries came to carry a mark, set when the exit keeps the stack and
+  cleared when the next create takes it (`EXTRA_FLAG_STACK_KEPT`).
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6148,9 +6150,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32577
-p99-count: 32577
-budget-count: 32577
+max-count: 32633
+p99-count: 32633
+budget-count: 32633
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7152,7 +7154,11 @@ What is kept, and for whom:
   only one that the address-space map still shows as it was made: a guard entry
   (flags exactly `MAP_STACK`, no backing) leading writable anonymous `MAP_STACK`
   entries. The same read-back runs when a stack is taken, so a range the process
-  unmapped or remapped since is dropped and a new stack is mapped. A reused
+  unmapped or remapped since is dropped and a new stack is mapped. A kept
+  stack's map entries also carry a mark (`EXTRA_FLAG_STACK_KEPT`) that a take
+  requires: a mapping the process makes over the range, with `MAP_FIXED` and
+  the very shape of the stack, has entries of its own without it, and is never
+  handed to a thread. A reused
   stack therefore has the guard it was made with, and the guard is never unmapped
   while the stack is kept.
 - At most `ROOT_STACK_CACHE_MAX` = 2 stacks per process, the first two to be

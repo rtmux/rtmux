@@ -30,8 +30,10 @@
  * - Only a stack of DEF_VIRTUAL_THREAD_STACKSIZE bytes plus a guard of at most
  *    a page is kept, and the guard is part of the mapping, never unmapped
  *    while cached, so a reused stack has the guard it was made with. The shape
- * is read back from the address-space map on both put and take, so a range the
- * process unmapped or remapped meanwhile is dropped, not handed out.
+ *    is read back from the address-space map on both put and take, and put
+ *    marks the stack's map entries (EXTRA_FLAG_STACK_KEPT), so a range the
+ *    process unmapped or remapped meanwhile, even to the same shape, is
+ *    dropped, not handed out.
  * - A reused stack is not zeroed. The process that held it is the one that
  *    gets it back, so no data crosses a process boundary, and POSIX does not
  *    ask for a zero stack. A new stack is zero as the allocator makes it; a
@@ -42,21 +44,33 @@
  *    (as_mdestroy_pid).
  */
 
+/* What stack_probe does with EXTRA_FLAG_STACK_KEPT, the mark of a kept stack's
+ * map entries. Only the entries made for the stack carry it: a mapping made
+ * over the range since, MAP_FIXED of the same shape included, has entries of
+ * its own without it, so a record never names a mapping the process made.
+ */
+enum stack_op {
+    STACK_KEEP, /* mark the entries of a stack being kept */
+    STACK_TAKE, /* require the mark, and clear it for the new thread */
+    STACK_DROP  /* require the mark, for an unmap */
+};
+
 /* Whether [base, base + size) is still the stack mapping made for a thread: one
  * run of mapped, writable anonymous MAP_STACK entries, led by the guard entry
- * (flags exactly MAP_STACK, no backing) when there is one. *guardp gets the
- * guard's size, 0 for none.
+ * (flags exactly MAP_STACK, no backing) when there is one, marked as op asks.
+ * *guardp gets the guard's size, 0 for none.
  */
 static bool stack_probe(root_process_t *tmp,
                         uintptr_t base,
                         size_t size,
+                        enum stack_op op,
                         size_t *guardp)
 {
     struct map_set ms;
     struct mm_map *mm;
     size_t guard = 0;
     uintptr_t end = base + size - 1;
-    bool ok = false;
+    bool ok = false, mark;
 
     if (size == 0 || end < base)
         return false;
@@ -68,6 +82,8 @@ static bool stack_probe(root_process_t *tmp,
         goto out;
     for (;; mm = mm->next) {
         if (mm->extra_flags & EXTRA_FLAG_SPECIAL)
+            goto out;
+        if (op != STACK_KEEP && !(mm->extra_flags & EXTRA_FLAG_STACK_KEPT))
             goto out;
         if (mm == ms.first && mm->mmap_flags == MAP_STACK && !mm->obj_ref) {
             guard = (size_t) (mm->end - mm->start) + 1;
@@ -85,6 +101,20 @@ static bool stack_probe(root_process_t *tmp,
     *guardp = guard;
     ok = true;
 out:
+    /* A kept stack gets the mark and a taken one loses it. A record that fails
+     * the probe is dropped by the caller, so its entries lose it too.
+     */
+    mark = ok && op == STACK_KEEP;
+    if (mark || op == STACK_TAKE || (!ok && op == STACK_DROP)) {
+        for (mm = ms.first; mm; mm = mm->next) {
+            if (mark)
+                mm->extra_flags |= EXTRA_FLAG_STACK_KEPT;
+            else
+                mm->extra_flags &= ~(unsigned) EXTRA_FLAG_STACK_KEPT;
+            if (mm == ms.last)
+                break;
+        }
+    }
     map_coalese(&ms);
     return ok;
 }
@@ -134,8 +164,8 @@ bool as_stack_cache_put(pid_t pid, uintptr_t base, size_t size)
     size_t guard;
     bool kept = false;
 
-    if (!tmp || !stack_probe(tmp, base, size, &guard) || guard > __PAGESIZE ||
-        size - guard != DEF_VIRTUAL_THREAD_STACKSIZE)
+    if (!tmp || !stack_probe(tmp, base, size, STACK_KEEP, &guard) ||
+        guard > __PAGESIZE || size - guard != DEF_VIRTUAL_THREAD_STACKSIZE)
         return false;
 
     pthread_mutex_lock(&stack_pool_mux);
@@ -189,7 +219,7 @@ bool as_stack_cache_take(pid_t pid, size_t size, size_t guard, uintptr_t *basep)
         pthread_mutex_unlock(&stack_pool_mux);
         if (!found)
             return false;
-        if (stack_probe(tmp, base, size, &g) && g == guard) {
+        if (stack_probe(tmp, base, size, STACK_TAKE, &g) && g == guard) {
             *basep = base;
             return true;
         }
@@ -245,7 +275,7 @@ void as_stack_cache_purge(pid_t pid, process_t *prp)
 
         /* Not a range the process has since remapped for something else. */
         if (stack_probe(root_proc(pid), mine.ent[n].base, mine.ent[n].size,
-                        &guard))
+                        STACK_DROP, &guard))
             (void) as_munmap(pid, prp, mine.ent[n].base, mine.ent[n].size, 0);
     }
 }

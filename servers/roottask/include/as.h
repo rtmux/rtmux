@@ -54,6 +54,7 @@ struct mm_object_ref {
 #define EXTRA_FLAG_CACHE_CLEANED 0x0400 /* Only used with direct mappings */
 #define EXTRA_FLAG_RLIMIT_DATA 0x1000   /* include in rlimit accounting */
 #define EXTRA_FLAG_COW_LAZY 0x2000      /* read-only private file: lazy copy */
+#define EXTRA_FLAG_STACK_KEPT 0x4000    /* a thread stack kept for reuse */
 
 struct mm_map {
     struct mm_map *next;
