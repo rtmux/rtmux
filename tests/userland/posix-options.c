@@ -914,7 +914,7 @@ void test_posix_options(void)
             sp.ss_repl_period.tv_sec = 0;
             sp.ss_repl_period.tv_nsec = 100 * 1000 * 1000; /* 100 ms */
 
-            check(sched_setscheduler(0, SCHED_SPORADIC, &sp) == 0 &&
+            check(sched_setscheduler(0, SCHED_SPORADIC, &sp) == old_policy &&
                       sched_getscheduler(0) == SCHED_SPORADIC,
                   "_POSIX_SPORADIC_SERVER set",
                   "the process must accept SCHED_SPORADIC");
@@ -944,7 +944,7 @@ void test_posix_options(void)
                       "blocking with budget consumed must not hang or fail");
             }
             /* Restore unconditionally, even if the assertion above failed. */
-            check(sched_setscheduler(0, old_policy, &old) == 0,
+            check(sched_setscheduler(0, old_policy, &old) == SCHED_SPORADIC,
                   "_POSIX_SPORADIC_SERVER restore",
                   "the original scheduling policy must be restorable");
         }

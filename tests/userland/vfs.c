@@ -45,6 +45,7 @@
 #include <sys/select.h>
 #include <sys/resource.h>
 #include <sys/rtmux-core.h>
+#include <sys/sched-ops.h>
 #include <sys/slog.h>
 #include <sys/statvfs.h>
 #include <sys/syspage.h>
@@ -14211,12 +14212,55 @@ static void test_posix_sched_contract(void)
     int rc;
     int posix_policy = sched_getscheduler(0);
 
-    check(posix_policy != -1 && sched_getparam(0, &posix_param) == EOK,
-          "sched get self", "POSIX sched getters must report current thread");
+    int got = posix_policy != -1 && sched_getparam(0, &posix_param) == EOK;
+
+    check(got, "sched get self",
+          "POSIX sched getters must report current thread");
+    /* The cases below change the policy and restore it from what was read. */
+    if (!got)
+        return;
     check(sched_setparam(0, &posix_param) == EOK &&
-              sched_setscheduler(0, posix_policy, &posix_param) == EOK,
+              sched_setscheduler(0, posix_policy, &posix_param) ==
+                  posix_policy,
           "sched set self no-op",
           "POSIX sched setters must accept current scheduler params");
+    /* Success returns the policy the thread had, in both directions. Each call
+     * runs, and the last puts the thread back whatever the others returned.
+     */
+    {
+        int to_fifo = sched_setscheduler(0, SCHED_FIFO, &posix_param);
+        int to_rr = sched_setscheduler(0, SCHED_RR, &posix_param);
+        int back_fifo = sched_setscheduler(0, SCHED_FIFO, &posix_param);
+        int restore = sched_setscheduler(0, posix_policy, &posix_param);
+
+        check(to_fifo == posix_policy && to_rr == SCHED_FIFO &&
+                  back_fifo == SCHED_RR && restore == SCHED_FIFO &&
+                  sched_getscheduler(0) == posix_policy,
+              "sched set returns the previous policy",
+              "sched_setscheduler must return the previous policy");
+    }
+    errno = 0;
+    rc = sched_setscheduler(0, RTMUX_SCHED_NOCHANGE, &posix_param);
+    check(rc == -1 && errno == EINVAL && sched_getscheduler(0) == posix_policy,
+          "sched set refuses a non-POSIX policy",
+          "sched_setscheduler must fail EINVAL for a policy POSIX lacks");
+    errno = 0;
+    rc = sched_setscheduler(0, RTMUX_SCHED_SETPRIO, &posix_param);
+    check(rc == -1 && errno == EINVAL, "sched set refuses a private selector",
+          "sched_setscheduler must not reach the kcall's private selectors");
+    check(pthread_setschedparam(pthread_self(), RTMUX_SCHED_SETPRIO,
+                                &posix_param) == EINVAL &&
+              pthread_setschedparam(pthread_self(), SCHED_FIFO | RTMUX_SCHED_RETPREV,
+                                    &posix_param) == EINVAL &&
+              sched_getscheduler(0) == posix_policy,
+          "pthread set refuses a private selector",
+          "pthread_setschedparam must take only POSIX policies");
+    /* The kernel takes its return-previous flag only with a POSIX policy. */
+    errno = 0;
+    rc = __sched_set(0, 0, RTMUX_SCHED_RETPREV, &posix_param);
+    check(rc == -1 && errno == EINVAL && sched_getscheduler(0) == posix_policy,
+          "sched kcall refuses its flag alone",
+          "the return-previous flag must not pass a non-POSIX policy");
     check(sched_yield() == EOK, "sched yield",
           "POSIX sched_yield must yield without error");
     check(sched_get_priority_min(SCHED_FIFO) >= 0 &&
@@ -14229,7 +14273,7 @@ static void test_posix_sched_contract(void)
               sched_getparam(current_pid, &posix_param) == EOK &&
               sched_setparam(current_pid, &posix_param) == EOK &&
               sched_setscheduler(current_pid, posix_policy, &posix_param) ==
-                  EOK &&
+                  posix_policy &&
               sched_rr_get_interval(current_pid, &rr_interval) == EOK,
           "sched current pid",
           "explicit current-pid scheduling must map to the current thread");

@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/rtmux-core.h>
+#include <sys/sched-ops.h>
 #include "time-util.h"
 
 static bool sched_current_only(pid_t pid)
@@ -58,16 +59,19 @@ int sched_setparam(pid_t pid, const struct sched_param *param)
     return __sched_set(0, 0, RTMUX_SCHED_NOCHANGE, param);
 }
 
+/* The policy the thread had on success. Only the POSIX policies: the kcall's
+ * private selectors share its policy argument.
+ */
 int sched_setscheduler(pid_t pid, int policy, const struct sched_param *param)
 {
-    if (!param) {
+    if (!param || !rtmux_sched_posix_policy(policy)) {
         errno = EINVAL;
         return -1;
     }
     if (!sched_current_only(pid))
         return -1;
 
-    return __sched_set(0, 0, policy, param);
+    return __sched_set(0, 0, policy | RTMUX_SCHED_RETPREV, param);
 }
 
 int sched_rr_get_interval(pid_t pid, struct timespec *t)

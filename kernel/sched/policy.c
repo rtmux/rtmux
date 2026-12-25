@@ -171,6 +171,9 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
     int status;
     int prp_pinned = 0;
     int thp_pinned = 0;
+    int policy = kap->policy & ~RTMUX_SCHED_RETPREV;
+    bool retprev = (kap->policy & RTMUX_SCHED_RETPREV) != 0;
+    int prev = -1; /* set under the claim whenever retprev can succeed */
 
     /* The caller's base priority, not its effective one: a loan that ends or
      * starts on another hart moves act->priority at any time, which would let
@@ -182,6 +185,12 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
     if (kap->pid != 0 && kap->pid != act->process->pid)
         return EPERM;
     prp = act->process;
+
+    /* The flag goes only with a POSIX policy, so no other value it masks reads
+     * as a valid one.
+     */
+    if (retprev && !rtmux_sched_posix_policy(policy))
+        return EINVAL;
 
     if (kap->tid != -1) {
         if (kap->tid == (int32_t) (act->tid + 1) && prp == act->process) {
@@ -198,12 +207,12 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
         if (!thp)
             return ESRCH;
     } else {
-        if (kap->policy != RTMUX_SCHED_NOCHANGE)
+        if (retprev || policy != RTMUX_SCHED_NOCHANGE)
             return EINVAL;
         thp = NULL;
     }
 
-    switch (kap->policy) {
+    switch (policy) {
     case RTMUX_SCHED_ADJTOHEAD:
     case RTMUX_SCHED_ADJTOTAIL:
         memset(&param, 0, sizeof(param));
@@ -278,7 +287,8 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
             status = ENOERROR;
         }
         goto out;
-    } else if (sched_set_noop_status(thp, kap->policy, &param, &status)) {
+    } else if (sched_set_noop_status(thp, policy, &param, &status)) {
+        prev = thp->policy; /* still under the claim, like the change below */
         sched_set_release(thp);
         if (status != EOK)
             goto out;
@@ -288,9 +298,10 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
          */
         bool self = thp == act;
 
+        prev = thp->policy;
         if (self)
             ITF_SET(act, RTMUX_ITF_DEFER_DISPLACE);
-        status = sched_thread(thp, kap->policy, &param);
+        status = sched_thread(thp, policy, &param);
         sched_set_release(thp);
 
         /* A SchedSet that changed the parameters does not leave the thread at
@@ -298,8 +309,8 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
          * request was accepted, and not for a move within the priority level,
          * which recomputes nothing.
          */
-        if (status == EOK && kap->policy != RTMUX_SCHED_ADJTOHEAD &&
-            kap->policy != RTMUX_SCHED_ADJTOTAIL) {
+        if (status == EOK && policy != RTMUX_SCHED_ADJTOHEAD &&
+            policy != RTMUX_SCHED_ADJTOTAIL) {
             thread_pend_loan_resettle(thp);
             thread_prio_update(thp);
         }
@@ -320,6 +331,10 @@ out:
         tthread_unpin(thp);
     if (prp_pinned)
         process_unpin(prp);
+    if (status == EOK && retprev) {
+        SETKSTATUS(act, prev);
+        return ENOERROR;
+    }
     return status;
 }
 
