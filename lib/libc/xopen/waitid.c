@@ -27,6 +27,13 @@ int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options)
     libc_waiter_t w;
     int r;
 
+    /* The wire field is narrower than idtype_t: refuse an unknown idtype here,
+     * before a truncated one can name a real selector.
+     */
+    if (idtype != P_ALL && idtype != P_PID && idtype != P_PGID) {
+        errno = EINVAL;
+        return -1;
+    }
     msg.i.type = _PROC_WAIT;
     msg.i.idtype = idtype;
     msg.i.id = id;

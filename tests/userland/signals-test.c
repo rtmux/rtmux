@@ -470,6 +470,7 @@ static int eintr_remote_child(void);
 static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
 static int wait_many_child(void);
+static int waitid_bad_args(int with_child);
 
 int kill_child(int argc, char **argv)
 {
@@ -499,6 +500,8 @@ int kill_child(int argc, char **argv)
         return eintr_remote_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-many"))
         return wait_many_child();
+    if (argc == 3 && !strcmp(argv[1], "--kill-waitid-args"))
+        return waitid_bad_args(atoi(argv[2]));
     if (argc >= 3 && !strcmp(argv[1], "--kill-jc"))
         return jc_child(argc, argv);
     if (argc == 5 && !strcmp(argv[1], "--kill-child"))
@@ -2223,6 +2226,72 @@ static void test_waitpid_shared_binding(void)
     eintr_uninstall();
 }
 
+/* waitid with an unknown idtype (one that fits the wire field and one that
+ * does not), or with no WEXITED, WSTOPPED or WCONTINUED bit, fails EINVAL,
+ * with a live child when with_child. Run in a child of its own, which its
+ * parent bounds: a regression would leave the last call waiting. 0 when all
+ * do, else the case that did not, 9 when the sleep child could not start.
+ */
+static int waitid_bad_args(int with_child)
+{
+    char *argv[] = {"sleep", "30", NULL};
+    pid_t child = -1;
+    siginfo_t si;
+    int rc = 0, st;
+
+    if (with_child && posix_spawn(&child, "/bin/sleep", NULL, NULL, argv, NULL) != 0)
+        return 9;
+    errno = 0;
+    if (waitid((idtype_t) 99, 0, &si, WEXITED) != -1 || errno != EINVAL)
+        rc = 1;
+    errno = 0;
+    if (!rc && (waitid((idtype_t) 65536, 0, &si, WEXITED) != -1 || errno != EINVAL))
+        rc = 2;
+    errno = 0;
+    if (!rc && (waitid(P_ALL, 0, &si, 0) != -1 || errno != EINVAL))
+        rc = 3;
+    if (child > 0 && !test_kill_reap_ms(child, &st, 5000) && !rc)
+        rc = 4;
+    return rc;
+}
+
+static void test_waitid_bad_args(void)
+{
+    static const char *const names[] = {
+        "waitid: bad arguments fail EINVAL without children",
+        "waitid: bad arguments fail EINVAL with a child",
+    };
+
+    for (int with = 0; with < 2; with++) {
+        char *argv[] = {"syscall_testing", "--kill-waitid-args", with ? "1" : "0", NULL};
+        char why[64];
+        posix_spawnattr_t attr;
+        pid_t child;
+        int st = -1, rc;
+
+        /* In a group of its own, so a hung case's sleep child is killed with
+         * it rather than left behind for 30 s.
+         */
+        (void) posix_spawnattr_init(&attr);
+        (void) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        rc = posix_spawn(&child, "/bin/syscall_testing", NULL, &attr, argv, NULL);
+        (void) posix_spawnattr_destroy(&attr);
+        if (rc != 0) {
+            test_fail(names[with], "spawn failed");
+            continue;
+        }
+        if (!test_waitpid_ms(child, &st, 10000)) {
+            (void) kill(-child, SIGKILL);
+            (void) test_kill_reap_ms(child, &st, 5000);
+            test_fail(names[with], "a call waited instead of failing");
+            continue;
+        }
+        snprintf(why, sizeof why, "child status 0x%x (1-3 = case, 4 = reap, 9 = spawn)",
+                 (unsigned) st);
+        check(WIFEXITED(st) && WEXITSTATUS(st) == 0, names[with], why);
+    }
+}
+
 /* More children than roottask's first snapshot of them holds (256). The newest
  * child heads the list, so the first one spawned is the one a short snapshot
  * leaves out: waiting for it must still find it, not fail ECHILD. Run in a
@@ -2564,5 +2633,6 @@ void test_signals(void)
     test_waitpid_destroyed_waiter();
     test_waitpid_shared_binding();
     test_wait_many_children();
+    test_waitid_bad_args();
     test_jobctl();
 }

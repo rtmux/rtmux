@@ -135,9 +135,8 @@ int proc_wait_check(pid_t prp_pid,
         }
         break;
 
-    default:
-        msg_error(wap->rcvid, EINVAL);
-        return WNOHANG;
+    default: /* proc_wait refuses any other idtype before it gets here */
+        return -1;
     }
 
     if (match) {
@@ -348,7 +347,14 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
         ENDIAN_SWAP32(&msg->i.options);
         ENDIAN_SWAP32(&msg->i.id);
     }
-    if (msg->i.options & ~ROOT_WAIT_OPT_MASK) {
+
+    /* Refuse what no child could change before looking at the children: an
+     * unknown idtype, unknown option bits, and a wait for no state change.
+     */
+    if ((msg->i.idtype != P_ALL && msg->i.idtype != P_PID &&
+         msg->i.idtype != P_PGID) ||
+        (msg->i.options & ~ROOT_WAIT_OPT_MASK) ||
+        !(msg->i.options & (WEXITED | WSTOPPED | WCONTINUED))) {
         return EINVAL;
     }
     waitl.rcvid = ctp->rcvid;

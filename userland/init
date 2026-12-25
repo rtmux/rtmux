@@ -91,6 +91,20 @@ if test "$rtmux_run" = "loader-fd-baseline"; then
     exec /bin/sh -i
 fi
 
+# 257 unreaped children, more than roottask's first snapshot of them holds; the
+# mode gives the guest the memory for them, so a skip is a failure.
+if test "$rtmux_run" = "wait-many"; then
+    echo "RTMux wait-many: BEGIN"
+    if /bin/syscall_testing --kill-wait-many; then
+        echo "RTMux wait-many: PASS"
+    else
+        echo "RTMux wait-many: FAIL (status $?)"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Dedicated fd-backed mapping index test: it permanently raises this boot's
 # vector high-water mark, so it must not run inside a suite or soak lap.
 if test "$rtmux_run" = "fdmem-scan" || test "$rtmux_run" = "fdmem-scan-max"; then
