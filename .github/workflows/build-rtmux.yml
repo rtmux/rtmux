@@ -291,6 +291,8 @@ jobs:
             run: make check-icount-gate
           - name: loader-fd-baseline
             run: make check-loader-fd-baseline
+          - name: timer-overdue
+            run: make check-timer-overdue
           - name: reply-claim
             run: make check-reply-claim
             experimental: true # New timing-sensitive fixtures still need stability runs.

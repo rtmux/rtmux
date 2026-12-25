@@ -728,6 +728,16 @@ if test "$rtmux_run" = "timer-coupling"; then
     exec /bin/sh -i
 fi
 
+# A 1 ms sleep beside a thread create and join loop, on one hart.
+if test "$rtmux_run" = "timer-overdue"; then
+    echo "RTMux timer-overdue: BEGIN"
+    /bin/syscall_testing --timer-overdue
+    report_rc timer-overdue $?
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # High-priority IPC round trip under a low-priority backlog: prove the priority-
 # ordered receive queue keeps the high-priority client bounded under contention.
 if test "$rtmux_run" = "ipc-contention"; then

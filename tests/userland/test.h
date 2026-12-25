@@ -18,6 +18,7 @@
 #include "outcome.h"
 
 int loader_fd_baseline(void);
+int timer_overdue(void);
 int loader_fd_baseline_probe(const char *which);
 
 struct pshared_region {

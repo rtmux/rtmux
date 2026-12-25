@@ -5832,7 +5832,7 @@ The rows below are the segments gated so far:
   count (909 with 1 other armed, 921 with 16, 128 and 1024); disarming a timer
   behind the others walks nothing and costs 832 at any load. The arm rows put a
   timer in the middle of the others, which the sorted insert reaches by a walk
-  from the slot's ends, so they grow (1028, 1064, 1298, 3332).
+  from the slot's ends, so they grow (1014, 1046, 1298, 3302).
   The row for 1 other is gated; the rows for 16, 128 and 1024 are printed as
   `info` lines and not gated, because each moved between builds (see Timer
   Wheel Coupling). The wheel has four slots and never grows, so the
@@ -6315,9 +6315,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1028
-p99-count: 1028
-budget-count: 1028
+max-count: 1014
+p99-count: 1014
+budget-count: 1014
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
