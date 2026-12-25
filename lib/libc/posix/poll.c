@@ -84,32 +84,36 @@ static short poll_reply_revents(const io_notify_t *msg, short events)
     return revents;
 }
 
+/* The revents of fd, whose service has no readiness notification (ENOSYS). Only
+ * a regular file or directory is genuinely always ready, and only for reading
+ * and writing; other descriptors are not pollable yet.
+ */
+static short poll_unnotified_revents(int fd, short events)
+{
+    struct stat st;
+    short revents = 0;
+
+    if (fstat(fd, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
+        return POLLERR;
+    if (events & POLLIN)
+        revents |= POLLRDNORM;
+    if (events & POLLOUT)
+        revents |= POLLOUT;
+    return revents;
+}
+
 static short poll_query(int fd, short events)
 {
     io_notify_t msg;
-    short revents = 0;
 
     if (poll_notify(fd, _NOTIFY_ACTION_POLL, events, -1, &msg) == -1) {
-        struct stat st;
-
         if (errno == EBADF)
             return POLLNVAL;
         if (errno == ENOMEM)
             return -1;
         if (errno != ENOSYS)
             return POLLERR;
-
-        /* No readiness notification. Only a regular file or directory is
-         * genuinely always ready; other descriptors are not pollable yet.
-         */
-        if (fstat(fd, &st) != 0 ||
-            (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
-            return POLLERR;
-        if (events & POLLIN)
-            revents |= POLLRDNORM;
-        if (events & POLLOUT)
-            revents |= POLLOUT;
-        return revents;
+        return poll_unnotified_revents(fd, events);
     }
     return poll_reply_revents(&msg, events);
 }
@@ -118,16 +122,21 @@ static short poll_query(int fd, short events)
  * A negative descriptor is ignored. Because poll_query issues the POLL action,
  * this also disarms any notification still armed from a prior wait. Every
  * descriptor is visited even after a service runs out of memory, so none is
- * left armed; the pass then returns -1 with errno set to EAGAIN.
+ * left armed; the pass then returns -1 with errno set to EAGAIN. With keep_err,
+ * a descriptor whose revents held an arm's POLLERR or POLLNVAL and that the
+ * query finds not ready keeps that error: a failed arm cannot be waited on, so
+ * the wait must report it rather than retry it without blocking.
  */
-static int poll_scan(struct pollfd *fds, nfds_t nfds)
+static int poll_collect(struct pollfd *fds, nfds_t nfds, int keep_err)
 {
     int ready = 0, nomem = 0;
     nfds_t i;
 
     for (i = 0; i < nfds; i++) {
-        short revents;
+        short revents, armerr = 0;
 
+        if (keep_err)
+            armerr = fds[i].revents & (short) (POLLERR | POLLNVAL);
         fds[i].revents = 0;
         if (fds[i].fd < 0)
             continue;
@@ -136,6 +145,8 @@ static int poll_scan(struct pollfd *fds, nfds_t nfds)
             nomem = 1;
             continue;
         }
+        if (!revents)
+            revents = armerr;
         fds[i].revents = revents;
         if (revents)
             ready++;
@@ -145,6 +156,11 @@ static int poll_scan(struct pollfd *fds, nfds_t nfds)
         return -1;
     }
     return ready;
+}
+
+static int poll_scan(struct pollfd *fds, nfds_t nfds)
+{
+    return poll_collect(fds, nfds, 0);
 }
 
 /* Cancellation cleanup for a wait: poll is a cancellation point, and a thread
@@ -191,9 +207,12 @@ static void poll_chan_release(void *arg)
  * descriptor is ready now.
  *
  * Returns the satisfied revents (non-zero, fd not armed), 0 (armed, a pulse
- * will follow), or POLLNVAL/POLLERR on error. A service that could not record
- * the arm (ENOMEM) returns -1: the descriptor is neither ready nor in error, so
- * poll() must fail with EAGAIN rather than report a condition.
+ * will follow, or never ready: a file with no notification that the events ask
+ * nothing of), or POLLNVAL/POLLERR on error. A service with no notification is
+ * answered as poll_query answers it, so an arm and the scan after it agree. A
+ * service that could not record the arm (ENOMEM) returns -1: the descriptor is
+ * neither ready nor in error, so poll() must fail with EAGAIN rather than
+ * report a condition.
  */
 static short poll_arm(int fd, short events, int coid)
 {
@@ -206,6 +225,8 @@ static short poll_arm(int fd, short events, int coid)
             return POLLNVAL;
         if (errno == ENOMEM)
             return -1;
+        if (errno == ENOSYS)
+            return poll_unnotified_revents(fd, events);
         return POLLERR;
     }
     return poll_reply_revents(&msg, events);
@@ -245,6 +266,12 @@ static int poll_deadline_passed(const struct timespec *deadline)
            (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
 }
 
+/* The syscall-testing fixture defines this to consume the readiness a wait saw
+ * before the wait collects it; a program without it pays one test.
+ */
+extern void __rtmux_test_poll_ready(struct pollfd *fds, nfds_t nfds)
+    __attribute__((weak));
+
 /* Block until a descriptor becomes ready or the timeout elapses. Arms a
  * SIGEV_NOTIFICATION on each not-ready descriptor pointing at a private
  * channel, then waits on that channel with a receive timeout. A pulse re-runs
@@ -268,7 +295,7 @@ static int poll_wait_channel(struct pollfd *fds,
 {
     struct poll_set set = {.fds = fds, .nfds = nfds};
     struct timespec deadline;
-    int ready, err = 0;
+    int ready, err = 0, scanned = 0;
 
     if (timeout_ms >= 0) {
         clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -286,13 +313,33 @@ static int poll_wait_channel(struct pollfd *fds,
         libc_waiter_t w;
         int rc;
 
+        pthread_testcancel(); /* a retry below may not reach the receive */
         ready = poll_arm_all(fds, nfds, coid);
         if (ready < 0) {
             err = EAGAIN; /* POSIX: internal allocation failed */
             break;
         }
-        if (ready > 0)
-            break;
+        if (ready > 0) {
+            if (__rtmux_test_poll_ready)
+                __rtmux_test_poll_ready(fds, nfds);
+
+            /* Disarm and collect now: readiness another reader consumed since
+             * the arm saw it is no event, so the wait goes on to its deadline
+             * instead of returning 0 early. (A reader can still take it after
+             * this scan, before the caller reads.) An arm that failed keeps its
+             * error, or a service that refuses the arm but answers the query
+             * would spin this loop without ever blocking.
+             */
+            ready = poll_collect(fds, nfds, 1);
+            if (ready < 0)
+                err = EAGAIN;
+            if (ready != 0 ||
+                (timeout_ms >= 0 && poll_deadline_passed(&deadline))) {
+                scanned = 1;
+                break;
+            }
+            continue;
+        }
         if (timeout_ms >= 0 && poll_deadline_passed(&deadline))
             break;
 
@@ -348,7 +395,9 @@ static int poll_wait_channel(struct pollfd *fds,
      * authoritative ready set; on an error exit its result is discarded (and it
      * may clobber errno, so the saved code is applied last).
      */
-    if (ready < 0)
+    if (scanned)
+        ; /* collected in the loop */
+    else if (ready < 0)
         (void) poll_scan(fds, nfds);
     else if ((ready = poll_scan(fds, nfds)) < 0)
         err = EAGAIN;

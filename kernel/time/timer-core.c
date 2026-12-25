@@ -710,7 +710,10 @@ static void new_period(struct timer_queue **head, unsigned downshift)
 }
 
 /* After a clock-resolution change, pick a downshift so each slot spans about
- * one tick, so timer_expiry() usually examines only 1 or 2 slots.
+ * one tick, so timer_expiry() usually examines only 1 or 2 slots. The icount
+ * gate's timer rows (wheel_init in tests/userland/rt-latency/icount-gate.c)
+ * repeat this rule and the four slots to place their deadlines; change them
+ * together.
  */
 void rdecl timer_period(void)
 {

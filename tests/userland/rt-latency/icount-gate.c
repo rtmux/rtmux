@@ -124,6 +124,91 @@ static void sync_to_tick(void)
     } while (a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec);
 }
 
+/* The kernel's timer wheel (kernel/time/timer-core.c) has four slots per clock
+ * base and puts a deadline in the slot its nanosecond bits from downshift up
+ * name, where downshift is the bit length of the clock period. So where a
+ * deadline lands, and with it the walk a timer row times, follows the
+ * deadline's place in a period of four slots. A deadline taken from "now" moves
+ * through that period with the boot time, which every change to the image
+ * moves: the timer rows below fix their deadlines in the period, and start the
+ * deadlines they take from "now" at one place in it.
+ */
+#define WHEEL_SLOTS 4
+#define TIMER_NS ((uint64_t) 1000000000)
+#define WHEEL_SYNC_WINDOW_NS ((uint64_t) 20000)
+#define WHEEL_SYNC_READS_MAX 1000000
+
+static uint64_t wheel_slot_ns; /* 0 until wheel_init */
+static int wheel_warming;      /* set while a row warms up (see wheel_sync) */
+
+static int wheel_init(void)
+{
+    struct timespec res;
+    uint64_t inc;
+    unsigned shift = 0;
+
+    if (clock_getres(CLOCK_MONOTONIC, &res) != 0)
+        return -1;
+    inc = timespec2nsec(&res);
+    if (inc == 0)
+        return -1;
+    do {
+        ++shift;
+        inc >>= 1;
+    } while (inc != 0);
+    wheel_slot_ns = (uint64_t) 1 << shift;
+    return 0;
+}
+
+static uint64_t wheel_period_ns(void)
+{
+    return wheel_slot_ns * WHEEL_SLOTS;
+}
+
+/* The first multiple of the wheel's period at or after ns. */
+static uint64_t wheel_period_up(uint64_t ns)
+{
+    uint64_t period = wheel_period_ns();
+
+    return (ns + period - 1) / period * period;
+}
+
+/* Wait until clock id reads a time `after_ns` before the middle of a period's
+ * first slot, so that a deadline after_ns from the reading lands in that slot's
+ * middle on every boot, and give that reading in *now. The wait is outside
+ * every bracket.
+ */
+static int wheel_sync(clockid_t id, uint64_t after_ns, uint64_t *now)
+{
+    uint64_t period = wheel_period_ns();
+    uint64_t at = (period + wheel_slot_ns / 2 - after_ns % period) % period;
+
+    /* The wait costs up to a period of guest time per sample, and the rows that
+     * read the wheel's walk run before the system's own timers settle a few
+     * seconds into the boot (docs/rt-budgets.md), so warmup, which keeps no
+     * sample, does not wait.
+     */
+    if (wheel_warming)
+        return __clock_time(id, NULL, now) == -1 ? -1 : 0;
+
+    /* A clock that stopped, or that steps past the window every time, fails the
+     * row after this many reads instead of hanging the probe.
+     */
+    for (int reads = 0; reads < WHEEL_SYNC_READS_MAX; reads++) {
+        uint64_t phase;
+
+        if (__clock_time(id, NULL, now) == -1) {
+            printf("icount-gate: FAIL clock read: %s\n", strerror(errno));
+            return -1;
+        }
+        phase = *now % period;
+        if (phase >= at && phase - at < WHEEL_SYNC_WINDOW_NS)
+            return 0;
+    }
+    printf("icount-gate: FAIL the clock never read the wheel phase\n");
+    return -1;
+}
+
 /* Read the shift from rtmux.icount=<shift> on the boot line; -1 if absent. */
 static int cmdline_icount_shift(void)
 {
@@ -227,10 +312,12 @@ static uint64_t net_count(uint64_t t0, uint64_t t1)
 #define MEASURE_ROW_PRE(name, pre, body, floor, outp)                       \
     ({                                                                      \
         uint64_t v_[ATTEMPTS], low_;                                        \
+        wheel_warming = 1;                                                  \
         for (int w_ = 0; w_ < WARMUP; w_++) {                               \
             pre;                                                            \
             body;                                                           \
         }                                                                   \
+        wheel_warming = 0;                                                  \
         for (int s_ = 0; s_ < ATTEMPTS; s_++) {                             \
             sync_to_tick();                                                 \
             pre;                                                            \
@@ -537,13 +624,17 @@ static int row_sync_pair(sem_t *pair, long timeout_ns, uint64_t *out)
         return -2;
     sched_yield();
     if (timeout_ns) {
+        uint64_t synced;
         int bad = 0;
 
-        rc = MEASURE_ROW("timed sync wait satisfied before its timeout",
-                         ((void) (bad |= sem_post(&pair[0]) != 0),
-                          (void) (bad |= sem_timedwait(&pair[1],
-                                                       deadline_in(timeout_ns)) != 0)),
-                         out);
+        rc = MEASURE_ROW_PRE(
+            "timed sync wait satisfied before its timeout",
+            (void) (bad |= wheel_sync(CLOCK_REALTIME, (uint64_t) timeout_ns,
+                                      &synced) != 0),
+            ((void) (bad |= sem_post(&pair[0]) != 0),
+             (void) (bad |= sem_timedwait(&pair[1],
+                                          deadline_in(timeout_ns)) != 0)),
+            0, out);
         if (bad) {
             printf("icount-gate: FAIL timed-wait-early: a post or timed wait "
                    "failed\n");
@@ -788,11 +879,13 @@ static int row_timed(int background, uint64_t *out)
     struct sigevent ev = {.sigev_notify = SIGEV_NONE};
     struct itimerspec far = {0};
     int made = 0, rc;
+    uint64_t at;
 
-    if (clock_gettime(CLOCK_MONOTONIC, &far.it_value) != 0)
+    if (__clock_time(CLOCK_MONOTONIC, NULL, &at) == -1)
         return -2;
-    far.it_value.tv_sec += 3600;
-    far.it_value.tv_nsec = 0;
+    at = wheel_period_up(at + 3600 * TIMER_NS) + wheel_slot_ns / 2;
+    far.it_value.tv_sec = (time_t) (at / TIMER_NS);
+    far.it_value.tv_nsec = (long) (at % TIMER_NS);
     for (; made < background; made++) {
         if (timer_create(CLOCK_MONOTONIC, &ev, &bg[made]) != 0)
             break;
@@ -880,7 +973,6 @@ static int row_connect_reuse(uint64_t *out)
  * plus the few the system holds, the same on every run.
  */
 #define TIMER_LOAD_MAX 1024
-#define TIMER_NS ((uint64_t) 1000000000)
 /* Sooner than any timer the system holds (one does fall between 400 and 700 us
  * from now, and a deadline past it is no longer the earliest), and later than a
  * bracket lasts with room for a thread that runs first between the arm and the
@@ -891,42 +983,31 @@ static int row_connect_reuse(uint64_t *out)
 
 static int timer_ids[TIMER_LOAD_MAX];
 static int timer_loaded;
-static uint64_t timer_epoch; /* monotonic ns the loaded deadlines count from */
-
-/* The wheel puts a deadline in a slot by its low bits (nanoseconds shifted by
- * the tick's width, then masked to four slots), and a walk that finds a new
- * earliest timer takes one more step than one that does not. Rounding the
- * epoch up to a multiple of 512 ns removes the jitter of the clock read from
- * the deadlines, which keeps the walk rows the same on every run of one build.
- * It does not fix which slot a deadline lands in: that follows the epoch's
- * phase in the slot pattern, which moves with the boot, and the arm rows
- * follow it, which is why they are printed and not gated. An alignment to the
- * pattern's whole period was tried and broke the disarm rows.
+/* The first loaded deadline, in monotonic ns. A walk that finds a new earliest
+ * timer takes one more step than one that does not, so the rows fix where their
+ * deadlines fall in the wheel: this one is on a multiple of the wheel's period,
+ * so the row that arms between the first two loaded deadlines shares their
+ * slot, and a deadline taken from "now" is armed after a wait for one place in
+ * the period (wheel_sync).
  */
-#define TIMER_ALIGN_NS ((uint64_t) 512)
+static uint64_t timer_first;
 
-static uint64_t timer_align(uint64_t ns)
-{
-    return (ns + TIMER_ALIGN_NS - 1) & ~(TIMER_ALIGN_NS - 1);
-}
-
-/* Arm timers until n of the probe's timers stand, at absolute deadlines ten
- * minutes and one millisecond apart from the epoch, in order of arming.
+/* Arm timers until n of the probe's timers stand, at absolute deadlines one
+ * millisecond apart from the first, ten minutes out, in order of arming.
  */
 static int timer_load_to(int n)
 {
     struct sigevent ev;
 
     SIGEV_NONE_INIT(&ev);
-    if (timer_epoch == 0) {
-        if (__clock_time(CLOCK_MONOTONIC, NULL, &timer_epoch) == -1)
+    if (timer_first == 0) {
+        if (__clock_time(CLOCK_MONOTONIC, NULL, &timer_first) == -1)
             return -1;
-        timer_epoch = timer_align(timer_epoch);
+        timer_first = wheel_period_up(timer_first + 600 * TIMER_NS);
     }
     while (timer_loaded < n) {
         struct _itimer it = {
-            .nsec = timer_epoch + 600 * TIMER_NS +
-                    (uint64_t) timer_loaded * 1000000,
+            .nsec = timer_first + (uint64_t) timer_loaded * 1000000,
             .interval_nsec = 0};
         int id = __timer_create(CLOCK_MONOTONIC, &ev);
 
@@ -939,23 +1020,28 @@ static int timer_load_to(int n)
     return 0;
 }
 
-/* Arm id at the first aligned deadline at least after_ns from now. */
+/* Arm id after_ns from now, now being one place in the wheel's period when the
+ * deadline comes before the loaded set's. One behind it is not the earliest, so
+ * its disarm walks nothing and its slot does not matter.
+ */
 static int timer_probe_arm(int id, uint64_t after_ns)
 {
     struct _itimer it = {.interval_nsec = 0};
     uint64_t now;
 
-    if (__clock_time(CLOCK_MONOTONIC, NULL, &now) == -1)
+    if (after_ns >= 600 * TIMER_NS) {
+        if (__clock_time(CLOCK_MONOTONIC, NULL, &now) == -1)
+            return -1;
+    } else if (wheel_sync(CLOCK_MONOTONIC, after_ns, &now) != 0)
         return -1;
-    it.nsec = timer_align(now + after_ns);
+    it.nsec = now + after_ns;
     return __timer_settime((timer_t) id, TIMER_ABSTIME, &it, NULL);
 }
 
 /* Arm at an absolute deadline, as far into the loaded set as `slot` ms. */
 static int timer_probe_arm_at(int id, uint64_t slot_ms)
 {
-    struct _itimer it = {.nsec = timer_epoch + 600 * TIMER_NS +
-                                 slot_ms * 1000000 + 500000,
+    struct _itimer it = {.nsec = timer_first + slot_ms * 1000000 + 500000,
                          .interval_nsec = 0};
 
     return __timer_settime((timer_t) id, TIMER_ABSTIME, &it, NULL);
@@ -1055,8 +1141,10 @@ static int row_timer_fire(int load, uint64_t *out, const char *name)
     for (int s = -WARMUP; s < ATTEMPTS; s++) {
         uint64_t base, last, now, gap = 0;
 
+        wheel_warming = s < 0;
         sync_to_tick();
         if (timer_probe_arm(id, TIMER_FIRE_AFTER_NS) != 0) {
+            wheel_warming = 0;
             (void) __timer_destroy((timer_t) id);
             return -3;
         }
@@ -1103,6 +1191,12 @@ int main(void)
     }
     if (calibrate(shift) != 0)
         return EXIT_FAILURE;
+    if (wheel_init() != 0) {
+        printf("icount-gate: FAIL clock_getres: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    printf("icount-gate: info timer wheel slot %llu ns\n",
+           (unsigned long long) wheel_slot_ns);
 
     rc = MEASURE_ROW("null kcall", (void) null_kcall(), &n);
     if (rc == 0)
@@ -1277,24 +1371,13 @@ int main(void)
 
         snprintf(name, sizeof name, "timer arm in the middle, %d armed",
                  timer_loads[i]);
-        int gated = timer_loads[i] == 1;
-
         rc = row_timer_arm_middle(timer_loads[i], &n, name);
-        if (rc != 0) {
-            if (gated || rc != -1)
-                fails++;
-        } else if (gated)
+        if (rc == 0)
             printf("icount-gate: row timer-arm-middle-%d count %llu samples "
                    "%d identical\n",
                    timer_loads[i], (unsigned long long) n, SAMPLES);
         else
-            /* Repeatable within a build, but it moved between builds (by 18
-             * at 16 and 1024 armed, and by 6 at 128): where the system's own
-             * timers fall in the slot moves with the boot, and with it the
-             * walk to this row's place. Printed, not gated.
-             */
-            printf("icount-gate: info %s count %llu samples %d identical\n",
-                   name, (unsigned long long) n, SAMPLES);
+            fails++;
     }
     timer_unload();
 
