@@ -99,6 +99,27 @@ struct sh {
     bool interactive;
     int last_status;
     bool exit_requested;
+
+    /* The next simple command is the last stage of a pipeline of several, run
+     * in this shell: a special builtin, source or a function there runs in a
+     * child (command_from_tokens).
+     */
+    bool pipe_tail;
+
+    /* The child being started stands in for a pipeline's last stage (see
+     * command_from_tokens), so it keeps the `set -e` suppression of where the
+     * pipeline is (sh_state_blob).
+     */
+    bool tail_child;
+
+    /* >0 inside a compound command that is a pipeline's last stage, run in
+     * this shell: there a failed exec or a special builtin's error ends only
+     * the stage, as it would in the child dash gives it: tail_exit is then set
+     * with exit_requested, which run_node_pipeline takes back once the stage
+     * has stopped.
+     */
+    int tail_depth;
+    bool tail_exit;
     char *history[SH_HISTORY_MAX];
     int history_count;
     char **params; /* positional parameters $1..$nparams */
@@ -3070,41 +3091,59 @@ static bool path_is_exec(const char *p)
     return access(p, X_OK) == 0 && stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* Search $PATH for an executable `name`, writing its full path to out on
- * success. A name containing '/' is checked directly. A candidate that would
- * not fit in out is skipped rather than matched truncated.
+/* The search path when PATH is unset: the system's (confstr _CS_PATH), as the
+ * exec family uses, else a fixed one.
+ */
+static const char *sh_default_path(void)
+{
+    static char path[256];
+
+    if (!path[0]) {
+        size_t n = confstr(_CS_PATH, path, sizeof path);
+
+        if (n == 0 || n > sizeof path)
+            snprintf(path, sizeof path, "%s", "/bin:/sbin:/usr/bin:/usr/sbin");
+    }
+    return path;
+}
+
+/* Start one command file: start(file, argv, ctx) returns 0 once it runs, else
+ * an errno.
+ */
+typedef int (*sh_start_fn)(const char *file, char **argv, void *ctx);
+
+static int sh_start_command(char **argv, sh_start_fn start, void *ctx);
+
+struct sh_probe {
+    char *out;
+    size_t outsz;
+};
+
+/* A start that runs nothing: it takes the first executable candidate. */
+static int sh_probe_start(const char *file, char **argv, void *ctx)
+{
+    struct sh_probe *pr = ctx;
+
+    (void) argv;
+    if (!path_is_exec(file))
+        return ENOENT;
+    return (size_t) snprintf(pr->out, pr->outsz, "%s", file) < pr->outsz
+               ? 0
+               : ENAMETOOLONG;
+}
+
+/* Search $PATH for an executable `name`, as sh_start_command searches, writing
+ * its full path to out on success. A name containing '/' is checked directly. A
+ * candidate that would not fit in out is skipped rather than matched truncated.
  *
  * Returns true if found.
  */
 static bool find_in_path(const char *name, char *out, size_t outsz)
 {
-    const char *path;
-    const char *p;
+    char *argv[] = {(char *) name, NULL};
+    struct sh_probe pr = {out, outsz};
 
-    if (!name || !*name)
-        return false;
-    if (strchr(name, '/'))
-        return path_is_exec(name) &&
-               (size_t) snprintf(out, outsz, "%s", name) < outsz;
-    path = sh_value("PATH");
-    if (!path)
-        path = "/bin:/sbin:/usr/bin:/usr/sbin";
-    for (p = path;;) {
-        const char *colon = strchr(p, ':');
-        size_t dlen = colon ? (size_t) (colon - p) : strlen(p);
-        int nprint;
-
-        /* An empty entry (including a leading or trailing colon) means cwd. */
-        if (dlen == 0)
-            nprint = snprintf(out, outsz, "%s", name);
-        else
-            nprint = snprintf(out, outsz, "%.*s/%s", (int) dlen, p, name);
-        if (nprint > 0 && (size_t) nprint < outsz && path_is_exec(out))
-            return true;
-        if (!colon)
-            return false;
-        p = colon + 1;
-    }
+    return name && sh_start_command(argv, sh_probe_start, &pr) == 0;
 }
 
 /* Describe how `name` resolves, for `command`/`type`. mode 'v' prints the terse
@@ -3426,9 +3465,12 @@ static void sh_run_traps(struct sh *sh)
 {
     static bool running;
 
+    bool tail = sh->pipe_tail; /* a pipeline stage's, not the traps' */
+
     if (running)
         return;
     running = true;
+    sh->pipe_tail = false;
     for (int i = 1; i < SH_NTRAPS; i++) {
         int status = sh->last_status;
 
@@ -3441,6 +3483,7 @@ static void sh_run_traps(struct sh *sh)
                 sh->last_status = status;
         }
     }
+    sh->pipe_tail = tail;
     running = false;
 }
 
@@ -3780,6 +3823,167 @@ static void sh_reap_zombies(void)
     }
 }
 
+/* The shell a subshell runs: never looked up in PATH, which the script may have
+ * pointed elsewhere.
+ */
+#ifndef SH_SELF_PATH
+#define SH_SELF_PATH "/bin/sh"
+#endif
+
+/* The status of a command that could not be run (POSIX 2.8.2): 127 when it was
+ * not found, 126 when it was found and could not be executed.
+ */
+static int sh_exec_status(int err)
+{
+    return err == ENOENT || err == ENOTDIR ? 127 : 126;
+}
+
+/* The arguments that run file as a script of this shell, for a file that has no
+ * #! line (ENOEXEC): {"sh", "--", file, argv[1], ...}, so that neither the file
+ * nor its arguments are taken for options.
+ *
+ * Returns a malloc'd array whose strings are argv's, or NULL when out of
+ * memory.
+ */
+static char **sh_script_argv(const char *file, char **argv)
+{
+    size_t n = 0;
+    char **v;
+
+    while (argv[n])
+        n++;
+    if (!(v = malloc((n + 3) * sizeof *v)))
+        return NULL;
+    v[0] = "sh";
+    v[1] = "--";
+    v[2] = (char *) file;
+    for (size_t i = 1; i <= n; i++) /* argv[n], the NULL, too */
+        v[i + 2] = argv[i];
+    return v;
+}
+
+/* Whether file may be read as a script: its first line has no NUL byte, as bash
+ * judges. A malformed binary also fails ENOEXEC and is not shell text.
+ */
+static bool sh_is_text(const char *file)
+{
+    char buf[128];
+    ssize_t n;
+
+    /* ipc-send: utils ->
+     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
+     */
+    int fd = open(file, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        return false;
+    n = read(fd, buf, sizeof buf);
+    close(fd);
+    for (ssize_t i = 0; i < n && buf[i] != '\n'; i++)
+        if (buf[i] == '\0')
+            return false;
+    return n >= 0;
+}
+
+/* Start one command file with start; a file with no #! line runs as a script of
+ * this shell.
+ */
+static int sh_start_file(const char *file,
+                         char **argv,
+                         sh_start_fn start,
+                         void *ctx)
+{
+    int err = start(file, argv, ctx);
+    char **script;
+
+    if (err != ENOEXEC || !sh_is_text(file))
+        return err;
+    if (!(script = sh_script_argv(file, argv)))
+        return ENOMEM;
+    err = start(SH_SELF_PATH, script, ctx);
+    free(script);
+    return err;
+}
+
+/* Start the command argv[0] (POSIX 2.9.1.1): a name with a slash is the file;
+ * any other is tried in each PATH entry in turn. The search goes past a file
+ * that is missing (ENOENT, ENOTDIR, or a candidate too long to name), may not
+ * be run (EACCES), or cannot be looked up (as ELOOP), the last two reported if
+ * no later entry runs, and stops at a failure to start a file, which is its.
+ *
+ * Returns 0 once it runs, else an errno.
+ */
+static int sh_start_command(char **argv, sh_start_fn start, void *ctx)
+{
+    const char *name = argv[0];
+    const char *p = sh_value("PATH");
+    char file[PATH_MAX];
+    struct stat st;
+    int saved = ENOENT;
+
+    if (!*name)
+        return ENOENT;
+    if (strchr(name, '/'))
+        return sh_start_file(name, argv, start, ctx);
+    if (!p)
+        p = sh_default_path();
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t) (colon - p) : strlen(p);
+        int n, err;
+
+        /* An empty entry (including a leading or trailing colon) means cwd. */
+        if (dlen == 0)
+            n = snprintf(file, sizeof file, "%s", name);
+        else
+            n = snprintf(file, sizeof file, "%.*s/%s", (int) dlen, p, name);
+
+        /* A stat first: a candidate that is not there costs a lookup, not a
+         * spawn the loader has to set up and tear down.
+         */
+        bool looked = false; /* the error is the lookup's, not a start's */
+
+        if (n < 0 || (size_t) n >= sizeof file)
+            err = ENAMETOOLONG;
+        else if ((looked = stat(file, &st) < 0))
+            err = errno;
+        else
+            err = sh_start_file(file, argv, start, ctx);
+        if (err == 0)
+            return 0;
+        if (err == ENOENT || err == ENOTDIR || err == ENAMETOOLONG)
+            ;
+        else if (err == EACCES || looked)
+            saved = err; /* reported if no later entry runs */
+        else
+            return err;
+        if (!colon)
+            return saved;
+        p = colon + 1;
+    }
+}
+
+/* What sh_spawn_start passes to posix_spawn besides the file and argv. */
+struct sh_spawn_ctx {
+    pid_t *pid;
+    const posix_spawn_file_actions_t *actions;
+    const posix_spawnattr_t *attr;
+};
+
+static int sh_spawn_start(const char *file, char **argv, void *ctx)
+{
+    const struct sh_spawn_ctx *c = ctx;
+
+    return posix_spawn(c->pid, file, c->actions, c->attr, argv, sh_environ());
+}
+
+static int sh_exec_start(const char *file, char **argv, void *ctx)
+{
+    (void) ctx;
+    execv(file, argv);
+    return errno;
+}
+
 /* Spawn argv with the given fds. If pid_out is non-NULL, the pid is returned
  * via *pid_out and the function returns 0 without waiting (used to assemble a
  * pipeline that is waited on collectively). Otherwise, the call blocks on
@@ -3850,21 +4054,14 @@ static int run_external(struct sh *sh,
     /* Output the shell buffered so far must not land after the child's. */
     fflush(stdout);
     fflush(stderr);
-    char resolved[PATH_MAX];
-    if (!strchr(argv[0], '/') && !getenv("PATH") && sh_value("PATH"))
-        err = find_in_path(argv[0], resolved, sizeof(resolved))
-                  ? posix_spawn(&pid, resolved, actions_p, attr_p, argv,
-                                sh_environ())
-                  : ENOENT;
-    else
-        err =
-            posix_spawnp(&pid, argv[0], actions_p, attr_p, argv, sh_environ());
+    struct sh_spawn_ctx spawn = {&pid, actions_p, attr_p};
+    err = sh_start_command(argv, sh_spawn_start, &spawn);
     posix_spawn_file_actions_destroy(&actions);
     if (attr_p)
         posix_spawnattr_destroy(attr_p);
     if (err != EOK) {
         fprintf(stderr, "%s: %s\n", argv[0], strerror(err));
-        return 127;
+        return sh_exec_status(err);
     }
     if (sh_jc && !sh_jc_pgid) {
         sh_jc_pgid = pid;
@@ -3904,7 +4101,7 @@ fail:
     if (actions_p)
         posix_spawn_file_actions_destroy(&actions);
     fprintf(stderr, "%s: %s\n", argv[0], strerror(err));
-    return 127;
+    return sh_exec_status(err);
 }
 
 static int sh_redir_apply(int in_fd, int out_fd, int err_fd, int saved[3]);
@@ -3920,10 +4117,15 @@ static void exec_hide_fd(int fd)
 }
 
 /* `exec` with no command makes its redirections the shell's own. With one, they
- * are the command's: applied for the exec and, if it fails, taken back so the
- * shell goes on with the descriptors it had.
+ * are the command's: applied for the exec and, if it fails, taken back so an
+ * interactive shell goes on with the descriptors it had; a non-interactive one
+ * exits with the status of a command that could not be run.
  */
-static int builtin_exec(char **argv, int in_fd, int out_fd, int err_fd)
+static int builtin_exec(struct sh *sh,
+                        char **argv,
+                        int in_fd,
+                        int out_fd,
+                        int err_fd)
 {
     int saved[3];
     int err;
@@ -3949,19 +4151,14 @@ static int builtin_exec(char **argv, int in_fd, int out_fd, int err_fd)
     exec_hide_fd(err_fd);
     for (int k = 0; k < 3; k++)
         exec_hide_fd(saved[k]);
-    char resolved[PATH_MAX];
-    if (!strchr(argv[1], '/') && !getenv("PATH") && sh_value("PATH")) {
-        if (find_in_path(argv[1], resolved, sizeof(resolved)))
-            execvp(resolved, &argv[1]);
-        else
-            errno = ENOENT;
-    } else {
-        execvp(argv[1], &argv[1]);
-    }
-    err = errno;
+    err = sh_start_command(&argv[1], sh_exec_start, NULL);
+    fprintf(stderr, "%s: %s\n", argv[1], strerror(err)); /* where 2> says */
     sh_redir_restore(saved);
-    fprintf(stderr, "%s: %s\n", argv[1], strerror(err));
-    return 127;
+    if (sh->tail_depth)
+        sh->tail_exit = sh->exit_requested = true;
+    else if (!sh->interactive)
+        sh->exit_requested = true;
+    return sh_exec_status(err);
 }
 
 /* Subshell state.
@@ -3978,13 +4175,6 @@ static int builtin_exec(char **argv, int in_fd, int out_fd, int err_fd)
  * it never runs them (sh_state_run).
  */
 #define SH_STATE_MAGIC "sh-state-2"
-
-/* The shell a subshell runs: never looked up in PATH, which the script may have
- * pointed elsewhere.
- */
-#ifndef SH_SELF_PATH
-#define SH_SELF_PATH "/bin/sh"
-#endif
 
 /* Blob being built; err sticks once an allocation fails. */
 struct sh_wblob {
@@ -4040,9 +4230,13 @@ static char *sh_state_blob(struct sh *sh,
     (void) umask(mask);
 
     /* Where `set -e` is ignored (a condition), it stays ignored in the
-     * subshell.
+     * subshell. A pipeline's last stage run in a child (tail_child) keeps the
+     * suppression itself, even past a `set -e` of its own, as it would here: E
+     * is the option held but suppressed, S the suppression alone.
      */
-    if (sh->opt_errexit && !sh->errexit_suppress)
+    if (sh->errexit_suppress && sh->tail_child)
+        opts[nopt++] = sh->opt_errexit ? 'E' : 'S';
+    else if (sh->opt_errexit && !sh->errexit_suppress)
         opts[nopt++] = 'e';
     if (sh->opt_nounset)
         opts[nopt++] = 'u';
@@ -4328,6 +4522,31 @@ static void sh_unassign(char *saved)
     free(saved);
 }
 
+/* The command word of the simple command tok[a,b): its first word that is not
+ * an assignment or the target of a redirection, and the word after a `command`
+ * prefix, which sets *via_command. NULL if there is none.
+ */
+static const char *sh_command_word(struct sh_token *tok,
+                                   int a,
+                                   int b,
+                                   bool *via_command)
+{
+    *via_command = false;
+    for (int i = a; i < b; i++) {
+        if (is_redir_op(tok[i].op))
+            i++; /* and its target */
+        else if (tok[i].op != SH_WORD)
+            continue;
+        else if (*via_command) /* after `command`, even an assignment */
+            return tok[i].s;
+        else if (!strcmp(tok[i].s, "command"))
+            *via_command = true;
+        else if (!is_assignment(tok[i].s))
+            return tok[i].s;
+    }
+    return NULL;
+}
+
 /* Open the redirections in tok[a,b), left to right, into own[]: the new stdin,
  * stdout and stderr, or -1 where there is none. A `>&N` duplicates what fd N is
  * at that point, so `>f 2>&1` sends both to f: own[N] once it is redirected,
@@ -4432,11 +4651,29 @@ static int command_from_tokens(struct sh *sh,
     int nassign = 0;            /* leading NAME=value words */
     bool keep = true;           /* whether they outlive the command */
     char *saved[SH_MAX_TOKENS]; /* what they replaced, for sh_unassign */
+    bool tail = sh->pipe_tail;  /* a pipeline's last stage, run here */
     int rc;
 
+    sh->pipe_tail = false; /* this command's alone, not those it runs */
     argc = sh_open_redirs(tok, a, b, pass, own, argv);
-    if (argc < 0)
-        return 1;
+    if (argc < 0) {
+        bool via_command;
+        const char *cmd = sh_command_word(tok, a, b, &via_command);
+
+        /* A redirection error of a special builtin is a shell error (POSIX
+         * 2.8.1): status 2, and a non-interactive shell exits, unless `command`
+         * ran it or it belongs in a child shell (sub, tail), whose error it is.
+         */
+        if (!cmd || !is_special_builtin(cmd))
+            return 1;
+        if (via_command || sub || tail)
+            return 2;
+        if (sh->tail_depth)
+            sh->tail_exit = sh->exit_requested = true;
+        else if (!sh->interactive)
+            sh->exit_requested = true;
+        return 2;
+    }
     argv[argc] = NULL;
 
     /* A pending here-document feeds stdin of the pipeline's first stage (the
@@ -4451,24 +4688,34 @@ static int command_from_tokens(struct sh *sh,
 
     /* What would run inside the shell -- a lone assignment, a builtin, a
      * function -- runs in a child shell instead when `sub` is set. The child
-     * gets the words, already expanded, and the redirected fds.
+     * gets the words, already expanded, and the redirected fds. In the last
+     * stage of a pipeline (tail), run here, a special builtin, source or a
+     * function goes to a child too, as it would in dash, where every stage is a
+     * child: `x | exec cmd` does not replace this shell and its errors do not
+     * end it. Regular builtins (read, cd) and lone assignments stay here.
      */
     while (nassign < argc && is_assignment(argv[nassign]))
         nassign++;
-    if (sub && argc > 0) {
+    if ((sub || tail) && argc > 0) {
         char **cv = argv + nassign;
         int cc = argc - nassign;
         int k = cc >= 2 && !strcmp(cv[0], "command") && strcmp(cv[1], "-v") &&
                 strcmp(cv[1], "-V");
 
-        if (cc == 0 || is_builtin(cv[k]) || (!k && sh_find_func(sh, cv[0]))) {
+        bool func = !k && cc > 0 && sh_find_func(sh, cv[0]);
+
+        if (sub ? cc == 0 || is_builtin(cv[k]) || func
+                : cc > 0 && (is_special_builtin(cv[k]) ||
+                             !strcmp(cv[k], "source") || func)) {
             char *line = sh_print_argv(argv, argc);
 
             if (!line)
                 fprintf(stderr, "sh: out of memory\n");
+            sh->tail_child = !sub; /* here only for sub or tail */
             rc = line ? sh_spawn_sub(sh, 'a', &line, 1, in_fd, out_fd, err_fd,
                                      background, pid_out, argv[0])
                       : 1;
+            sh->tail_child = false;
             free(line);
             goto done;
         }
@@ -4521,7 +4768,7 @@ static int command_from_tokens(struct sh *sh,
         skip_func = 1;
     }
     if (!strcmp(argv[0], "exec")) {
-        rc = builtin_exec(argv, in_fd, out_fd, err_fd);
+        rc = builtin_exec(sh, argv, in_fd, out_fd, err_fd);
         handled = 1;
     } else {
         int saved[3];
@@ -4639,8 +4886,11 @@ static int run_pipeline(struct sh *sh,
                 /* Foreground last: spawn, then wait below for the exit status.
                  * Builtins set pid=-1 and return the status in rc.
                  */
+                if (start > a) /* else it may be one run_node_pipeline set */
+                    sh->pipe_tail = true;
                 rc = command_from_tokens(sh, tok, start, i, input, out, -1, 0,
                                          &pid, 0);
+                sh->pipe_tail = false;
                 if (pid > 0)
                     last_pid = pid;
                 else
@@ -4866,8 +5116,10 @@ static int run_list(struct sh *sh, const char *line, enum sh_op prev, int rc)
              * command aborts the enclosing command list via exit_requested.
              */
             if (sh->opt_errexit && !sh->errexit_suppress && rc != 0 &&
-                stmt[i].sep == SH_SEMI)
+                stmt[i].sep == SH_SEMI) {
                 sh->exit_requested = true;
+                sh->tail_exit = false; /* the shell's end, not a stage's */
+            }
         }
         sh_run_traps(sh);
         prev = stmt[i].sep;
@@ -5324,9 +5576,24 @@ static int run_node_pipeline(struct sh *sh, const struct sh_node *stage)
             goto out;
     }
     int saved[3];
-    if (sh_redir_apply(input, -1, -1, saved) == 0)
+    if (sh_redir_apply(input, -1, -1, saved) == 0) {
+        /* A simple command's special builtin or function goes to a child (see
+         * command_from_tokens); a compound stage runs here, where a failed exec
+         * or a special builtin's error in it does not end the shell.
+         */
+        bool compound = stage->type != SH_COMMAND;
+
+        sh->pipe_tail = !compound;
+        sh->tail_depth += compound;
         rc = stage->redirects ? run_redirected_node(sh, stage)
                               : run_node(sh, stage);
+        sh->tail_depth -= compound;
+        sh->pipe_tail = false;
+        if (sh->tail_exit) { /* it ended the stage, not the shell */
+            sh->tail_exit = false;
+            sh->exit_requested = false;
+        }
+    }
     sh_redir_restore(saved);
 out:
     close_if_needed(input);
@@ -5397,6 +5664,8 @@ static int run_node(struct sh *sh, const struct sh_node *n)
         sh->errexit_suppress++;
         rc = run_nodes(sh, n->condition);
         sh->errexit_suppress--;
+        if (sh->exit_requested) /* a failed exec ends the shell */
+            break;
         rc = run_nodes(sh, rc == 0 ? n->body : n->otherwise);
         break;
     case SH_FOR:
@@ -5410,6 +5679,10 @@ static int run_node(struct sh *sh, const struct sh_node *n)
             sh->errexit_suppress++;
             int test = run_nodes(sh, n->condition);
             sh->errexit_suppress--;
+            if (sh->exit_requested) { /* a failed exec ends the shell */
+                rc = test;
+                break;
+            }
             if ((test == 0) != (n->type == SH_WHILE) || loop_consume(sh))
                 break;
             rc = run_nodes(sh, n->body);
@@ -5970,7 +6243,9 @@ static int sh_state_run(struct sh *sh, int fd)
         goto out;
     sh->last_status = (int) blob_getn(&b, INT_MIN, INT_MAX);
     for (const char *o = blob_get(&b); o && *o; o++) {
-        sh->opt_errexit |= *o == 'e';
+        sh->opt_errexit |= *o == 'e' || *o == 'E';
+        if (*o == 'E' || *o == 'S')
+            sh->errexit_suppress = 1;
         sh->opt_nounset |= *o == 'u';
         sh->opt_xtrace |= *o == 'x';
     }
