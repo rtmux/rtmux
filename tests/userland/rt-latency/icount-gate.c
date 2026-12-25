@@ -37,6 +37,11 @@
  *   icount-gate: calibration key value
  *   icount-gate: row NAME count N samples 10 identical
  *
+ * After the gated rows it runs the rows whose server receives again, once with
+ * the server's receive made to fail and once with the send that stops the
+ * server made to fail, and each must end with the failure named, so a row that
+ * would leave a thread blocked until the run's timeout is caught.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -447,10 +452,120 @@ static int calibrate(int shift)
     return 0;
 }
 
+/* ---- forced failures ---- */
+
+/* After the gated rows the probe runs the rows whose server receives twice
+ * more, each time with one call made to fail, and each row must end with that
+ * failure named instead of leaving a thread blocked until the run's timeout.
+ * The first run points the servers at a channel id no channel has, so their
+ * first receive fails; the second points the send that stops the server at a
+ * connection id no connection has, so it fails with the channel standing. The
+ * ids are set before the server starts or before that send; the measured paths
+ * read them where they would read the row's own, so they are the same with or
+ * without a forced failure.
+ */
+#define BAD_CHID 0x3fffffff
+#define BAD_COID 0x3ffffffe
+static int fail_receive, fail_stop;
+
+/* A row's verdicts besides 0 (settled) and -1 (not repeatable): -2 setup
+ * failed, -3 the row's own sends failed, and the two that a forced failure
+ * must give.
+ */
+#define ROW_RECV_FAILED (-4)
+#define ROW_STOP_FAILED (-5)
+
+/* A failure is named as FAIL, or as forced when it is the one being forced. */
+static void row_failed(const char *name, const char *what, int forced)
+{
+    printf("icount-gate: %s %s: %s\n", forced ? "forced" : "FAIL", name, what);
+}
+
+/* A row's channel is destroyed once, by whichever of the row and its server
+ * takes the id first: the server when its receive fails, so the client's sends
+ * fail at once instead of blocking, and the row when it is done. A destroy that
+ * fails means an id was destroyed twice and is counted; the probe fails on it.
+ */
+static int destroy_failures;
+
+static int channel_take(int *chid)
+{
+    return __atomic_exchange_n(chid, -1, __ATOMIC_SEQ_CST);
+}
+
+static void channel_destroy_taken(int c)
+{
+    if (channel_destroy(c) == -1)
+        __atomic_fetch_add(&destroy_failures, 1, __ATOMIC_SEQ_CST);
+}
+
+static void channel_end(int *chid)
+{
+    int c = channel_take(chid);
+
+    if (c != -1)
+        channel_destroy_taken(c);
+}
+
+/* A server whose receive failed: flag it before the destroy releases the
+ * client, which reads the flag. A receive that fails because the row ended the
+ * channel first is the row's own shutdown and is not flagged.
+ */
+static void server_receive_failed(int *chid, volatile int *failed)
+{
+    int c = channel_take(chid);
+
+    if (c != -1) {
+        *failed = 1;
+        channel_destroy_taken(c);
+    }
+}
+
+/* The send that stops a row's server, outside the bracket. A send that fails
+ * while the channel stands would leave the server in its receive and the join
+ * waiting for it, so the channel is ended first. Returns 0, or ROW_STOP_FAILED
+ * after naming the failed send.
+ */
+static int stop_server(int coid, const void *sbuf, size_t slen, void *rbuf, size_t rlen,
+                       int *chid, const char *name)
+{
+    int c;
+
+    if (msg_send(fail_stop ? BAD_COID : coid, sbuf, slen, rbuf, rlen) != -1)
+        return 0;
+    c = channel_take(chid);
+    if (c == -1)
+        return 0; /* the server ended the channel: its failure is reported */
+    channel_destroy_taken(c);
+    row_failed(name, "the send that stops the server failed", fail_stop);
+    return ROW_STOP_FAILED;
+}
+
+/* A row's verdict once its server is done: ROW_RECV_FAILED, named, when its
+ * receive failed.
+ */
+static int row_verdict(int rc, int recv_failed, const char *name)
+{
+    if (!recv_failed)
+        return rc;
+    row_failed(name, "the server's receive failed", fail_receive);
+    return ROW_RECV_FAILED;
+}
+
+/* The verdict of a row whose send outside the bracket failed, once its server
+ * is done: the server's receive failure, or the send's own.
+ */
+static int first_send_failed(int recv_failed, const char *name)
+{
+    if (!recv_failed)
+        row_failed(name, "a send outside the bracket failed", 0);
+    return row_verdict(-3, recv_failed, name);
+}
+
 /* ---- direct IPC row ---- */
 
-static int ipc_chid;
-static volatile int ipc_stop;
+static int ipc_chid, ipc_recv_chid;
+static volatile int ipc_stop, ipc_recv_failed;
 
 static void *ipc_server(void *arg)
 {
@@ -460,10 +575,12 @@ static void *ipc_server(void *arg)
     (void) __sched_set(0, 0, SCHED_FIFO, &sp);
     for (;;) {
         struct _msg_info info;
-        int rcvid = msg_receive(ipc_chid, buf, sizeof buf, &info);
+        int rcvid = msg_receive(ipc_recv_chid, buf, sizeof buf, &info);
 
-        if (rcvid == -1)
+        if (rcvid == -1) {
+            server_receive_failed(&ipc_chid, &ipc_recv_failed);
             return NULL;
+        }
         (void) msg_reply(rcvid, 0, buf, 8);
         if (ipc_stop)
             return NULL;
@@ -476,14 +593,21 @@ static int row_ipc(uint64_t *out, int server_prio, const char *name)
     char sbuf[8] = "icount", rbuf[8];
     int coid, rc;
 
-    ipc_stop = 0;
+    ipc_stop = ipc_recv_failed = 0;
     ipc_chid = channel_create(0);
     if (ipc_chid == -1)
         return -2;
+    ipc_recv_chid = fail_receive ? BAD_CHID : ipc_chid;
     coid = connect_attach((uint32_t) 0, 0, ipc_chid, RTMUX_SIDE_CHANNEL, 0);
-    if (coid == -1 ||
-        pthread_create(&tid, NULL, ipc_server, (void *) (intptr_t) server_prio) != EOK)
+    if (coid == -1) {
+        channel_end(&ipc_chid);
         return -2;
+    }
+    if (pthread_create(&tid, NULL, ipc_server, (void *) (intptr_t) server_prio) != EOK) {
+        (void) __connect_detach((uint64_t) coid);
+        channel_end(&ipc_chid);
+        return -2;
+    }
     if (server_prio < PROBE_PRIO) {
         /* A server below this thread only runs once this one blocks: let it
          * lower its priority and reach its receive before the first send.
@@ -492,21 +616,33 @@ static int row_ipc(uint64_t *out, int server_prio, const char *name)
 
         (void) nanosleep(&ts, NULL);
     }
+    /* Once, outside the bracket, as in the copy rows: a send that fails would
+     * measure the failure. Ending the channel ends the server.
+     */
+    if (msg_send(coid, sbuf, 8, rbuf, 8) == -1) {
+        channel_end(&ipc_chid);
+        pthread_join(tid, NULL);
+        (void) __connect_detach((uint64_t) coid);
+        return first_send_failed(ipc_recv_failed, name);
+    }
     rc = MEASURE_ROW(name, (void) msg_send(coid, sbuf, 8, rbuf, 8),
                      out);
     if (server_prio < PROBE_PRIO) {
         /* Stopping a server below the client hangs the client after the
          * server's reply, so it is left blocked in its receive; the channel
-         * and connection live until the probe exits.
+         * and connection live until the probe exits. A server whose receive
+         * failed flagged it before ending the channel, which released this
+         * thread's send.
          */
-        return rc;
+        return row_verdict(rc, ipc_recv_failed, name);
     }
     ipc_stop = 1;
-    (void) msg_send(coid, sbuf, 8, rbuf, 8);
+    if (stop_server(coid, sbuf, 8, rbuf, 8, &ipc_chid, name) != 0)
+        rc = ROW_STOP_FAILED;
     pthread_join(tid, NULL);
     (void) __connect_detach((uint64_t) coid);
-    (void) channel_destroy(ipc_chid);
-    return rc;
+    channel_end(&ipc_chid);
+    return row_verdict(rc, ipc_recv_failed, name);
 }
 
 /* ---- notification row: send to a channel and take it off again ---- */
@@ -754,10 +890,10 @@ enum copy_mode {
 };
 
 static char copy_snd[COPY_MAX], copy_rcv[COPY_MAX];
-static int copy_chid;
+static int copy_chid, copy_recv_chid;
 static int copy_size;
 static enum copy_mode copy_mode;
-static volatile int copy_stop, copy_failed;
+static volatile int copy_stop, copy_failed, copy_recv_failed;
 
 static void *copy_server(void *arg)
 {
@@ -770,7 +906,7 @@ static void *copy_server(void *arg)
         int rcvid;
 
         if (copy_mode == COPY_CLAIM) {
-            rcvid = msg_receive(copy_chid, copy_rcv, COPY_HEAD, &info);
+            rcvid = msg_receive(copy_recv_chid, copy_rcv, COPY_HEAD, &info);
             if (rcvid == -1)
                 goto fail;
             if (!copy_stop &&
@@ -780,7 +916,7 @@ static void *copy_server(void *arg)
                 copy_failed = 1;
             (void) msg_reply(rcvid, 0, copy_rcv, 0);
         } else {
-            rcvid = msg_receive(copy_chid, copy_rcv, (size_t) copy_size, &info);
+            rcvid = msg_receive(copy_recv_chid, copy_rcv, (size_t) copy_size, &info);
             if (rcvid == -1)
                 goto fail;
             (void) msg_reply(rcvid, 0, copy_rcv, COPY_HEAD);
@@ -789,11 +925,7 @@ static void *copy_server(void *arg)
             return NULL;
     }
 fail:
-    /* A receive that fails would leave the client's next send without a
-     * receiver; end the channel so that send fails and the row reports it.
-     */
-    copy_failed = 1;
-    (void) channel_destroy(copy_chid);
+    server_receive_failed(&copy_chid, &copy_recv_failed);
     return NULL;
 }
 
@@ -808,47 +940,48 @@ static int row_copy(uint64_t *out, const char *name, int size,
     char rbuf[COPY_HEAD];
     int coid, rc;
 
-    copy_stop = copy_failed = 0;
+    copy_stop = copy_failed = copy_recv_failed = 0;
     copy_size = size;
     copy_mode = mode;
     memset(copy_snd, 0x5a, (size_t) size);
     copy_chid = channel_create(0);
     if (copy_chid == -1)
         return -2;
+    copy_recv_chid = fail_receive ? BAD_CHID : copy_chid;
     coid = connect_attach((uint32_t) 0, 0, copy_chid, RTMUX_SIDE_CHANNEL, 0);
     if (coid == -1) {
-        (void) channel_destroy(copy_chid);
+        channel_end(&copy_chid);
         return -2;
     }
     if (pthread_create(&tid, NULL, copy_server, NULL) != EOK) {
         (void) __connect_detach((uint64_t) coid);
-        (void) channel_destroy(copy_chid);
+        channel_end(&copy_chid);
         return -2;
     }
     /* Once, outside the bracket: a send that fails would measure the failure.
-     * The server is above this thread and waits in its receive; destroying the
-     * channel ends it.
+     * The server is above this thread and waits in its receive, unless that
+     * receive failed and ended the channel; ending it here ends the server.
      */
     if (msg_send(coid, copy_snd, (size_t) size, rbuf, sizeof rbuf) == -1) {
-        (void) __connect_detach((uint64_t) coid);
-        (void) channel_destroy(copy_chid);
+        channel_end(&copy_chid);
         pthread_join(tid, NULL);
-        return -2;
+        (void) __connect_detach((uint64_t) coid);
+        return first_send_failed(copy_recv_failed, name);
     }
     rc = MEASURE_ROW(name, (void) msg_send(coid, copy_snd, (size_t) size, rbuf,
                                            sizeof rbuf),
                      out);
     copy_stop = 1;
-    (void) msg_send(coid, copy_snd, (size_t) size, rbuf, sizeof rbuf);
+    if (stop_server(coid, copy_snd, (size_t) size, rbuf, sizeof rbuf, &copy_chid, name) != 0)
+        rc = ROW_STOP_FAILED;
     pthread_join(tid, NULL);
     (void) __connect_detach((uint64_t) coid);
-    (void) channel_destroy(copy_chid);
+    channel_end(&copy_chid);
     if (copy_failed) {
-        printf("icount-gate: FAIL %s: a read or write of the client failed\n",
-               name);
-        return -3;
+        row_failed(name, "a read or write of the client failed", 0);
+        rc = -3;
     }
-    return rc;
+    return row_verdict(rc, copy_recv_failed, name);
 }
 
 /* The size sweep: per-byte cost is the difference between two of its rows. */
@@ -1174,6 +1307,41 @@ static int row_timer_fire(int load, uint64_t *out, const char *name)
     return scale_inexact || missed ? -1 : 0;
 }
 
+/* The rows whose server receives, once with each forced failure, after the
+ * gated rows so their counts are not touched. Every row must name the failure
+ * forced on it (want); the row with a server below the client stops it with no
+ * send, so it has no stop send to force. Returns the rows that did not.
+ */
+static int forced_rows(int want, const char *what)
+{
+    uint64_t n;
+    int rows = 0, named = 0;
+
+    rows++, named += row_ipc(&n, SERVER_PRIO, "ipc round trip") == want;
+    if (fail_receive)
+        rows++, named += row_ipc(&n, PROBE_PRIO - 1, "ipc donate round trip") == want;
+    rows++, named += row_copy(&n, "ipc stepped copy", COPY_STEPPED, COPY_PLAIN) == want;
+    for (unsigned k = 0; k < sizeof sweep / sizeof *sweep; k++)
+        rows++, named += row_copy(&n, sweep[k].what, sweep[k].size, COPY_PLAIN) == want;
+    rows++, named += row_copy(&n, "ipc reply claim", CLAIM_SIZE, COPY_CLAIM) == want;
+    printf("icount-gate: %s%s named by %d of %d rows\n", named == rows ? "" : "FAIL ",
+           what, named, rows);
+    return rows - named;
+}
+
+static int forced_failures(void)
+{
+    int fails;
+
+    fail_receive = 1;
+    fails = forced_rows(ROW_RECV_FAILED, "forced receive failure");
+    fail_receive = 0;
+    fail_stop = 1;
+    fails += forced_rows(ROW_STOP_FAILED, "forced stop send failure");
+    fail_stop = 0;
+    return fails;
+}
+
 int main(void)
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
@@ -1391,8 +1559,14 @@ int main(void)
     }
     timer_unload();
 
+    fails += forced_failures();
+    if (destroy_failures) {
+        printf("icount-gate: FAIL %d channel destroy(s) failed: an id was destroyed "
+               "twice\n", destroy_failures);
+        fails++;
+    }
     if (fails) {
-        printf("icount-gate: FAIL %d row(s) not repeatable\n", fails);
+        printf("icount-gate: FAIL %d row(s) or check(s) failed\n", fails);
         return EXIT_FAILURE;
     }
     printf("icount-gate: PASS\n");
