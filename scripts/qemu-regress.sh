@@ -83,8 +83,7 @@ FDT_INITRD_DTB=
 FDT_INITRD_DTS=
 FDT_TB_DTB=
 FDT_TB_DTS=
-K3_CONFIG_TMP=
-VIRT_CONFIG_TMP=
+MACHINE_CONFIG_TMP=
 FDT_CPU_SEEN=
 FDT_CPU_BASE_OPTS=
 
@@ -96,10 +95,8 @@ cleanup()
         "${IOMMU_METADATA_ERR:-}" "${FDT_CPU_DTB:-}" "${FDT_CPU_DTS:-}" \
         "${FDT_RESV_DTB:-}" "${FDT_RESV_DTS:-}" "${FDT_INITRD_DTB:-}" \
         "${FDT_INITRD_DTS:-}" "${FDT_TB_DTB:-}" "${FDT_TB_DTS:-}" \
-        "${K3_CONFIG_TMP:-}" \
-        "${K3_CONFIG_TMP:+$K3_CONFIG_TMP.old}" \
-        "${VIRT_CONFIG_TMP:-}" \
-        "${VIRT_CONFIG_TMP:+$VIRT_CONFIG_TMP.old}"
+        "${MACHINE_CONFIG_TMP:-}" \
+        "${MACHINE_CONFIG_TMP:+$MACHINE_CONFIG_TMP.old}"
     if [ "$RESTORE_CONFIG" -eq 1 ]; then
         if [ "$HAD_CONFIG" -eq 1 ]; then
             cp "$CONFIG_SAVE" .config
@@ -2641,6 +2638,59 @@ fi
 # reports (pshut and irqoff lines from clock_handler).
 [ -n "$PROCS" ] && NEEDS_INSTRUMENTATION=1
 
+# Rewrite .config for the Kconfig choice MACHINE: drop the machine, the three
+# addresses and THEAD_MAE (a Milk-V Duo option that faults on QEMU once paging is
+# on), even from a .config that sets its own, add MACHINE and each CONFIG_ line
+# given before an optional --, and have Kconfig fill in the rest. Every line
+# given, before or after the --, must then be in the configuration.
+# arch/riscv/Makefile links at the CONFIG_KERNEL_LOAD_PA of .config, not of
+# autoconf.h. Kconfig rewrites a scratch copy, since olddefconfig.py saves the
+# file it replaces as <file>.old and the developer's .config.old must stay.
+force_machine_config()
+{
+    local machine="$1" line want
+    local -a lines=() check=()
+
+    shift
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        lines+=("$1")
+        shift
+    done
+    [ "$#" -eq 0 ] || shift
+    check=(${lines[@]+"${lines[@]}"} "$@")
+
+    if [ "$RESTORE_CONFIG" -eq 0 ]; then
+        CONFIG_SAVE="$(mktemp /tmp/rtmux-config.XXXXXX)"
+        cp .config "$CONFIG_SAVE"
+        RESTORE_CONFIG=1
+    fi
+    MACHINE_CONFIG_TMP="$(mktemp /tmp/rtmux-machine-config.XXXXXX)"
+    sed -e '/^CONFIG_MACHINE_/d' -e '/^# CONFIG_MACHINE_.* is not set$/d' \
+        -e '/^CONFIG_KERNEL_LOAD_PA=/d' -e '/^CONFIG_RAM_PA_START=/d' \
+        -e '/^CONFIG_RAM_PA_END=/d' -e '/^CONFIG_THEAD_MAE=/d' \
+        .config >"$MACHINE_CONFIG_TMP"
+    printf '\nCONFIG_%s=y\n' "$machine" >>"$MACHINE_CONFIG_TMP"
+    for line in ${lines[@]+"${lines[@]}"}; do
+        printf '%s\n' "$line" >>"$MACHINE_CONFIG_TMP"
+    done
+    # Kconfiglib is fetched on first use (mk/kconfig.mk).
+    if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
+       ! KCONFIG_CONFIG="$MACHINE_CONFIG_TMP" srctree="$TOP_DIR" \
+           "$PYTHON" tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
+        echo "qemu-regress: ${MODE}: cannot write the $machine configuration" >&2
+        exit 2
+    fi
+    for want in ${check[@]+"${check[@]}"}; do
+        grep -qxF -- "$want" "$MACHINE_CONFIG_TMP" || {
+            echo "qemu-regress: ${MODE}: $want missing from the $machine configuration" >&2
+            exit 2
+        }
+    done
+    cat "$MACHINE_CONFIG_TMP" >.config
+    rm -f "$MACHINE_CONFIG_TMP" "$MACHINE_CONFIG_TMP.old"
+    MACHINE_CONFIG_TMP=
+}
+
 if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
    [ "$NEEDS_DEBUG_INJECT" -eq 1 ] || [ "$NEEDS_STALL_DETECTOR" -eq 1 ] ||
    [ "$NEEDS_SYSLOG_SMALL" -eq 1 ] || [ "$NEEDS_MACHINE_K3" -eq 1 ] ||
@@ -2774,83 +2824,24 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         rm -f .config.bak
     fi
 
-    if [ -n "$NEEDS_RAM_PA_END" ]; then
-        if [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
-            echo "qemu-regress: ${MODE}: NEEDS_RAM_PA_END boots QEMU virt, not with NEEDS_MACHINE_K3" >&2
-            exit 2
-        fi
-        if [ "$RESTORE_CONFIG" -eq 0 ]; then
-            CONFIG_SAVE="$(mktemp /tmp/rtmux-config.XXXXXX)"
-            cp .config "$CONFIG_SAVE"
-            RESTORE_CONFIG=1
-        fi
-
-        # The modes that set a RAM bound boot QEMU virt: drop the machine, the
-        # three addresses and THEAD_MAE (a Milk-V Duo option that faults on
-        # QEMU once paging is on), even from a K3 or Duo .config, and have
-        # Kconfig write the virt defaults back around this bound, in a scratch
-        # copy as for the K3 below.
-        VIRT_CONFIG_TMP="$(mktemp /tmp/rtmux-virt-config.XXXXXX)"
-        sed -e '/^CONFIG_MACHINE_/d' -e '/^# CONFIG_MACHINE_.* is not set$/d' \
-            -e '/^CONFIG_KERNEL_LOAD_PA=/d' -e '/^CONFIG_RAM_PA_START=/d' \
-            -e '/^CONFIG_RAM_PA_END=/d' -e '/^CONFIG_THEAD_MAE=/d' \
-            .config >"$VIRT_CONFIG_TMP"
-        printf '\nCONFIG_MACHINE_QEMU_VIRT=y\nCONFIG_RAM_PA_END=%s\n' \
-            "$NEEDS_RAM_PA_END" >>"$VIRT_CONFIG_TMP"
-        if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
-           ! KCONFIG_CONFIG="$VIRT_CONFIG_TMP" srctree="$TOP_DIR" \
-               "$PYTHON" tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
-            echo "qemu-regress: ${MODE}: cannot write the RAM bound configuration" >&2
-            exit 2
-        fi
-        grep -qx "CONFIG_RAM_PA_END=$NEEDS_RAM_PA_END" "$VIRT_CONFIG_TMP" || {
-            echo "qemu-regress: ${MODE}: CONFIG_RAM_PA_END=$NEEDS_RAM_PA_END missing from the configuration" >&2
-            exit 2
-        }
-        cat "$VIRT_CONFIG_TMP" >.config
-        rm -f "$VIRT_CONFIG_TMP" "$VIRT_CONFIG_TMP.old"
-        VIRT_CONFIG_TMP=
+    if [ -n "$NEEDS_RAM_PA_END" ] && [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
+        echo "qemu-regress: ${MODE}: NEEDS_RAM_PA_END boots QEMU virt, not with NEEDS_MACHINE_K3" >&2
+        exit 2
     fi
 
-    if [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
-        if [ "$RESTORE_CONFIG" -eq 0 ]; then
-            CONFIG_SAVE="$(mktemp /tmp/rtmux-config.XXXXXX)"
-            cp .config "$CONFIG_SAVE"
-            RESTORE_CONFIG=1
-        fi
+    # The modes that set a RAM bound boot QEMU virt, whatever .config names.
+    if [ -n "$NEEDS_RAM_PA_END" ]; then
+        force_machine_config MACHINE_QEMU_VIRT \
+            "CONFIG_RAM_PA_END=$NEEDS_RAM_PA_END"
+    fi
 
-        # Drop the machine, the three addresses and THEAD_MAE, even from a K3
-        # .config that sets its own, and have Kconfig write the K3 defaults back:
-        # arch/riscv/Makefile links at the CONFIG_KERNEL_LOAD_PA of .config,
-        # not of autoconf.h. Kconfig rewrites a scratch copy, since
-        # olddefconfig.py saves the file it replaces as <file>.old and the
-        # developer's .config.old must stay.
-        K3_CONFIG_TMP="$(mktemp /tmp/rtmux-k3-config.XXXXXX)"
-        sed -e '/^CONFIG_MACHINE_/d' -e '/^# CONFIG_MACHINE_.* is not set$/d' \
-            -e '/^CONFIG_KERNEL_LOAD_PA=/d' -e '/^CONFIG_RAM_PA_START=/d' \
-            -e '/^CONFIG_RAM_PA_END=/d' -e '/^CONFIG_THEAD_MAE=/d' \
-            .config >"$K3_CONFIG_TMP"
-        printf '\nCONFIG_MACHINE_SPACEMIT_K3=y\n' >>"$K3_CONFIG_TMP"
-        # Kconfiglib is fetched on first use (mk/kconfig.mk).
-        if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
-           ! KCONFIG_CONFIG="$K3_CONFIG_TMP" srctree="$TOP_DIR" \
-               "$PYTHON" tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
-            echo "qemu-regress: ${MODE}: cannot write the K3 configuration" >&2
-            exit 2
-        fi
-        # The mode tests these defaults, and a wrong RAM bound still boots on
-        # virt, so check all three before installing the configuration.
-        for want in CONFIG_KERNEL_LOAD_PA=0x102200000 \
-                    CONFIG_RAM_PA_START=0x100000000 \
-                    CONFIG_RAM_PA_END=0x500000000; do
-            grep -qx "$want" "$K3_CONFIG_TMP" || {
-                echo "qemu-regress: ${MODE}: $want missing from the K3 configuration" >&2
-                exit 2
-            }
-        done
-        cat "$K3_CONFIG_TMP" >.config
-        rm -f "$K3_CONFIG_TMP" "$K3_CONFIG_TMP.old"
-        K3_CONFIG_TMP=
+    # The K3 modes test the K3 defaults, and a wrong RAM bound still boots on
+    # virt, so check all three.
+    if [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
+        force_machine_config MACHINE_SPACEMIT_K3 -- \
+            CONFIG_KERNEL_LOAD_PA=0x102200000 \
+            CONFIG_RAM_PA_START=0x100000000 \
+            CONFIG_RAM_PA_END=0x500000000
     fi
 
     # Force regeneration: the sed edits above can leave .config no newer than a
