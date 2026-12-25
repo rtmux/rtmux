@@ -622,7 +622,8 @@ lands at its offset, as POSIX requires (Linux would append it). A plain
 `write()` on an `O_APPEND` open takes the size with `fstat` and writes there,
 one LKL call more than the same write without `O_APPEND`, which is one LKL write
 when its payload arrived in the receive buffer and one per 64 KiB piece
-otherwise, all under the admission lock. An inode marked
+otherwise, and an `O_SYNC` or `O_DSYNC` open adds one for the sync, all under
+the admission lock. An inode marked
 append-only (`chattr +a`), which refuses a writable open without `O_APPEND`, is
 opened with LKL's `O_APPEND` instead, and Linux then appends every write to it;
 as on Linux, `F_SETFL` cannot clear `O_APPEND` on that open (`EPERM`).
@@ -1050,8 +1051,20 @@ commit timer, no inode table initialization in the background), so that the
 timers write nothing; short memory or journal space still would. It checks that
 a copy onto the mount causes no FLUSH, also after 7 s, that a sync of the file
 and a `sync()` each do, that no FLUSH fails, and that the disk sees more after
-the guest's last reading, with the shutdown sweep run. `lkl-fsd-flush-fail` checks that a
-failed FLUSH is `EIO` to the client.
+the guest's last reading, with the shutdown sweep run. Between the two,
+`lkl-fsd-sync-test` checks that a `write()`, a `pwrite()` and a native write on
+an `O_SYNC` open, an `O_DSYNC` open and an open given `O_DSYNC` by `F_SETFL`
+each raise dev-nvme's FLUSH counter and cost one LKL call more in `/stats`, and
+that a plain write, and one after `F_SETFL` clears `O_DSYNC`, raise neither.
+`lkl-fsd` answers such a write only after `fsync` (`O_SYNC`) or `fdatasync`
+(`O_DSYNC` alone) of the LKL file, on both write routes; when that fails the
+write fails with the sync's error, but its bytes stay in the file (whether they
+reached the disk is unknown) and, as on Linux, the descriptor's offset stays
+where it was, also for a plain `write()`; a positioned write (`pwrite()`, the
+native write) leaves the offset alone either way. `lkl-fsd-flush-fail` checks
+that a failed FLUSH is `EIO` to the client, from `fsync` and from each of those
+flagged writes (`lkl-fsd-sync-test fail`, which also checks the byte and the
+offset).
 
 ### lkl-fsd operation examples
 
