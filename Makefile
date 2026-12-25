@@ -50,7 +50,7 @@ GUEST_DEPS = check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-timer-modes check-hart-watchdog check-smp-bringup
-.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline
+.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline check-timer-overdue
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps hooks uninstall-hooks check-git-hooks check-quick
@@ -252,7 +252,7 @@ ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
 endif
 	$(Q)tmp=$(abspath $@).tmp; trap 'rm -f "$$tmp"' EXIT; \
 	    owners=$$(scripts/gen-perm-fixtures.sh $(INITRAMFS_DIR)) \
-	    && (cd $(INITRAMFS_DIR) && find . | sort | cpio -H newc -o) > $$tmp 2>/dev/null \
+	    && (cd $(INITRAMFS_DIR) && find . | LC_ALL=C sort | cpio -H newc -o) > $$tmp 2>/dev/null \
 	    && $(PYTHON) scripts/cpio-set-owner.py $$tmp $$owners \
 	    && mv $$tmp $@; \
 	    status=$$?; \
@@ -1020,6 +1020,10 @@ check-spawn-storm: $(GUEST_DEPS)
 check-loader-fd-baseline: $(GUEST_DEPS)
 	$(msg) CHECK "loader inherited-fd counter baseline"
 	$(Q)./scripts/qemu-regress.sh --mode loader-fd-baseline --timeout 300
+
+check-timer-overdue: $(GUEST_DEPS)
+	$(msg) CHECK "1 ms sleep wake beside a thread create loop"
+	$(Q)./scripts/qemu-regress.sh --mode timer-overdue --timeout 300
 
 # The blocking lane exercises dense/sparse mapping-index lookups. The opt-in
 # reserve probe deliberately places roottask under memory pressure and is
