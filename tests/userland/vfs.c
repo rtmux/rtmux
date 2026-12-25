@@ -8406,6 +8406,48 @@ static void test_typed_mem_descriptor_access(void)
         (void) close(fd);
 }
 
+/* The kernel allocates from a list of at most 32 ranges. A name that unions
+ * sysram 33 times names a longer list, so an open to allocate from it is
+ * refused; an open that does not allocate, and a short union, still work.
+ */
+static void test_typed_mem_long_union(void)
+{
+    char name[33 * sizeof "sysram|"];
+    char detail[48];
+    int fd, err;
+
+    name[0] = '\0';
+    for (int i = 0; i < 33; i++)
+        strcat(strcat(name, i ? "|" : "/"), "sysram");
+
+    errno = 0;
+    fd = posix_typed_mem_open(name, O_RDWR, POSIX_TYPED_MEM_ALLOCATE);
+    err = errno;
+    if (fd != -1)
+        (void) close(fd);
+    errno = 0;
+    fd = posix_typed_mem_open(name, O_RDWR, POSIX_TYPED_MEM_ALLOCATE_CONTIG);
+    snprintf(detail, sizeof detail, "errno %d and %d", err, errno);
+    check(err == EINVAL && fd == -1 && errno == EINVAL,
+          "typed open to allocate refuses a list past the cap", detail);
+    if (fd != -1)
+        (void) close(fd);
+
+    if (geteuid() == 0) {
+        fd = posix_typed_mem_open(name, O_RDWR, POSIX_TYPED_MEM_MAP_ALLOCATABLE);
+        check(fd != -1, "typed open not to allocate takes a long list",
+              fd == -1 ? strerror(errno) : "");
+        if (fd != -1)
+            (void) close(fd);
+    }
+
+    fd = posix_typed_mem_open("/sysram|sysram", O_RDWR, POSIX_TYPED_MEM_ALLOCATE);
+    err = fd == -1 ? errno : try_map_typed_fd(fd, PROT_READ | PROT_WRITE);
+    check(err == EOK, "typed union of two names allocates", strerror(err));
+    if (fd != -1)
+        (void) close(fd);
+}
+
 static void test_memobj_handle_backed_shared_mapping(void)
 {
     enum { MAP_LEN = 4096 };
@@ -16888,6 +16930,7 @@ void test_vfs(void)
     test_memobj_metadata_typed();
     test_typed_fixed_replace_fails();
     test_typed_mem_descriptor_access();
+    test_typed_mem_long_union();
     test_memobj_handle_backed_shared_mapping();
     test_memobj_handle_backed_typed_lifecycle();
     test_memobj_readonly_shared_write_denied();
