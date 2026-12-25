@@ -15,21 +15,23 @@
  * empty bracket, which every row subtracts.
  *
  * The rows are named kernel paths: a null kernel call, a same-priority yield
- * round trip (two context switches), a direct message round trip (send,
- * receive and reply between two threads), the same with a server below the
- * client (priority donation), a notification sent and taken off again, a
- * contended mutex handed over between two threads, a message long enough to be
- * copied in steps, messages of three sizes and a server that reads and writes
- * its blocked client. Each is measured up to forty times, and a row is reported
- * only when at least ten samples give its lowest count. A timer interrupt that
- * lands in a bracket only adds instructions, so such a sample is higher and is
- * discarded; extra work on the path raises the lowest count itself and fails
- * the baseline. The lowest count is the warm path: work that runs in only some
- * samples, with warm-up and state otherwise the same, is not seen, and a row
- * that needs that is not gated here. The IPC and yield brackets span a blocked
- * endpoint, so they include the peer's executed segment; the report names that.
- * The counter reads instructions on QEMU 11 and 2^shift times that on QEMU 8.2;
- * calibration finds which and reports every count in instructions.
+ * round trip (two context switches), a direct message round trip (send, receive
+ * and reply between two threads), the same with a server below the client
+ * (priority donation), a notification sent and taken off again, a contended
+ * mutex handed over between two threads, a message long enough to be copied in
+ * steps, messages of three sizes, a server that reads and writes its blocked
+ * client, and a timed semaphore wait satisfied before its timeout with 1 and
+ * with 256 far-future timers armed (which must cost the same). Each is measured
+ * up to forty times, and a row is reported only when at least ten samples give
+ * its lowest count. A timer interrupt that lands in a bracket only adds
+ * instructions, so such a sample is higher and is discarded; extra work on the
+ * path raises the lowest count itself and fails the baseline. The lowest count
+ * is the warm path: work that runs in only some samples, with warm-up and state
+ * otherwise the same, is not seen, and a row that needs that is not gated here.
+ * The IPC and yield brackets span a blocked endpoint, so they include the
+ * peer's executed segment; the report names that. The counter reads
+ * instructions on QEMU 11 and 2^shift times that on QEMU 8.2; calibration finds
+ * which and reports every count in instructions.
  *
  * Output lines, parsed by scripts/qemu-regress.sh:
  *   icount-gate: calibration key value
@@ -42,6 +44,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -503,12 +506,26 @@ static void *sem_peer(void *arg)
     return NULL;
 }
 
+/* A deadline timeout_ns from now on CLOCK_REALTIME, sem_timedwait's clock. */
+static const struct timespec *deadline_in(long timeout_ns)
+{
+    static struct timespec ts;
+
+    (void) clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += timeout_ns;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return &ts;
+}
+
 /* One sample: post the peer's semaphore (it becomes ready, same priority, so
  * no preemption), wait on ours (this thread blocks on a sync chain, the peer
  * runs, posts and blocks again). It covers a sync wait, a wake and two
  * switches on one hart.
  */
-static int row_sync_pair(sem_t *pair, uint64_t *out)
+static int row_sync_pair(sem_t *pair, long timeout_ns, uint64_t *out)
 {
     pthread_t tid;
     int rc;
@@ -519,9 +536,24 @@ static int row_sync_pair(sem_t *pair, uint64_t *out)
     if (pthread_create(&tid, NULL, sem_peer, pair) != EOK)
         return -2;
     sched_yield();
-    rc = MEASURE_ROW("sync wait and wake round trip",
-                     ((void) sem_post(&pair[0]), (void) sem_wait(&pair[1])),
-                     out);
+    if (timeout_ns) {
+        int bad = 0;
+
+        rc = MEASURE_ROW("timed sync wait satisfied before its timeout",
+                         ((void) (bad |= sem_post(&pair[0]) != 0),
+                          (void) (bad |= sem_timedwait(&pair[1],
+                                                       deadline_in(timeout_ns)) != 0)),
+                         out);
+        if (bad) {
+            printf("icount-gate: FAIL timed-wait-early: a post or timed wait "
+                   "failed\n");
+            rc = -2; /* fails the row, whatever the other pairs gave */
+        }
+    } else {
+        rc = MEASURE_ROW("sync wait and wake round trip",
+                         ((void) sem_post(&pair[0]), (void) sem_wait(&pair[1])),
+                         out);
+    }
     sem_stop = 1;
     (void) sem_post(&pair[0]);
     pthread_join(tid, NULL);
@@ -530,14 +562,14 @@ static int row_sync_pair(sem_t *pair, uint64_t *out)
     return rc;
 }
 
-static int row_sync(uint64_t *out)
+static int row_sync(long timeout_ns, uint64_t *out)
 {
     uint64_t settled_low = UINT64_MAX, any_low = UINT64_MAX;
 
     /* A settled pair wins over any unsettled one, whatever their counts. */
     for (int i = 0; i < SYNC_PAIRS; i++) {
         uint64_t n;
-        int rc = row_sync_pair(sem_pairs[i], &n);
+        int rc = row_sync_pair(sem_pairs[i], timeout_ns, &n);
 
         if (rc == -2)
             return rc;
@@ -737,6 +769,43 @@ static const struct {
     {"ipc-copy-1024", "ipc copy of 1024 bytes", 1024},
     {"ipc-copy-4096", "ipc copy of 4096 bytes", 4096},
 };
+
+/* ---- timed sync rows: the same, with a timeout the wake beats ---- */
+
+/* The wait arms a timeout 2 ms out, taken in the bracket so every sample's
+ * is the same distance away: the earliest timer armed, so that the post that
+ * satisfies the wait first cancels it and the kernel finds the next deadline
+ * among the rest. Background timers, armed an hour out at one deadline so
+ * they share one wheel slot, are the rest: the count must not depend on how
+ * many there are.
+ */
+#define TIMED_BG_MAX 256
+#define TIMED_TIMEOUT_NS 2000000L
+
+static int row_timed(int background, uint64_t *out)
+{
+    static timer_t bg[TIMED_BG_MAX];
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec far = {0};
+    int made = 0, rc;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &far.it_value) != 0)
+        return -2;
+    far.it_value.tv_sec += 3600;
+    far.it_value.tv_nsec = 0;
+    for (; made < background; made++) {
+        if (timer_create(CLOCK_MONOTONIC, &ev, &bg[made]) != 0)
+            break;
+        if (timer_settime(bg[made], TIMER_ABSTIME, &far, NULL) != 0) {
+            (void) timer_delete(bg[made]);
+            break;
+        }
+    }
+    rc = made == background ? row_sync(TIMED_TIMEOUT_NS, out) : -2;
+    while (made > 0)
+        (void) timer_delete(bg[--made]);
+    return rc;
+}
 
 /* ---- object row: create and free a kernel object ---- */
 
@@ -1075,7 +1144,7 @@ int main(void)
     else
         fails++;
 
-    rc = row_sync(&n);
+    rc = row_sync(0, &n);
     if (rc == 0)
         printf("icount-gate: row sync-roundtrip count %llu samples %d "
                "identical\n",
@@ -1090,6 +1159,31 @@ int main(void)
                (unsigned long long) n, SAMPLES);
     else
         fails++;
+
+    {
+        static const int backgrounds[] = {1, TIMED_BG_MAX};
+        enum { N = sizeof backgrounds / sizeof backgrounds[0] };
+        uint64_t counts[N];
+        int settled_both = 1;
+
+        for (int i = 0; i < N; i++) {
+            rc = row_timed(backgrounds[i], &counts[i]);
+            settled_both &= rc == 0;
+            if (rc == 0)
+                printf("icount-gate: row timed-wait-early-%d count %llu samples %d "
+                       "identical\n",
+                       backgrounds[i], (unsigned long long) counts[i], SAMPLES);
+            else
+                fails++;
+        }
+        if (settled_both && counts[0] != counts[1]) {
+            printf("icount-gate: FAIL timed-wait-early: %llu instructions with %d "
+                   "background timers, %llu with %d\n",
+                   (unsigned long long) counts[0], backgrounds[0],
+                   (unsigned long long) counts[1], backgrounds[1]);
+            fails++;
+        }
+    }
 
     rc = row_object(&n);
     if (rc == 0)
@@ -1183,7 +1277,7 @@ int main(void)
 
         snprintf(name, sizeof name, "timer arm in the middle, %d armed",
                  timer_loads[i]);
-        int gated = timer_loads[i] == 1 || timer_loads[i] == 128;
+        int gated = timer_loads[i] == 1;
 
         rc = row_timer_arm_middle(timer_loads[i], &n, name);
         if (rc != 0) {
@@ -1194,10 +1288,10 @@ int main(void)
                    "%d identical\n",
                    timer_loads[i], (unsigned long long) n, SAMPLES);
         else
-            /* Repeatable within a build, but it moved by 18 between builds:
-             * where the system's own timers fall in the slot moves with the
-             * boot, and with it the walk to this row's place. Printed, not
-             * gated.
+            /* Repeatable within a build, but it moved between builds (by 18
+             * at 16 and 1024 armed, and by 6 at 128): where the system's own
+             * timers fall in the slot moves with the boot, and with it the
+             * walk to this row's place. Printed, not gated.
              */
             printf("icount-gate: info %s count %llu samples %d identical\n",
                    name, (unsigned long long) n, SAMPLES);

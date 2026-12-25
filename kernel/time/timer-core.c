@@ -165,7 +165,7 @@ static void timer_note_deadline(ktimer_t *tip)
 {
     uint64_t deadline, cur;
 
-    if (tip->clockid == CLOCK_SOFTTIME || tip->pending)
+    if (tip->clockid == CLOCK_SOFTTIME)
         return;
     deadline = timer_deadline_mono(tip);
 
@@ -183,11 +183,14 @@ static void timer_note_deadline(ktimer_t *tip)
     timer_kick_boot_clock();
 }
 
+/* The earliest hardware deadline of all armed timers. A queue holds one clock
+ * base, each slot is sorted by itime.nsec, and timer_deadline_mono preserves
+ * that order, so a slot's first entry that is not CLOCK_SOFTTIME is its
+ * earliest: the walk stops there instead of visiting every armed timer.
+ */
 static void timer_recompute_deadline(void)
 {
     struct timer_queue *queue;
-    ktimer_t *tip;
-    ktimer_t *first;
     unsigned i;
     uint64_t next = ~(uint64_t) 0;
 
@@ -195,12 +198,16 @@ static void timer_recompute_deadline(void)
         if (queue->num_active == 0)
             continue;
         for (i = 0; i <= queue->mask; i++) {
-            first = (ktimer_t *) &queue->slot[i];
-            for (tip = first->link.next; tip != first; tip = tip->link.next) {
-                if (tip->clockid != CLOCK_SOFTTIME && !tip->pending) {
+            ktimer_t *first = (ktimer_t *) &queue->slot[i];
+
+            for (ktimer_t *tip = first->link.next; tip != first;
+                 tip = tip->link.next) {
+                if (tip->clockid != CLOCK_SOFTTIME) {
                     uint64_t deadline = timer_deadline_mono(tip);
+
                     if (deadline < next)
                         next = deadline;
+                    break;
                 }
             }
         }
@@ -424,9 +431,6 @@ static void timer_rearm(ktimer_t *tip, enum fire_source src)
         q->num_active -= 1;
     }
 
-    /* Keep pending NULL so any reader treats the timer as armable. */
-    tip->pending = NULL;
-
     if (tip->itime.interval_nsec == 0) {
         timer_drop_target(tip);
         tip->flags =
@@ -486,7 +490,7 @@ static ktimer_t *timer_fire(ktimer_t *tip)
 
     next = tip->link.next;
     CRASHCHECK(!next);
-    if (tip->pending || !tip->queue) {
+    if (!tip->queue) {
         /* Already fired or being deleted */
         return next;
     }
@@ -516,7 +520,7 @@ static ktimer_t *timer_fire(ktimer_t *tip)
         tip->itime.interval_nsec = 0;
     }
 
-    /* Still queued and not pending: nothing above changed either. */
+    /* Still queued: nothing above changed either. */
     prev = tip->link.prev;
     timer_rearm(tip, FS_INTR);
     if (prev->link.next == tip) {
@@ -1053,7 +1057,6 @@ void rdecl timer_free(process_t *prp, ktimer_t *tip)
     WHEEL_UNLOCK();
 
     CRASHCHECK(tip->queue);
-    CRASHCHECK(tip->pending);
 #ifndef NDEBUG
     /* A settime of this timer is still inside its own lock: it would write the
      * freed timer and put it on the wheel.

@@ -49,7 +49,6 @@ the exact configuration of that run.
 | Timer disarm of the earliest timer, 1024 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 1024 others armed, instruction count |
 | Timer disarm of a timer behind 1024 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of a timer behind 1024 others, instruction count |
 | Timer arm into the middle of 1 other, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 1 other, instruction count |
-| Timer arm into the middle of 128 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 128 others, instruction count |
 | Timer wake lateness on a non-boot hart while another hart works the shared timer wheel | measured, TCG-dependent; reported, not a budget | Timer Wheel Coupling section below (`timer-coupling`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: four-hart TCG lateness, reported with the cause not isolated |
 
 ## Measurement Block Format
@@ -5756,6 +5755,19 @@ The rows below are the segments gated so far:
   that a priority change racing the wake is never lost (`ready_queue_prio`),
   and by a further 10 when the wake came to look for a queued settle of the
   thread's priority (`thread_note_wakeup`);
+- timed wait satisfied early (`timed-wait-early-1`, `timed-wait-early-256`): the
+  semaphore round trip with a `sem_timedwait` deadline 2 ms out, taken per
+  sample, that the peer's post beats, so the wait arms the earliest timer and
+  its wake cancels it, and the kernel finds the next deadline
+  (`timer_recompute_deadline`) with one and with 256 far-future timers armed at
+  one deadline (one wheel slot). The two must be equal, and the probe fails when
+  they are not: the recompute stops in each slot at its first entry that is not
+  CLOCK_SOFTTIME, as each slot is sorted and the TOD conversion keeps the order.
+  Before that it walked every armed timer with interrupts off,
+  and the rows were 9319 and 12124, about 11 instructions per timer; the walk of the
+  slot an insert lands in, which still grows with the timers that hash there, is
+  not in these rows, nor is a slot's run of leading CLOCK_SOFTTIME entries, which
+  the recompute still walks;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -5815,15 +5827,16 @@ The rows below are the segments gated so far:
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128 and
   1024 other timers armed far behind it. Disarming the earliest timer rebuilds
-  the cached earliest deadline by a walk of every armed timer, so its count
-  grows by 11 instructions per armed timer (925, 1089, 2321, 12177); disarming
-  a timer behind the others walks nothing and costs 831 at any load. The arm
-  rows put a timer in the middle of the others, which the sorted insert reaches
-  by a walk from the slot's ends, so they grow too (1030, 1066, 1300, 3316).
-  The rows for 1 and 128 others are gated; the rows for 16 and 1024 are printed
-  as `info` lines and not gated, because each moved by 18 between builds (see
-  Timer Wheel Coupling). The wheel has four slots and never grows, so the walks
-  are linear in the armed count. The armed count is the probe's plus the few
+  the cached earliest deadline by a walk that stops at the first hardware timer
+  of each of the wheel's sorted slots, so its count does not grow with the armed
+  count (909 with 1 other armed, 921 with 16, 128 and 1024); disarming a timer
+  behind the others walks nothing and costs 832 at any load. The arm rows put a
+  timer in the middle of the others, which the sorted insert reaches by a walk
+  from the slot's ends, so they grow (1028, 1064, 1298, 3332).
+  The row for 1 other is gated; the rows for 16, 128 and 1024 are printed as
+  `info` lines and not gated, because each moved between builds (see Timer
+  Wheel Coupling). The wheel has four slots and never grows, so the
+  insert walk is linear in the armed count. The armed count is the probe's plus the few
   timers the system holds, the same on every run of one build. A disarm sample
   that reads no more than the disarm of a timer behind the others is dropped,
   because a timer the system holds came due before the probe's and it was not
@@ -5982,6 +5995,44 @@ samples: 10
 max-count: 5443
 p99-count: 5443
 budget-count: 5443
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timed semaphore wait satisfied before its timeout, one far-future timer armed, instruction count
+unit: count
+gate-row: timed-wait-early-1
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 9297
+p99-count: 9297
+budget-count: 9297
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timed semaphore wait satisfied before its timeout, 256 far-future timers armed, instruction count
+unit: count
+gate-row: timed-wait-early-256
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 9297
+p99-count: 9297
+budget-count: 9297
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6164,14 +6215,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 925
-p99-count: 925
-budget-count: 925
+max-count: 909
+p99-count: 909
+budget-count: 909
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6183,14 +6234,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1089
-p99-count: 1089
-budget-count: 1089
+max-count: 921
+p99-count: 921
+budget-count: 921
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6202,14 +6253,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2321
-p99-count: 2321
-budget-count: 2321
+max-count: 921
+p99-count: 921
+budget-count: 921
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6221,14 +6272,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 12177
-p99-count: 12177
-budget-count: 12177
+max-count: 921
+p99-count: 921
+budget-count: 921
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6240,14 +6291,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 831
-p99-count: 831
-budget-count: 831
+max-count: 832
+p99-count: 832
+budget-count: 832
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6259,33 +6310,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1030
-p99-count: 1030
-budget-count: 1030
-histogram-artifact: build/lkl-logs/icount-gate-1.log
-```
-
-```rt-budget
-class: Timer arm into the middle of 128 others, instruction count
-unit: count
-gate-row: timer-arm-middle-128
-command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
-compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
-clock-shift: 1
-target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
-platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
-kernel-git-sha: unknown
-samples: 10
-max-count: 1300
-p99-count: 1300
-budget-count: 1300
+max-count: 1028
+p99-count: 1028
+budget-count: 1028
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6309,40 +6341,43 @@ so they are exact and repeat. The walk that rebuilds the cached earliest deadlin
 the earliest timer is disarmed (`timer_deactivate_locked`), when a TOD step
 refreshes the deadlines, and in the clock interrupt after any timer fires
 (`timer_expiry`). Its cost is the row for the earliest timer less the row for a
-timer behind the others (831 instructions: the call, the lookup and the
-unlink):
+timer behind the others (832 instructions: the call, the lookup and the
+unlink). Each slot is kept sorted, so the walk stops at a slot's first entry
+that is not `CLOCK_SOFTTIME`; it reads at most a few entries of each of the four
+slots, whatever the armed count:
 
 | Armed timers besides the one disarmed | 1 | 16 | 128 | 1024 |
 | --- | --- | --- | --- | --- |
-| Disarm of the earliest timer | 925 | 1089 | 2321 | 12177 |
-| The walk alone | 94 | 258 | 1490 | 11346 |
-| Arm into the middle (16 and 1024 not gated) | 1030 | 1066 | 1300 | 3316 |
-| Clock interrupt that fires a timer (lowest of 40, not gated) | 1655 | 1822 | 3054 | 12910 |
+| Disarm of the earliest timer | 909 | 921 | 921 | 921 |
+| The walk alone | 77 | 89 | 89 | 89 |
+| Arm into the middle (16, 128 and 1024 not gated) | 1028 | 1064 | 1298 | 3332 |
+| Clock interrupt that fires a timer (lowest of 40, not gated) | 1649 | 1665 | 1665 | 1665 |
 
-The walk is 11 instructions per armed timer from 16 to 1024 (a fixed 82 and 11
-for each), and the clock interrupt that fires a timer grows by the same 11
-because it runs the same walk. The sorted insert grows by about 2
+The walk no longer grows with the armed count: 77 instructions with 1 other
+armed and 89 from 16 to 1024, the difference being the slots that hold a
+timer, and the clock interrupt that fires a timer runs the same walk and is
+flat too. It still reads past the `CLOCK_SOFTTIME` timers at the head of a
+slot, which the probe arms none of. The sorted insert grows by about 2
 instructions per armed timer (2.2 from 1 to 1024), since it searches one slot of
 four from both ends. The search ends from whichever end reaches the place
 first, so the arm rows also depend on where the few timers the system holds
-fall in the slot, which moves with the boot. Five builds were measured: the
-kernels of three earlier commits and of this one, each with this probe, and the
-CI runner's build of this one. The rows for 1 and 128 timers read 1030 and 1300
-on all five, and so did every disarm row. The row for 16 timers read 1066 on
-the four local builds and 1048 on the runner's, and the row for 1024 read 3316
-on three of the local builds and 3334 on the fourth, so those two are not
-gated.
-Both are linear, because the wheel does not grow (`timer_insert` keeps its four
-slots and "accepts longer slot walks").
+fall in the slot, which moves with the boot. When these rows were added (on the
+walk of every armed timer), five builds were measured: the rows for 1 and 128
+timers read the same on all five, and so did every disarm row; the row for 16
+timers moved by 18 on one build and the row for 1024 by 18 on another, so those
+two are not gated. Once the walk stopped at each slot's head, the row for 128
+read 1298 on a local build and 1304 on the CI runner's, so it is not gated
+either. The insert is linear, because the wheel does not grow
+(`timer_insert` keeps its four slots and "accepts longer slot walks").
 
 The lock hold of the walk is its instruction count plus the few dozen of the
 disarm that surround it, all with interrupts off. QEMU's instruction clock does
-not say how long that is on a core. An estimate, not a measurement: a walk step
-is a dependent load, about 11 instructions; at one instruction per cycle on a
-1.2 GHz in-order core with the list in the cache, 1024 timers is about 10 us,
-and if every timer is an L2 hit (30 cycles each, the list being larger than a
-32 KiB first-level cache) it is about 35 us. That needs the FU740 run before it
-is a figure.
+not say how long that is on a core. An estimate, not a measurement: at one
+instruction per cycle on a 1.2 GHz in-order core, the 89-instruction walk is
+under 0.1 us, and a cache miss on each of the four slots' first entries (30
+cycles each from L2) adds about 0.1 us. The walk of every armed timer it
+replaces was about 10 us at 1024 timers, or 35 us if every timer missed the
+first-level cache. That needs the FU740 run before it is a figure.
 
 ### Lateness on another hart
 
@@ -6405,23 +6440,25 @@ waits for the FU740 run (`scripts/fu740-irqoff-budget.sh`). Against the
 100 us the file uses for one kernel entry's bounded work (`XFER_BUDGET_US`, and
 the 102.8 us pte-span ceiling) and the 250 us timer-expiry reference:
 
-- The scan alone does not exceed it at realistic counts. It is 11 instructions
-  per armed timer, 1490 at 128 timers and 11,346 at 1024, an estimated 1 to 35
-  us at the top on a 1.2 GHz core. It would take on the order of 3000 to 10,000
-  armed timers, by the same estimate, to reach 100 us. A wheel holds one timer
-  for each thread blocked with a timeout and each armed POSIX timer, which is
-  tens to hundreds on this system.
+- The scan does not exceed it. It reads the head of each of the four slots, 89
+  instructions at any armed count of the measured hardware-clock timers (it
+  also passes a slot's leading CLOCK_SOFTTIME timers, which the probe arms none
+  of), well under 1 us on a 1.2 GHz core; the walk
+  of every armed timer it replaced was 11 instructions per timer, 11,346 at 1024,
+  an estimated 10 to 35 us. A wheel holds one timer for each thread blocked with
+  a timeout and each armed POSIX timer, which is tens to hundreds on this system.
+  The sorted insert still grows with the armed count, about 2 instructions per
+  timer.
 - The shared-queue coupling does exceed the 250 us timer-expiry reference in the
   cpu2 rows (0.6 to 0.85 ms p99 against a floor of 35 to 57 us), at every
   armed count and with a scan-free disturber, but only under a tight arm and
   disarm loop on a hart, on an emulator whose hart scheduling is part of the
   figure.
 
-Reading for per-hart sleep queues: the scan does not justify it, at the
-counts above, by itself; a cheaper change (the earliest deadline kept at the
-head of each slot or in a heap, so a disarm no longer walks the wheel, and a
-wheel that grows with the armed count) would remove both linear walks without
-splitting the queue. The coupling is what per-hart sleep queues would address, because a queue per
+Reading for per-hart sleep queues: the scan does not justify it. A disarm no
+longer walks the wheel (the earliest deadline is read from the head of each
+sorted slot), and a wheel that grows with the armed count would also remove the
+insert's linear walk, all without splitting the queue. The coupling is what per-hart sleep queues would address, because a queue per
 hart takes the other harts' arms and disarms off the lock a hart's own timers
 need; whether it is worth the per-hart queues and the cross-hart deadline
 merge depends on whether a workload arms and disarms timers at a high rate on
