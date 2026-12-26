@@ -1022,8 +1022,13 @@ check-loader-fd-baseline: $(GUEST_DEPS)
 	$(Q)./scripts/qemu-regress.sh --mode loader-fd-baseline --timeout 300
 
 check-timer-overdue: $(GUEST_DEPS)
-	$(msg) CHECK "1 ms sleep wake beside a thread create loop"
-	$(Q)./scripts/qemu-regress.sh --mode timer-overdue --timeout 300
+	$(msg) CHECK "timely sleep wakes under thread churn and IPI kicks (1, 2 harts)"
+	$(Q)rc=0; \
+	CPUS=1 ./scripts/qemu-regress.sh --mode timer-overdue --timeout 300 \
+	    || { echo "  FAILED   timer-overdue (1 hart)"; rc=1; }; \
+	CPUS=2 ./scripts/qemu-regress.sh --mode timer-overdue --timeout 300 \
+	    || { echo "  FAILED   timer-overdue (2 harts)"; rc=1; }; \
+	exit $$rc
 
 check-wait-many: $(GUEST_DEPS)
 	$(msg) CHECK "waitpid with more than 256 unreaped children"

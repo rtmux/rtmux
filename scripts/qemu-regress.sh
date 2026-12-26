@@ -744,7 +744,8 @@ Options:
                     fdmem-scan (instrumented dense/sparse mapping-index test),
                     fdmem-scan-max (opt-in heap-reserve probe, 2 MiB roottask heap),
                     loader-fd-baseline (quiet zero-inherited-fd counter test),
-                    timer-overdue (1 ms sleep beside a thread create loop; CPUS=1),
+                    timer-overdue (1 ms sleep beside a thread create loop; CPUS=1;
+                      with CPUS>=2, short sleeps beside a busy boot hart instead),
                     wait-many (waitpid finds the oldest of 257 unreaped
                     children, in a 1024 MiB guest),
                     pte-partial (focused page-table, alias and zero-failure tests),
