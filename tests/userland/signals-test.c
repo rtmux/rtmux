@@ -2149,6 +2149,97 @@ static void test_waitpid_destroyed_waiter(void)
           name, "the child's status was lost");
 }
 
+/* A WNOHANG poll never waits, so a caught signal must not end it with EINTR
+ * (POSIX allows EINTR only for a call that waits), nor may it be the waiter a
+ * signal picks: a handler without SA_RESTART interrupts one registered waiter,
+ * the lowest tid, so a poll that registered took the signal from a read
+ * blocked in another thread. This thread polls a live child while a worker
+ * blocks in read() and a third thread sends the signal; each round the read
+ * must end with EINTR.
+ */
+#define NOHANG_ROUNDS 20
+
+static atomic_int nohang_fire, nohang_stop;
+
+static void *nohang_signaller(void *arg)
+{
+    (void) arg;
+    for (int r = 1; r <= NOHANG_ROUNDS; r++) {
+        while (atomic_load(&nohang_fire) < r && !atomic_load(&nohang_stop))
+            sleep_ms(1);
+        sleep_ms(5);
+        /* Stopped early: no signal may land once the default action is back. */
+        if (atomic_load(&nohang_stop))
+            break;
+        (void) kill(getpid(), SIGUSR1);
+    }
+    return NULL;
+}
+
+static void test_waitpid_nohang_no_eintr(void)
+{
+    static const char name[] = "waitpid WNOHANG leaves the signal to a blocked read";
+    char *argv[] = {"sleep", "30", NULL};
+    int st = -1, rc, missed = 0, eintr = 0, other = 0;
+    pthread_t sig_t;
+    pid_t child;
+
+    if (posix_spawn(&child, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "spawn /bin/sleep failed");
+        return;
+    }
+    eintr_reset_pipe();
+    eintr_install(0);
+    atomic_store(&nohang_fire, 0);
+    atomic_store(&nohang_stop, 0);
+    if ((rc = pthread_create(&sig_t, NULL, nohang_signaller, NULL)) != 0) {
+        test_fail(name, strerror(rc));
+        goto out;
+    }
+    for (int r = 1; r <= NOHANG_ROUNDS; r++) {
+        pthread_t rd = eintr_start(EK_READ);
+        uint64_t end;
+
+        if (!rd) {
+            other++;
+            break;
+        }
+        atomic_store(&nohang_fire, r);
+        end = test_mono_ns() + 1000000000ULL;
+        do { /* at least one poll per round */
+            pid_t got = waitpid(-1, &st, WNOHANG);
+
+            if (got == -1 && errno == EINTR)
+                eintr++;
+            else if (got != 0)
+                other++;
+        } while (!eintr_wait_done(0) && test_mono_ns() < end);
+        if (!eintr_wait_done(0)) {
+            /* Missed: free the read and stop, so no byte or late signal is
+             * left for a later round.
+             */
+            missed++;
+            (void) write(ej.fds[1], "x", 1);
+            (void) pthread_join(rd, NULL);
+            break;
+        }
+        (void) pthread_join(rd, NULL);
+        if (ej.ret != -1 || ej.err != EINTR)
+            other++;
+    }
+    atomic_store(&nohang_stop, 1);
+    (void) pthread_join(sig_t, NULL);
+    check(missed == 0 && eintr == 0 && other == 0, name,
+          missed ? "a WNOHANG poll took the signal meant for a blocked read"
+          : eintr ? "a caught signal made a WNOHANG poll fail EINTR"
+                  : "a poll of a live child did not return 0, or a fixture failed");
+out:
+    eintr_uninstall();
+    eintr_close_pipe();
+    (void) kill(child, SIGKILL);
+    (void) test_waitpid(child, &st);
+}
+
 /* Every waitpid of a process reaches roottask on its one connection, which
  * holds one unblock binding for all its waiters. A second waiter's bind finds
  * that binding in place, and so does every waiter after a destroyed one, which
@@ -2632,6 +2723,7 @@ void test_signals(void)
     test_eintr();
     test_waitpid_destroyed_waiter();
     test_waitpid_shared_binding();
+    test_waitpid_nohang_no_eintr();
     test_wait_many_children();
     test_waitid_bad_args();
     test_jobctl();
