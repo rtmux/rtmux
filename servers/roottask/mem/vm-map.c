@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include <sys/trace.h>
 #include <hwres-types.h>
+#include "as.h"
 #include "mm-internal.h"
 #include "pa-pq.h"
 #include "root-process.h"
@@ -427,8 +428,17 @@ int vm_map(ioserv_context_t *ctp,
 
     if (!object &&
         ((msg->i.flags & (MAP_ANON | MAP_TYPE)) == (MAP_ANON | MAP_SHARED))) {
-        /* anonymous shared object */
+        /* An anonymous shared object. Its backing that finds no memory takes
+         * back the thread stacks other processes keep (reserve_pages), but not
+         * pid's: this request holds pid's address-space lock, which that
+         * reclaim only tries. Holding it, give pid's own back here and create
+         * the object once more, for want of memory for its backing only: a size
+         * no object can have, or roottask's own heap out of room (ENOBUFS),
+         * fails again whatever is given back.
+         */
         object = object_create(OBJECT_MEM_SHARED, msg, pid);
+        if (!object && errno == ENOMEM && as_stack_cache_purge(pid) != 0)
+            object = object_create(OBJECT_MEM_SHARED, msg, pid);
         if (!object) {
             return ENOMEM;
         }

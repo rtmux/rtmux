@@ -160,6 +160,40 @@ static void wu_inject(int fd, const char *src, int stage, int want, const char *
     check(wu_size(fd) == WU_PAGE, name, detail);
 }
 
+static pthread_mutex_t wu_gate = PTHREAD_MUTEX_INITIALIZER;
+
+/* Wait at the gate, so that a thread's stack is still its own when the next
+ * thread is made: one that ended first would hand it to that thread.
+ */
+static void *wu_gated(void *raw)
+{
+    pthread_mutex_lock(&wu_gate);
+    pthread_mutex_unlock(&wu_gate);
+    return raw;
+}
+
+/* Leave the process two default stacks kept for its next threads: two threads
+ * live at once, then joined. Returns whether both were made.
+ */
+static bool wu_keep_stacks(void)
+{
+    pthread_t th[2];
+    int made = 0;
+
+    pthread_mutex_lock(&wu_gate);
+    while (made < 2 && pthread_create(&th[made], NULL, wu_gated, NULL) == 0)
+        made++;
+    pthread_mutex_unlock(&wu_gate);
+    for (int i = made; i > 0; i--)
+        (void) pthread_join(th[i - 1], NULL);
+    return made == 2;
+}
+
+/* The child that touches the object past its end. It also keeps two thread
+ * stacks for reuse while it waits, idle: a destination mapping that failed for
+ * want of memory would get them back and try again, but the failure armed for
+ * that mapping is not one, and must stay.
+ */
 int test_write_undo_touch(void)
 {
     int fd = shm_open(WU_NAME, O_RDWR, 0);
@@ -168,6 +202,8 @@ int test_write_undo_touch(void)
     if (view == MAP_FAILED)
         return 1;
     atomic_int *stage = (atomic_int *) (view + sizeof(int));
+    if (!wu_keep_stacks())
+        return 4;
     atomic_store(stage, 1);
     if (!test_wait_flag(stage, 2, 10000))
         return 2;
