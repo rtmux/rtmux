@@ -23,12 +23,14 @@
  * returns, deliver_one picks ONE registered waiter, the lowest tid that has not
  * already been chosen, and breaks its wait with
  * thread_ctl(RTMUX_TCTL_INTERRUPT), so the call returns EINTR. A handler with
- * SA_RESTART interrupts only a call that is never restarted (poll, and select
- * without a mask, registered with __libc_wait_enter_any): any other call just
- * keeps blocking. The mask is process-wide, so a blocked signal never reaches
- * deliver_one and interrupts nobody; it does so when unblocked. Only threads
- * already inside a wrapper when the signal is delivered are eligible: a handler
- * installed while a call is already blocked does not interrupt it.
+ * SA_RESTART interrupts only a call that is never restarted: poll, select
+ * without a mask and the sleeps, registered with __libc_wait_enter_any, and
+ * pselect and ppoll, which a signal wakes through their own channel
+ * (pselect_coid) instead. Any other call just keeps blocking. The mask is
+ * process-wide, so a blocked signal never reaches deliver_one and interrupts
+ * nobody; it does so when unblocked. Only threads already inside a wrapper when
+ * the signal is delivered are eligible: a handler installed while a call is
+ * already blocked does not interrupt it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
