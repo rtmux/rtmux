@@ -11,6 +11,7 @@
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
 #include "signal-state.h"
+#include "time-util.h"
 
 int pthread_cond_timedwait(pthread_cond_t *cond,
                            pthread_mutex_t *mutex,
@@ -29,7 +30,7 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
     }
 
     pthread_testcancel();
-    t = timespec2nsec(abstime);
+    t = __rtmux_timespec2nsec(abstime); /* saturate: never wrap into the past */
 
     /* Passing a NULL for event is the same as notify = SIGEV_UNBLOCK */
     ret = __timer_timeout_r(cond->owner == RTMUX_SYNC_INITIALIZER

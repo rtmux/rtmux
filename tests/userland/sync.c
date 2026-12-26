@@ -1894,6 +1894,7 @@ static void test_pthread_mutex_timedlock_contract(void)
     atomic_int release;
     struct timespec past = {.tv_sec = 0, .tv_nsec = 0};
     struct timespec invalid = {.tv_sec = 0, .tv_nsec = 1000000000L};
+    struct timespec before_epoch = {.tv_sec = -1, .tv_nsec = 0};
     struct mutex_timedlock_holder_args arg;
     void *ret = NULL;
 
@@ -1929,11 +1930,34 @@ static void test_pthread_mutex_timedlock_contract(void)
     check(pthread_mutex_timedlock(&mutex, &past) == ETIMEDOUT,
           "pthread_mutex_timedlock timeout",
           "contended timedlock must honor an expired absolute timeout");
+    check(pthread_mutex_timedlock(&mutex, &before_epoch) == ETIMEDOUT,
+          "pthread_mutex_timedlock deadline before the epoch",
+          "contended timedlock must time out, not wait for a huge deadline");
 
     atomic_store_explicit(&release, 1, memory_order_release);
     (void) pthread_join(tid, &ret);
     check(!ret, "pthread_mutex_timedlock holder exit",
           "holder thread must unlock and exit cleanly");
+    (void) pthread_mutex_destroy(&mutex);
+
+    /* The condition wait takes its deadline through the same conversion. */
+    pthread_cond_t cond;
+
+    if (pthread_mutex_init(&mutex, NULL) != EOK) {
+        test_fail("pthread_cond_timedwait prerequisite", "mutex init failed");
+        return;
+    }
+    if (pthread_cond_init(&cond, NULL) != EOK) {
+        test_fail("pthread_cond_timedwait prerequisite", "cond init failed");
+        (void) pthread_mutex_destroy(&mutex);
+        return;
+    }
+    (void) pthread_mutex_lock(&mutex);
+    check(pthread_cond_timedwait(&cond, &mutex, &before_epoch) == ETIMEDOUT,
+          "pthread_cond_timedwait deadline before the epoch",
+          "a deadline before the epoch must time out, not wait for a huge one");
+    (void) pthread_mutex_unlock(&mutex);
+    (void) pthread_cond_destroy(&cond);
     (void) pthread_mutex_destroy(&mutex);
 }
 

@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * A queue is a single shm object holding a header (its mq_attr plus a
- * process-shared spin lock) followed by a fixed ring of message slots. This
- * reuses existing IPC — shm objects and process-shared spin locks — rather than
- * a dedicated server, per the §12 "use existing IPC where smaller" guidance.
- * mqd_t is the shm object's descriptor.
+ * process-shared mutex and two condition variables) followed by a fixed ring of
+ * message slots. This reuses existing IPC — shm objects and the kernel's
+ * physical-address-keyed process-shared sync objects — rather than a dedicated
+ * server, per the §12 "use existing IPC where smaller" guidance. mqd_t is the
+ * shm object's descriptor.
  *
  * The queue name lives in its own namespace: an mq name "/x" maps to the shm
  * object "/mq.x", so it does not collide with a plain shm_open("/x"). The
@@ -22,17 +23,24 @@
  * consult the per-descriptor O_NONBLOCK.
  *
  * Blocking (plain mq_send/mq_receive, or the timed variants without O_NONBLOCK)
- * is a bounded busy-wait: there is no process-shared condition variable, so a
- * blocked caller drops the lock, yields, and re-checks until the queue has room
- * (send) or a message (receive), or the absolute deadline passes (ETIMEDOUT);
- * an untimed call blocks indefinitely. This spends CPU while blocked; queues
- * are meant for low-rate control messages, not high-throughput streaming.
+ * sleeps on a condition variable: a sender on a full queue waits on not_full
+ * and a receiver on an empty one on not_empty, each rechecking after it wakes,
+ * until there is room or a message, or the absolute CLOCK_REALTIME deadline
+ * passes (ETIMEDOUT); an untimed call blocks indefinitely. A send signals
+ * not_empty and a receive not_full, when someone waits there. The wait is a
+ * cancellation point; a cancelled waiter passes on any signal it took, unlocks
+ * the queue and drops its mapping on the way out.
  *
- * Two limitations follow from that design and are accepted here: the shared
- * spin lock is not robust — a process killed while holding it wedges the queue
- * — and, because the operations take that lock (and the descriptor-table
- * mutex), they are not async-signal-safe despite POSIX listing mq_send/
- * mq_receive as such. Both would need a kernel-mediated queue object to fix.
+ * Limitations remain and are accepted here: the shared mutex is not robust — a
+ * process killed while holding it wedges the queue; a robust one would need the
+ * ring recovered after EOWNERDEAD — and, being process-shared, it has no
+ * priority inheritance. A process killed after a signal woke one of its waiters
+ * but before that waiter retook the lock loses that wakeup: another waiter on
+ * the same side sleeps on until the next send or receive signals again. And
+ * because the operations take that lock (and the descriptor-table mutex), they
+ * are not async-signal-safe despite POSIX listing mq_send/mq_receive as such: a
+ * handler that interrupts a queue operation on its own thread fails with
+ * EDEADLK rather than touch the ring unlocked.
  */
 
 #include <mqueue.h>
@@ -56,7 +64,9 @@
 #define MQ_DEFAULT_MSGSIZE 8192
 #define MQ_MAXMSG_LIMIT 1024
 #define MQ_MSGSIZE_LIMIT (1024 * 1024)
-#define MQ_MAGIC 0x716d7551u /* "mqQ" — set last once the queue is usable */
+#define MQ_MAGIC                                                  \
+    0x716d7552u /* set last once the queue is usable; bumped with \
+                 * the layout, so an older queue is never trusted */
 #define MQ_READY_SPINS 100000
 /* priorities are 0 .. MQ_PRIO_MAX-1; MQ_PRIO_MAX comes from <limits.h> */
 #define MQ_DESC_MAX 64 /* open mq descriptors tracked per process */
@@ -73,10 +83,44 @@ struct mq_shm {
     _Atomic unsigned
         magic; /* MQ_MAGIC once initialized; first for early read */
     struct mq_attr attr;
-    pthread_spinlock_t lock;
-    unsigned long seq_next; /* next mq_send sequence number */
+    pthread_mutex_t lock;     /* process-shared: guards attr, seq and slots */
+    pthread_cond_t not_full;  /* a sender waits here on a full queue */
+    pthread_cond_t not_empty; /* a receiver waits here on an empty queue */
+    unsigned wait_full;       /* senders waiting on not_full */
+    unsigned wait_empty;      /* receivers waiting on not_empty */
+    unsigned long seq_next;   /* next mq_send sequence number */
     /* `attr.mq_maxmsg` slots follow, each sizeof(struct mq_slot)+mq_msgsize. */
 };
+
+/* Make the header's mutex and condition variables process-shared, so every
+ * process mapping the object meets on them.
+ *
+ * Returns 0 or an errno.
+ */
+static int mq_sync_init(struct mq_shm *hdr)
+{
+    pthread_mutexattr_t ma;
+    pthread_condattr_t ca;
+    int rc;
+
+    if ((rc = pthread_mutexattr_init(&ma)) != 0)
+        return rc;
+    rc = pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+    if (rc == 0)
+        rc = pthread_mutex_init(&hdr->lock, &ma);
+    (void) pthread_mutexattr_destroy(&ma);
+    if (rc != 0)
+        return rc;
+    if ((rc = pthread_condattr_init(&ca)) != 0)
+        return rc;
+    rc = pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+    if (rc == 0)
+        rc = pthread_cond_init(&hdr->not_full, &ca);
+    if (rc == 0)
+        rc = pthread_cond_init(&hdr->not_empty, &ca);
+    (void) pthread_condattr_destroy(&ca);
+    return rc;
+}
 
 /* Round up to 8-byte alignment so each slot (and the trailing data) stays
  * naturally aligned.
@@ -251,7 +295,7 @@ static int mq_init(int fd, const struct mq_attr *attr)
     hdr->attr.mq_maxmsg = maxmsg;
     hdr->attr.mq_msgsize = msgsize;
     hdr->attr.mq_curmsgs = 0;
-    if ((rc = pthread_spin_init(&hdr->lock, PTHREAD_PROCESS_SHARED)) != 0) {
+    if ((rc = mq_sync_init(hdr)) != 0) {
         (void) munmap(hdr, hdrmap);
         errno = rc;
         return -1;
@@ -378,8 +422,9 @@ int mq_unlink(const char *name)
 }
 
 /* Map a queue from its descriptor for one operation. The mapping is per-call
- * (simple, if not the fastest); the shared spin lock lives in the underlying
- * physical memory, so it serializes across separate mappings of the object.
+ * (simple, if not the fastest); the shared mutex and condition variables live
+ * in the underlying physical memory, which the kernel keys them by, so they
+ * work across separate mappings of the object.
  */
 static struct mq_shm *mq_map(int fd, size_t *sizep)
 {
@@ -399,7 +444,7 @@ static struct mq_shm *mq_map(int fd, size_t *sizep)
 
     /* Trust the mapping only if it is a fully-initialized queue whose ring
      * actually fits — a stray or corrupt fd must not let the slot math walk off
-     * the mapping or spin on a garbage lock.
+     * the mapping or wait on a garbage lock.
      */
     if (atomic_load_explicit(&hdr->magic, memory_order_acquire) != MQ_MAGIC ||
         hdr->attr.mq_maxmsg <= 0 || hdr->attr.mq_maxmsg > MQ_MAXMSG_LIMIT ||
@@ -444,13 +489,62 @@ static int mq_abstime_bad(const struct timespec *abstime)
     return abstime && (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L);
 }
 
-/* Decide whether a full (send) or empty (receive) queue should keep blocking.
- * Returns 0 after yielding, so the caller retries; returns -1 with errno set
- * when it should give up: EAGAIN for O_NONBLOCK, EINVAL for a malformed
- * deadline, ETIMEDOUT once the deadline has passed.
+/* Lock the queue. A lock that fails, such as an error-checking EDEADLK from a
+ * signal handler that interrupted this thread inside a queue operation, must
+ * not go on to touch the ring unlocked and then release the interrupted
+ * caller's hold.
+ *
+ * Returns 0, or -1 with errno set.
  */
-static int mq_block_wait(int flags, const struct timespec *abstime)
+static int mq_lock(struct mq_shm *hdr)
 {
+    int rc = pthread_mutex_lock(&hdr->lock);
+
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    return 0;
+}
+
+/* A cancelled wait leaves with the queue locked: drop the waiter count, pass on
+ * a signal it may have taken to its own side, unlock the queue and drop the
+ * mapping.
+ */
+struct mq_held {
+    struct mq_shm *hdr;
+    size_t size;
+    pthread_cond_t *cond;
+    unsigned *waiters;
+};
+
+static void mq_cancel_cleanup(void *arg)
+{
+    struct mq_held *h = arg;
+
+    (*h->waiters)--;
+    (void) pthread_cond_signal(h->cond);
+    (void) pthread_mutex_unlock(&h->hdr->lock);
+    (void) munmap(h->hdr, h->size);
+}
+
+/* Wait, with the queue locked, for a full (send) or empty (receive) queue to
+ * change: on cond, counted in *waiters, which the other side signals.
+ *
+ * Returns 0 once woken, so the caller rechecks; returns -1 with errno set when
+ * it should give up: EAGAIN for O_NONBLOCK, EINVAL for a malformed deadline,
+ * ETIMEDOUT once the deadline has passed. The lock is held again either way.
+ */
+static int mq_block_wait(struct mq_shm *hdr,
+                         size_t size,
+                         pthread_cond_t *cond,
+                         unsigned *waiters,
+                         int flags,
+                         const struct timespec *abstime)
+{
+    struct mq_held held = {hdr, size, cond, waiters};
+    int rc;
+
     if (flags & O_NONBLOCK) {
         errno = EAGAIN;
         return -1;
@@ -463,8 +557,20 @@ static int mq_block_wait(int flags, const struct timespec *abstime)
         errno = ETIMEDOUT;
         return -1;
     }
-    sched_yield();
-    return 0;
+    (*waiters)++;
+    pthread_cleanup_push(mq_cancel_cleanup, &held);
+    rc = abstime ? pthread_cond_timedwait(cond, &hdr->lock, abstime)
+                 : pthread_cond_wait(cond, &hdr->lock);
+    pthread_cleanup_pop(0);
+    (*waiters)--;
+
+    /* A timeout rechecks the queue first: a signal that raced it was meant for
+     * this waiter, so it takes the room or message rather than strand it.
+     */
+    if (rc == 0 || rc == ETIMEDOUT)
+        return 0;
+    errno = rc;
+    return -1;
 }
 
 static int mq_send_core(mqd_t mqdes,
@@ -477,6 +583,7 @@ static int mq_send_core(mqd_t mqdes,
     size_t size;
     int flags, ret = -1;
 
+    pthread_testcancel(); /* a cancellation point even when it need not wait */
     if (msg_prio >= MQ_PRIO_MAX) {
         errno = EINVAL;
         return -1;
@@ -498,8 +605,9 @@ static int mq_send_core(mqd_t mqdes,
         goto out;
     }
 
+    if (mq_lock(hdr) == -1)
+        goto out;
     for (;;) {
-        pthread_spin_lock(&hdr->lock);
         if (hdr->attr.mq_curmsgs < hdr->attr.mq_maxmsg) {
             for (long i = 0; i < hdr->attr.mq_maxmsg; i++) {
                 struct mq_slot *slot = mq_slot_at(hdr, i);
@@ -517,18 +625,20 @@ static int mq_send_core(mqd_t mqdes,
                     break;
                 }
             }
-            pthread_spin_unlock(&hdr->lock);
+            if (hdr->wait_empty)
+                (void) pthread_cond_signal(&hdr->not_empty);
             ret = 0;
-            goto out;
+            break;
         }
-        pthread_spin_unlock(&hdr->lock);
 
         /* Queue full: O_NONBLOCK fails fast, a timed call honors its deadline,
          * an untimed call blocks (abstime NULL never times out).
          */
-        if (mq_block_wait(flags, abstime) == -1)
-            goto out;
+        if (mq_block_wait(hdr, size, &hdr->not_full, &hdr->wait_full, flags,
+                          abstime) == -1)
+            break;
     }
+    pthread_mutex_unlock(&hdr->lock);
 out:
     (void) munmap(hdr, size);
     return ret;
@@ -545,6 +655,7 @@ static ssize_t mq_receive_core(mqd_t mqdes,
     int flags;
     ssize_t ret = -1;
 
+    pthread_testcancel(); /* a cancellation point even when it need not wait */
     if (msg_len != 0 && !msg_ptr) {
         errno = EFAULT;
         return -1;
@@ -562,8 +673,9 @@ static ssize_t mq_receive_core(mqd_t mqdes,
         goto out;
     }
 
+    if (mq_lock(hdr) == -1)
+        goto out;
     for (;;) {
-        pthread_spin_lock(&hdr->lock);
         if (hdr->attr.mq_curmsgs != 0) {
             struct mq_slot *best = NULL;
 
@@ -585,17 +697,19 @@ static ssize_t mq_receive_core(mqd_t mqdes,
             ret = (ssize_t) best->mq_len;
             best->mq_used = 0;
             hdr->attr.mq_curmsgs--;
-            pthread_spin_unlock(&hdr->lock);
-            goto out;
+            if (hdr->wait_full)
+                (void) pthread_cond_signal(&hdr->not_full);
+            break;
         }
-        pthread_spin_unlock(&hdr->lock);
 
         /* Queue empty: O_NONBLOCK fails fast, a timed call honors its deadline,
          * an untimed call blocks (abstime NULL never times out).
          */
-        if (mq_block_wait(flags, abstime) == -1)
-            goto out;
+        if (mq_block_wait(hdr, size, &hdr->not_empty, &hdr->wait_empty, flags,
+                          abstime) == -1)
+            break;
     }
+    pthread_mutex_unlock(&hdr->lock);
 out:
     (void) munmap(hdr, size);
     return ret;
@@ -646,9 +760,14 @@ int mq_getattr(mqd_t mqdes, struct mq_attr *attr)
         return -1;
     if (!(hdr = mq_map((int) mqdes, &size)))
         return -1;
-    pthread_spin_lock(&hdr->lock);
+    if (mq_lock(hdr) == -1) {
+        int e = errno;
+        (void) munmap(hdr, size);
+        errno = e;
+        return -1;
+    }
     *attr = hdr->attr;
-    pthread_spin_unlock(&hdr->lock);
+    pthread_mutex_unlock(&hdr->lock);
     attr->mq_flags = flags & O_NONBLOCK; /* per-descriptor, not shared */
     (void) munmap(hdr, size);
     return 0;
@@ -670,9 +789,14 @@ int mq_setattr(mqd_t mqdes, const struct mq_attr *attr, struct mq_attr *oattr)
     if (oattr) {
         if (!(hdr = mq_map((int) mqdes, &size)))
             return -1;
-        pthread_spin_lock(&hdr->lock);
+        if (mq_lock(hdr) == -1) {
+            int e = errno;
+            (void) munmap(hdr, size);
+            errno = e;
+            return -1;
+        }
         *oattr = hdr->attr;
-        pthread_spin_unlock(&hdr->lock);
+        pthread_mutex_unlock(&hdr->lock);
         oattr->mq_flags = old & O_NONBLOCK;
         (void) munmap(hdr, size);
     }

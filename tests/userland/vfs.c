@@ -15226,6 +15226,388 @@ static void test_mqueue_blocking(void)
           "mqblock cleanup", "expected 0");
 }
 
+/* A blocked mq_send or mq_receive sleeps on the queue instead of retrying, so a
+ * SCHED_FIFO caller above its peer on the same hart lets the peer run.
+ */
+#define MQSLEEP_MSGS 1000
+#define MQSLEEP_PRIO_LOW 10
+#define MQSLEEP_PRIO_HIGH 30
+
+struct mq_peer {
+    mqd_t mq;
+    int moved;          /* messages sent or received */
+    int err;            /* errno of the first failure, or 0 */
+    int timed;          /* a 2 s deadline per call, so a stuck peer fails */
+    char got;           /* the byte a single receive returned */
+};
+
+static void mq_deadline(struct timespec *ts, long ms)
+{
+    (void) clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+static void *mq_peer_send(void *raw)
+{
+    struct mq_peer *p = raw;
+    struct timespec ts;
+
+    for (; p->moved < MQSLEEP_MSGS; p->moved++) {
+        int v = p->moved;
+
+        mq_deadline(&ts, 2000);
+        if (mq_timedsend(p->mq, (const char *) &v, sizeof v, 0, &ts) == -1) {
+            p->err = errno;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void *mq_peer_receive(void *raw)
+{
+    struct mq_peer *p = raw;
+    struct timespec ts;
+    char buf[16];
+    int v;
+
+    for (; p->moved < MQSLEEP_MSGS; p->moved++) {
+        mq_deadline(&ts, 2000);
+        if (mq_timedreceive(p->mq, buf, sizeof buf, NULL, &ts) !=
+            (ssize_t) sizeof v) {
+            p->err = errno;
+            break;
+        }
+        memcpy(&v, buf, sizeof v);
+        if (v != p->moved) {
+            p->err = EPROTO; /* lost or reordered */
+            break;
+        }
+    }
+    return NULL;
+}
+
+/* One receive (or, with no room, one send of 'x'); timed when asked. */
+static void *mq_peer_once(void *raw)
+{
+    struct mq_peer *p = raw;
+    struct timespec ts;
+    char buf[16];
+    ssize_t n;
+
+    if (p->timed)
+        mq_deadline(&ts, 5000); /* past test_thread_blocked's 3 s */
+    n = p->timed ? mq_timedreceive(p->mq, buf, sizeof buf, NULL, &ts)
+                 : mq_receive(p->mq, buf, sizeof buf, NULL);
+    if (n == 1) {
+        p->got = buf[0];
+        p->moved = 1;
+    } else {
+        p->err = errno;
+    }
+    return NULL;
+}
+
+static void *mq_peer_send_once(void *raw)
+{
+    struct mq_peer *p = raw;
+
+    if (mq_send(p->mq, "x", 1, 0) == 0)
+        p->moved = 1;
+    else
+        p->err = errno;
+    return NULL;
+}
+
+/* Both threads on the pinned hart: receiver_high puts the receiver above the
+ * sender, otherwise the sender is above.
+ */
+static void mq_fifo_pair(const char *label, int receiver_high)
+{
+    const char *name = "/rtmux-mqfifo";
+    struct mq_attr attr = {.mq_maxmsg = 4, .mq_msgsize = 16};
+    struct mq_peer rx = {0}, tx = {0};
+    pthread_t rt, st;
+    bool made_r, made_s;
+    mqd_t mq;
+
+    (void) mq_unlink(name);
+    mq = mq_open(name, O_CREAT | O_RDWR, 0600, &attr);
+    if (mq == (mqd_t) -1) {
+        test_fail(label, strerror(errno));
+        return;
+    }
+    rx.mq = tx.mq = mq;
+    /* The higher one first: it blocks before its peer exists. */
+    if (receiver_high) {
+        made_r = condloan_create(&rt, MQSLEEP_PRIO_HIGH, mq_peer_receive, &rx);
+        made_s = condloan_create(&st, MQSLEEP_PRIO_LOW, mq_peer_send, &tx);
+    } else {
+        made_s = condloan_create(&st, MQSLEEP_PRIO_HIGH, mq_peer_send, &tx);
+        made_r = condloan_create(&rt, MQSLEEP_PRIO_LOW, mq_peer_receive, &rx);
+    }
+    if (made_r)
+        (void) pthread_join(rt, NULL);
+    if (made_s)
+        (void) pthread_join(st, NULL);
+    check(made_r && made_s && rx.moved == MQSLEEP_MSGS &&
+              tx.moved == MQSLEEP_MSGS && rx.err == 0 && tx.err == 0,
+          label, "each side must move every message in order");
+    if (!(made_r && made_s && rx.moved == MQSLEEP_MSGS))
+        printf("    sent %d (%s), received %d (%s)\n", tx.moved,
+               strerror(tx.err), rx.moved, strerror(rx.err));
+    (void) mq_close(mq);
+    (void) mq_unlink(name);
+}
+
+/* Join t once it has ended; a thread still blocked after 3 s is left detached,
+ * so a lost wakeup fails the case instead of hanging the run.
+ */
+static bool mq_reap(pthread_t t)
+{
+    if (test_thread_blocked(t, STATE_DEAD))
+        return pthread_join(t, NULL) == 0;
+    (void) pthread_detach(t);
+    return false;
+}
+
+/* CPU time thread tid uses while blocked for 100 ms, in microseconds; -1 when
+ * the clock cannot be read.
+ */
+static long mq_blocked_cpu_us(pthread_t tid)
+{
+    struct timespec a, b;
+    clockid_t clk;
+
+    if (pthread_getcpuclockid(tid, &clk) != 0 || clock_gettime(clk, &a) != 0)
+        return -1;
+    sleep_ms(100);
+    if (clock_gettime(clk, &b) != 0)
+        return -1;
+    return (long) ((b.tv_sec - a.tv_sec) * 1000000L +
+                   (b.tv_nsec - a.tv_nsec) / 1000L);
+}
+
+/* A caller blocked on an empty (or full) queue spends 100 ms asleep. */
+static void mq_blocked_asleep(const char *label, int sender)
+{
+    const char *name = "/rtmux-mqasleep";
+    struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 16};
+    static struct mq_peer p; /* a thread left blocked must not use a stack */
+    char buf[16];
+    bool blocked;
+    pthread_t t;
+    long us;
+
+    memset(&p, 0, sizeof p);
+    (void) mq_unlink(name);
+    p.mq = mq_open(name, O_CREAT | O_RDWR, 0600, &attr);
+    if (p.mq == (mqd_t) -1) {
+        test_fail(label, strerror(errno));
+        return;
+    }
+    if (sender && mq_send(p.mq, "f", 1, 0) != 0) {
+        test_fail(label, "could not fill the queue");
+        goto out;
+    }
+    if (pthread_create(&t, NULL, sender ? mq_peer_send_once : mq_peer_once,
+                       &p) != 0) {
+        test_fail(label, "pthread_create");
+        goto out;
+    }
+    blocked = test_thread_blocked(t, STATE_CONDVAR);
+    us = mq_blocked_cpu_us(t);
+    if (sender)
+        (void) mq_receive(p.mq, buf, sizeof buf, NULL);
+    else
+        (void) mq_send(p.mq, "r", 1, 0);
+    if (!mq_reap(t)) {
+        test_fail(label, "the blocked caller was never woken");
+        goto out;
+    }
+    check(blocked && us >= 0 && us < 5000 && p.moved == 1, label,
+          "the caller must sleep on the queue, not retry");
+    if (!(blocked && us >= 0 && us < 5000))
+        printf("    blocked %d, %ld us of CPU in 100 ms\n", blocked, us);
+out:
+    (void) mq_close(p.mq);
+    (void) mq_unlink(name);
+}
+
+/* Microseconds from abstime to now. */
+static long mq_late_us(const struct timespec *abstime)
+{
+    struct timespec now;
+
+    (void) clock_gettime(CLOCK_REALTIME, &now);
+    return (now.tv_sec - abstime->tv_sec) * 1000000L +
+           (now.tv_nsec - abstime->tv_nsec) / 1000L;
+}
+
+/* How late a bare 50 ms pthread_cond_timedwait returns here: the platform's
+ * own timer and wakeup latency, which a queue's timed call cannot beat.
+ */
+static long mq_base_late_us(void)
+{
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+    struct timespec ts;
+    long late;
+
+    (void) pthread_mutex_lock(&m);
+    mq_deadline(&ts, 50);
+    while (pthread_cond_timedwait(&c, &m, &ts) == 0)
+        ;
+    late = mq_late_us(&ts);
+    (void) pthread_mutex_unlock(&m);
+    return late;
+}
+
+/* Microseconds one mq_getattr takes, the least of three: the per-call mapping a
+ * timed call also pays once its wait ends.
+ */
+static long mq_op_us(mqd_t mq)
+{
+    struct mq_attr a;
+    long best = -1;
+
+    for (int i = 0; i < 3; i++) {
+        struct timespec t0, t1;
+        long us;
+
+        (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+        (void) mq_getattr(mq, &a);
+        (void) clock_gettime(CLOCK_MONOTONIC, &t1);
+        us = (t1.tv_sec - t0.tv_sec) * 1000000L +
+             (t1.tv_nsec - t0.tv_nsec) / 1000L;
+        if (best < 0 || us < best)
+            best = us;
+    }
+    return best;
+}
+
+/* The timed variants end within a tick of the deadline; a cancelled receiver
+ * takes nothing and leaves no waiter behind, so the next one gets the message.
+ */
+/* A 50 ms timed send (on a full queue) or receive (on an empty one) ends with
+ * ETIMEDOUT no earlier than its deadline and at most bound_us after it.
+ */
+static void mq_timed_late(mqd_t mq, int send, long bound_us)
+{
+    const char *what = send ? "mq_timedsend" : "mq_timedreceive";
+    struct timespec ts;
+    char buf[16], name[96];
+    long late_us;
+    int rc;
+
+    mq_deadline(&ts, 50);
+    rc = send ? mq_timedsend(mq, "g", 1, 0, &ts)
+              : (int) mq_timedreceive(mq, buf, sizeof buf, NULL, &ts);
+    late_us = mq_late_us(&ts);
+    snprintf(name, sizeof name, "%s blocked to ETIMEDOUT", what);
+    check(rc == -1 && errno == ETIMEDOUT, name, "the queue never changed");
+    snprintf(name, sizeof name, "%s ends within a tick of a bare wait and one call",
+             what);
+    check(late_us >= 0 && late_us <= bound_us, name,
+          "it must neither return early nor overshoot");
+    printf("    %s %ld us past the deadline\n", what, late_us);
+}
+
+static void mq_timed_and_cancelled(void)
+{
+    const char *name = "/rtmux-mqcancel";
+    struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 16};
+    static struct mq_peer c, n; /* as in mq_blocked_asleep */
+    struct timespec ts, res;
+    void *ret = NULL;
+    char buf[16];
+    long base_us, op_us, tick_us, bound_us;
+    bool blocked;
+    pthread_t t;
+    mqd_t mq;
+
+    (void) mq_unlink(name);
+    mq = mq_open(name, O_CREAT | O_RDWR, 0600, &attr);
+    if (mq == (mqd_t) -1) {
+        test_fail("mq timed/cancel open", strerror(errno));
+        return;
+    }
+    tick_us = clock_getres(CLOCK_REALTIME, &res) == 0
+                  ? res.tv_sec * 1000000L + res.tv_nsec / 1000L
+                  : 1000L;
+    if (tick_us < 1000L)
+        tick_us = 1000L;
+    base_us = mq_base_late_us();
+    op_us = mq_op_us(mq);
+    bound_us = base_us + op_us + tick_us;
+
+    printf("    a bare condvar wait %ld us late, one mq_getattr %ld us, "
+           "tick %ld us\n",
+           base_us, op_us, tick_us);
+    mq_timed_late(mq, 0, bound_us);
+    (void) mq_send(mq, "f", 1, 0);
+    mq_timed_late(mq, 1, bound_us);
+    (void) mq_receive(mq, buf, sizeof buf, NULL);
+
+    memset(&c, 0, sizeof c);
+    memset(&n, 0, sizeof n);
+    c.mq = n.mq = mq;
+    c.timed = n.timed = 1;
+    if (pthread_create(&t, NULL, mq_peer_once, &c) != 0) {
+        test_fail("mq cancel create", "pthread_create");
+        goto out;
+    }
+    blocked = test_thread_blocked(t, STATE_CONDVAR);
+    (void) pthread_cancel(t);
+    if (!test_thread_blocked(t, STATE_DEAD) || pthread_join(t, &ret) != 0) {
+        test_fail("mq_timedreceive is a cancellation point",
+                  "the cancelled receiver did not end");
+        goto out;
+    }
+    check(blocked && ret == PTHREAD_CANCELED && c.moved == 0,
+          "mq_timedreceive is a cancellation point",
+          "a receiver cancelled while blocked must end cancelled");
+    if (pthread_create(&t, NULL, mq_peer_once, &n) != 0) {
+        test_fail("mq cancel second create", "pthread_create");
+        goto out;
+    }
+    blocked = test_thread_blocked(t, STATE_CONDVAR);
+    mq_deadline(&ts, 2000);
+    check(mq_timedsend(mq, "c", 1, 0, &ts) == 0,
+          "mq send after a cancelled receiver",
+          "the queue must not be left locked");
+    if (!mq_reap(t)) {
+        test_fail("a cancelled receiver leaves no waiter behind",
+                  "the next receiver was never woken");
+        goto out;
+    }
+    check(blocked && n.moved == 1 && n.got == 'c',
+          "a cancelled receiver leaves no waiter behind",
+          "the next blocked receiver must get the message");
+out:
+    (void) mq_close(mq);
+    (void) mq_unlink(name);
+}
+
+static void test_mqueue_sleeps(void)
+{
+    mq_blocked_asleep("a blocked mq_receive sleeps", 0);
+    mq_blocked_asleep("a blocked mq_send sleeps", 1);
+    mq_timed_and_cancelled();
+    if (test_pin_mask(1u) != 0) {
+        test_fail("mq FIFO pin", strerror(errno));
+        return;
+    }
+    mq_fifo_pair("SCHED_FIFO mq receiver above its sender on one hart", 1);
+    mq_fifo_pair("SCHED_FIFO mq sender above its receiver on one hart", 0);
+    (void) test_pin_mask(~0U);
+}
+
 /* fd-relative *at: a descriptor opened with an absolute path resolves relative
  * paths for openat/fstatat/faccessat/readlinkat; error precedence holds.
  */
@@ -16309,6 +16691,7 @@ void test_vfs(void)
     test_mqueue_lifecycle();
     test_mqueue_transfer();
     test_mqueue_blocking();
+    test_mqueue_sleeps();
     test_pipe_read_write_transport();
     test_native_file_io();
     test_posix_io_size_overflow_guards();
