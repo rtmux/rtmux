@@ -5816,6 +5816,9 @@ The rows below are the segments gated so far:
   reap with 13 slots, about 68000 with 73). It rose by 56 when a kept stack's
   map entries came to carry a mark, set when the exit keeps the stack and
   cleared when the next create takes it (`EXTRA_FLAG_STACK_KEPT`).
+  It fell by 16 when the allocator's lock came to be taken through the mutex
+  fast path and kernel wait directly, without the `pthread_mutex_lock`
+  wrapper (`__libc_untracked_lock`), as the create allocates.
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6150,9 +6153,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32633
-p99-count: 32633
-budget-count: 32633
+max-count: 32617
+p99-count: 32617
+budget-count: 32617
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
+#include "pthread-ulock-debug.h"
 
 int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr)
 {
@@ -25,6 +26,7 @@ int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr)
         sync_type_create_r(RTMUX_SYNC_MUTEX_FREE, (sync_t *) mutex, attr));
     if (ret != EOK)
         return ret;
+    __ulock_debug_forget(mutex);
 
     /* The kernel seeds count from the protocol only; translate the attr mutex
      * TYPE into the NONRECURSIVE/NOERRORCHECK count bits that the lock,

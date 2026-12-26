@@ -11,6 +11,7 @@
 #include <atomic.h>
 #include <sys/rtmux-core.h>
 #include "pthread-key.h"
+#include "pthread-ulock-debug.h"
 #include "cpucfg.h"
 #include "signal-state.h"
 
@@ -81,6 +82,7 @@ void pthread_exit(void *value_ptr)
         }
     }
 
+    __ulock_debug_thread_exit();
     (void) thread_destroy_r(0, -1, value_ptr);
 #ifdef __GNUC__
     for (;;)

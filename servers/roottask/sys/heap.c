@@ -30,7 +30,11 @@
 #include <generated/autoconf.h>
 #endif
 #include "heap-stats.h"
+#ifdef MALLOC_HOST_TEST
 #include "root-mutex.h"
+#else
+#include <sys/untracked-lock.h>
+#endif
 
 #define ROOTTASK_HEAP_PAGE 4096
 
@@ -63,7 +67,8 @@ static unsigned nfree;
 /* A priority-inheritance mutex, statically initialized so that taking it needs
  * no user allocation (see alloc_mutex in lib/libc/alloc/malloc-core.c): a
  * spinner on a lock held by a preempted lower-priority thread of the same hart
- * would never let the holder run.
+ * would never let the holder run. malloc takes it through the backing-store
+ * hooks, so it is taken with __libc_untracked_lock, untracked by ULOCK_DEBUG.
  */
 #ifdef MALLOC_HOST_TEST
 static pthread_mutex_t ext_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -84,12 +89,20 @@ void __crt_lesscore(void *p, size_t n);
 
 static void ext_acquire(void)
 {
+#ifdef MALLOC_HOST_TEST
     root_mutex_lock(&ext_mutex);
+#else
+    __libc_untracked_lock(&ext_mutex);
+#endif
 }
 
 static void ext_release(void)
 {
+#ifdef MALLOC_HOST_TEST
     (void) pthread_mutex_unlock(&ext_mutex);
+#else
+    __libc_untracked_unlock(&ext_mutex);
+#endif
 }
 
 void roottask_heap_stats(struct roottask_heap_stats *st)

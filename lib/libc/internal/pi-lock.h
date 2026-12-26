@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <time.h>
 
 #ifdef RTMUX_SYNC_INITIALIZER
@@ -31,18 +32,20 @@
  * without the lock, so a contended inheriting lock keeps waiting where a plain
  * one would have blocked: EAGAIN means the kernel had no turnstile to give.
  * Sleep, letting a lower-priority owner run and release it, as roottask's
- * root_mutex_lock does, keeping the caller's errno. Any other error would leave
- * the caller going on unlocked: trap. That includes EDEADLK, a re-lock by the
- * owner or a cycle of mutexes the kernel saw hold at once, both bugs here.
+ * root_mutex_lock does. The nap is the raw timer, which leaves errno alone:
+ * nanosleep() would register the caller in the signal state, under a mutex the
+ * lock-order checker tracks, and these locks are taken inside it. Any other
+ * error would leave the caller going on unlocked: trap. That includes EDEADLK,
+ * a re-lock by the owner or a cycle of mutexes the kernel saw hold at once,
+ * both bugs here.
  */
 static inline bool __libc_pi_lock_again(int err)
 {
     if (err == EAGAIN) {
-        struct timespec delay = {.tv_nsec = 1000000};
-        int saved = errno;
+        uint64_t ns = 1000000;
 
-        (void) nanosleep(&delay, NULL);
-        errno = saved;
+        (void) __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_NANOSLEEP, NULL,
+                                 &ns, NULL);
         return true;
     }
     if (err)
