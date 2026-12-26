@@ -33,6 +33,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/ftype.h>
+#include <devctl.h>
+#include <devctl/misc.h>
 #include <sys/iomsg.h>
 #include <sys/pathmsg.h>
 #include <sys/rtmux-core.h>
@@ -277,4 +279,54 @@ void test_pipe_list_churn(void)
         return;
     }
     check(code == CHURN_OK, name, why[code]);
+}
+
+/* --pipe-write-alloc-failure: a blocking write larger than the pipe moves what
+ * fits, then waits for room for the rest. When its waiting entry cannot be had
+ * (the pipe server's next one fails, DEVCTL_PIPE_DEBUG_FAIL_BLOCK), the write
+ * must fail before it moves a byte: one that failed after a partial move would
+ * have a retry write those bytes twice. A short write that follows is then all
+ * the reader finds. The arm exists on a CONFIG_DEBUG_INJECT build only;
+ * elsewhere the case is skipped.
+ */
+#define PWA_TOTAL (4 * PIPE_BUF)
+#define PWA_MARK 64
+
+int pipe_write_alloc_failure(void)
+{
+    static unsigned char out[PWA_TOTAL], in[PWA_TOTAL];
+    const char *name = "a pipe write that cannot get its waiting entry fails "
+                       "before it moves a byte";
+    char detail[96];
+    ssize_t wrote, mark, got = 0, r;
+    int fds[2], err;
+
+    for (size_t i = 0; i < sizeof out; i++)
+        out[i] = (unsigned char) (i * 7 + 1);
+    if (pipe(fds) != 0) {
+        test_fail(name, "pipe failed");
+        return 0;
+    }
+    if (devctl(fds[1], DEVCTL_PIPE_DEBUG_FAIL_BLOCK, NULL, 0, NULL) != EOK) {
+        (void) close(fds[0]);
+        (void) close(fds[1]);
+        return TC_EXIT_SKIP;
+    }
+    wrote = write(fds[1], out, sizeof out);
+    err = errno;
+
+    /* Nonblocking, so bytes the failed write left behind fail the case rather
+     * than block it on a full pipe.
+     */
+    mark = fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0 ? write(fds[1], out, PWA_MARK) : -2;
+    (void) close(fds[1]);
+    while (got < (ssize_t) sizeof in && (r = read(fds[0], in + got, sizeof in - (size_t) got)) > 0)
+        got += r;
+    (void) close(fds[0]);
+    snprintf(detail, sizeof detail, "write %zd (errno %d), then %zd, read %zd", wrote, err, mark,
+             got);
+    check(wrote == -1 && err == ENOMEM && mark == PWA_MARK && got == PWA_MARK &&
+              memcmp(in, out, PWA_MARK) == 0,
+          name, detail);
+    return 0;
 }

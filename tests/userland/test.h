@@ -128,6 +128,7 @@ int notification_clamp_child(const char *mode,
                              const char *pid_arg,
                              const char *chid_arg);
 int disconnect_under_alloc_failure(void);
+int pipe_write_alloc_failure(void);
 int thread_create_alloc_failure(void);
 struct stall_watch {
     pid_t pid;

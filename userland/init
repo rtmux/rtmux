@@ -303,6 +303,9 @@ if test "$rtmux_run" = "debug-inject"; then
         /bin/pipe &
     fi
     stage waitfor /dev/pipe 10
+    # A pipe write that cannot get its waiting entry must fail before it moves
+    # a byte, so a retry writes nothing twice.
+    stage suite --pipe-write-alloc-failure
     # An exit deferred by a held _PROC_EXIT claim must finish; live servers
     # still receive UNBLOCK when a client is killed.
     stage suite --exit-unblock
