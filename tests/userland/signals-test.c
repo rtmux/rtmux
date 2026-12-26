@@ -2557,6 +2557,226 @@ static void test_eintr_cancel_purge(void)
     eintr_close_pipe();
 }
 
+/* ---- a timed wait that starts while the signal-state lock is held ---- */
+
+/* A timed wait registers as an interruptible waiter, under libc's signal-state
+ * lock, once a handler without SA_RESTART is installed. Registering after the
+ * timeout is armed lost the timeout when that lock was contended: the wake from
+ * the lock ended it, and the wait then blocked with no deadline. Here a
+ * low-priority thread reinstalls such a handler in a loop, so it holds the lock
+ * most of its time, and a higher one wakes from a raw sleep (which takes no
+ * libc lock) at varying points, preempting it, and starts a 100 ms timed wait.
+ * Each wait must time out within 1 s; the test thread, above both, ends one
+ * that does not. On one hart the old order failed the unnamed semaphore, the
+ * condition variable and poll; on four the threads seldom meet. A named
+ * semaphore's sem_trywait registers (its read does) before the timeout is
+ * armed, which settles the contention first, so its case here only checks
+ * that the wait still times out.
+ */
+enum { TL_SEM, TL_NAMED_SEM, TL_COND, TL_POLL };
+
+#define TL_ROUNDS 24
+#define TL_ENOUGH 10
+#define TL_LIMIT_MS 1000
+
+static struct {
+    volatile int stop, in_sigaction, done;
+    uint64_t start_ms; /* atomic: when the current wait began, 0 between */
+    int kind, bad, contended;
+    sem_t sem, *named;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int pipefd[2];
+} tl;
+
+static void tl_handler(int signo)
+{
+    (void) signo;
+}
+
+static uint64_t tl_now_ms(void)
+{
+    return test_mono_ns() / 1000000u;
+}
+
+/* Sleep without libc's nanosleep, which would register as a waiter. */
+static void tl_nap(uint64_t ns)
+{
+    (void) __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_NANOSLEEP, NULL,
+                             &ns, NULL);
+}
+
+static void *tl_hammer(void *arg)
+{
+    struct sigaction sa;
+
+    (void) arg;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = tl_handler;
+    while (!tl.stop) {
+        tl.in_sigaction = 1;
+        (void) sigaction(SIGUSR2, &sa, NULL);
+        tl.in_sigaction = 0;
+    }
+    return NULL;
+}
+
+/* One timed wait with a 100 ms deadline: 0 when it timed out. */
+static int tl_wait_once(void)
+{
+    struct timespec ts;
+    int r;
+
+    if (tl.kind == TL_POLL) {
+        struct pollfd p = {.fd = tl.pipefd[0], .events = POLLIN};
+
+        return poll(&p, 1, 100) == 0 ? 0 : -1;
+    }
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 100000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    if (tl.kind == TL_COND) {
+        pthread_mutex_lock(&tl.mu);
+        r = pthread_cond_timedwait(&tl.cv, &tl.mu, &ts);
+        pthread_mutex_unlock(&tl.mu);
+        return r == ETIMEDOUT ? 0 : -1;
+    }
+    r = sem_timedwait(tl.kind == TL_SEM ? &tl.sem : tl.named, &ts);
+    return r == -1 && errno == ETIMEDOUT ? 0 : -1;
+}
+
+static void *tl_waiter(void *arg)
+{
+    (void) arg;
+    for (int i = 0; i < TL_ROUNDS && !tl.stop; i++) {
+        uint64_t t0;
+
+        tl_nap(20000u + (uint64_t) (i % 7) * 13000u);
+        tl.contended += tl.in_sigaction;
+        t0 = tl_now_ms();
+        __atomic_store_n(&tl.start_ms, t0, __ATOMIC_RELEASE);
+        if (tl_wait_once() != 0 || tl_now_ms() - t0 >= TL_LIMIT_MS)
+            tl.bad = 1;
+        __atomic_store_n(&tl.start_ms, 0, __ATOMIC_RELEASE);
+        /* Enough waits have started under the lock to have shown the bug. */
+        if (tl.bad || tl.contended >= TL_ENOUGH)
+            break;
+    }
+    tl.done = 1;
+    return NULL;
+}
+
+/* End a wait that outlived its limit. */
+static void tl_unblock(void)
+{
+    if (tl.kind == TL_SEM)
+        (void) sem_post(&tl.sem);
+    else if (tl.kind == TL_NAMED_SEM)
+        (void) sem_post(tl.named);
+    else if (tl.kind == TL_POLL)
+        (void) !write(tl.pipefd[1], "x", 1);
+    else {
+        pthread_mutex_lock(&tl.mu);
+        pthread_cond_signal(&tl.cv);
+        pthread_mutex_unlock(&tl.mu);
+    }
+}
+
+static void test_timed_wait_lock_held_kind(int kind)
+{
+    static const char *const names[] = {
+        "timed wait: sem_timedwait times out with the signal lock held",
+        "timed wait: named sem_timedwait times out with the signal lock held",
+        "timed wait: pthread_cond_timedwait times out with the signal lock held",
+        "timed wait: poll times out with the signal lock held",
+    };
+    struct sched_param sp;
+    pthread_t hammer, waiter;
+    int policy, hung = 0;
+    const char *fail = NULL;
+    char detail[96];
+
+    memset(&tl, 0, sizeof tl);
+    tl.kind = kind;
+    tl.pipefd[0] = tl.pipefd[1] = -1;
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) != 0 ||
+        sem_init(&tl.sem, 0, 0) != 0 ||
+        pthread_mutex_init(&tl.mu, NULL) != 0 ||
+        pthread_cond_init(&tl.cv, NULL) != 0 || pipe(tl.pipefd) != 0 ||
+        (kind == TL_NAMED_SEM &&
+         (tl.named = kill_sem("tl", 0, 1)) == SEM_FAILED)) {
+        tl.named = NULL;
+        fail = "setup failed";
+        goto out;
+    }
+    if (test_start_thread(&hammer, SCHED_FIFO, sp.sched_priority - 2,
+                          tl_hammer, NULL) != 0) {
+        fail = "could not start the sigaction thread";
+        goto out;
+    }
+    if (test_start_thread(&waiter, SCHED_FIFO, sp.sched_priority - 1,
+                          tl_waiter, NULL) != 0) {
+        tl.stop = 1;
+        pthread_join(hammer, NULL);
+        fail = "could not start the waiting thread";
+        goto out;
+    }
+    /* A wake can be lost (a condition signalled before the waiter waits), so
+     * a wait found over its limit is woken again on every pass until it ends.
+     */
+    while (!tl.done) {
+        uint64_t start, now;
+
+        tl_nap(50000000u);
+        start = __atomic_load_n(&tl.start_ms, __ATOMIC_ACQUIRE);
+        now = tl_now_ms();
+        if (hung || (start != 0 && now > start + TL_LIMIT_MS)) {
+            hung = 1;
+            tl.stop = 1;
+            tl_unblock();
+        }
+    }
+    tl.stop = 1;
+    pthread_join(waiter, NULL);
+    pthread_join(hammer, NULL);
+    snprintf(detail, sizeof detail,
+             "%s; %d of the waits began with the lock likely held",
+             hung ? "a wait outlived its 100 ms deadline by 1 s"
+                  : tl.bad ? "a wait did not time out"
+                           : "no wait began while the lock was held",
+             tl.contended);
+    check(!hung && !tl.bad && tl.contended > 0, names[kind], detail);
+out:
+    if (fail)
+        check(0, names[kind], fail);
+    if (tl.named != NULL) {
+        (void) sem_close(tl.named);
+        kill_sem_drop("tl", 0);
+    }
+    if (tl.pipefd[0] != -1) {
+        close(tl.pipefd[0]);
+        close(tl.pipefd[1]);
+    }
+    (void) sem_destroy(&tl.sem);
+    pthread_cond_destroy(&tl.cv);
+    pthread_mutex_destroy(&tl.mu);
+}
+
+static void test_timed_wait_lock_held(void)
+{
+    struct sigaction old;
+
+    (void) sigaction(SIGUSR2, NULL, &old);
+    test_timed_wait_lock_held_kind(TL_SEM);
+    test_timed_wait_lock_held_kind(TL_NAMED_SEM);
+    test_timed_wait_lock_held_kind(TL_COND);
+    test_timed_wait_lock_held_kind(TL_POLL);
+    (void) sigaction(SIGUSR2, &old, NULL);
+}
+
 static void test_eintr(void)
 {
     test_eintr_read_pipe();
@@ -2572,6 +2792,7 @@ static void test_eintr(void)
     test_eintr_ctl_negative();
     test_eintr_cancel_purge();
     test_eintr_stress();
+    test_timed_wait_lock_held();
 }
 
 static void test_signalled_exit(void)

@@ -95,6 +95,8 @@
     X(SCHED_GET, sched_get, "sched_get")                                  \
     X(SCHED_SET, sched_set, "sched_set")                                  \
     X(SCHED_YIELD, sched_yield, "sched_yield")                            \
-    X(SCHED_INFO, sched_info, "sched_info")
+    X(SCHED_INFO, sched_info, "sched_info")                               \
+                                                                          \
+    X(SYNC_MUTEX_TRYLOCK, sync_mutex_trylock, "mtx_trylock")
 
 #endif /* KSYS_CALL_TBL_H */

@@ -1086,6 +1086,8 @@ extern int sync_ctl(int __cmd, sync_t *__sync, void *__data);
 extern int sync_ctl_r(int __cmd, sync_t *__sync, void *__data);
 extern int __sync_mutex_lock(sync_t *__sync);
 extern int sync_mutex_lock_r(sync_t *__sync);
+extern int __sync_mutex_trylock(sync_t *__sync);
+extern int sync_mutex_trylock_r(sync_t *__sync);
 extern int __sync_mutex_unlock(sync_t *__sync);
 extern int sync_mutex_unlock_r(sync_t *__sync);
 extern int __sync_mutex_revive(sync_t *__sync);

@@ -42,6 +42,7 @@ __stdoutp	OBJECT	GLOBAL	DEFAULT	-
 __sync_destroy	FUNC	WEAK	DEFAULT	-
 __sync_mutex_lock	FUNC	WEAK	DEFAULT	-
 __sync_mutex_revive	FUNC	WEAK	DEFAULT	-
+__sync_mutex_trylock	FUNC	WEAK	DEFAULT	-
 __sync_mutex_unlock	FUNC	WEAK	DEFAULT	-
 __thread_cancel	FUNC	WEAK	DEFAULT	-
 __thread_create	FUNC	WEAK	DEFAULT	-
@@ -633,6 +634,7 @@ sync_ctl_r	FUNC	WEAK	DEFAULT	-
 sync_destroy_r	FUNC	WEAK	DEFAULT	-
 sync_mutex_lock_r	FUNC	WEAK	DEFAULT	-
 sync_mutex_revive_r	FUNC	WEAK	DEFAULT	-
+sync_mutex_trylock_r	FUNC	WEAK	DEFAULT	-
 sync_mutex_unlock_r	FUNC	WEAK	DEFAULT	-
 sync_sem_post	FUNC	WEAK	DEFAULT	-
 sync_sem_post_r	FUNC	WEAK	DEFAULT	-

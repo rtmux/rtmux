@@ -126,7 +126,9 @@ enum {
     __KSYS_NET_SPARE6, /* 99       0x63 */
     __KSYS_NET_SPARE7, /* 100      0x64 */
 
-    __KSYS_BAD /* 101      0x65 */
+    __KSYS_SYNC_MUTEX_TRYLOCK, /* 101      0x65 */
+
+    __KSYS_BAD /* 102      0x66 */
 };
 
 #endif

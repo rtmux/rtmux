@@ -1041,6 +1041,17 @@ WEAK int __sync_mutex_lock(void *sync)
     return __sc_err(__sc1(__KSYS_SYNC_MUTEX_LOCK, L(sync)));
 }
 
+/* 101: __sync_mutex_trylock */
+WEAK int sync_mutex_trylock_r(void *sync)
+{
+    return (int) __sc1(__KSYS_SYNC_MUTEX_TRYLOCK, L(sync));
+}
+
+WEAK int __sync_mutex_trylock(void *sync)
+{
+    return __sc_err(__sc1(__KSYS_SYNC_MUTEX_TRYLOCK, L(sync)));
+}
+
 /* 81: __sync_mutex_unlock */
 WEAK int sync_mutex_unlock_r(void *sync)
 {

@@ -250,6 +250,10 @@ typedef union kcall_args {
         KARGSLOT(sync_t *sync);
     } sync_mutex_lock;
 
+    struct kcall_args_sync_mutex_trylock {
+        KARGSLOT(sync_t *sync);
+    } sync_mutex_trylock;
+
     struct kcall_args_sync_mutex_unlock {
         KARGSLOT(sync_t *sync);
     } sync_mutex_unlock;

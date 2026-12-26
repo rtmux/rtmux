@@ -85,6 +85,11 @@ int __libc_signal_pause(void) __hidden;
  * never restarted (poll, and select without a mask) enters with
  * __libc_wait_enter_any instead, and any caught signal ends it, SA_RESTART or
  * not. When no such handler exists the bracket is a single atomic load.
+ *
+ * A wrapper that arms a kernel timeout for its call registers first: the
+ * registration can block on the signal-state lock, and the kernel ends an armed
+ * timeout on the wake from any blocking, that one included, so the call would
+ * then wait with no deadline.
  */
 typedef struct libc_waiter {
     struct libc_waiter *next;

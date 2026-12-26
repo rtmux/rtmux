@@ -36,6 +36,7 @@
         __sync_destroy;
         __sync_mutex_lock;
         __sync_mutex_revive;
+        __sync_mutex_trylock;
         __sync_mutex_unlock;
         __thread_cancel;
         __thread_create;
@@ -627,6 +628,7 @@
         sync_destroy_r;
         sync_mutex_lock_r;
         sync_mutex_revive_r;
+        sync_mutex_trylock_r;
         sync_mutex_unlock_r;
         sync_sem_post;
         sync_sem_post_r;

@@ -19,6 +19,7 @@
 
 #include <posix.h>
 #include "signal-state.h"
+#include "timeout-arm.h"
 
 /* Ask a descriptor's I/O service which of the requested conditions are
  * currently satisfied, using the _IO_NOTIFY "poll and disarm" action, and map
@@ -343,24 +344,25 @@ static int poll_wait_channel(struct pollfd *fds,
         if (timeout_ms >= 0 && poll_deadline_passed(&deadline))
             break;
 
+        /* Register before arming (see signal-state.h). */
+        if (intr)
+            __libc_wait_enter_any(&w);
         if (timeout_ms >= 0) {
-            uint64_t t = (uint64_t) timespec2nsec(&deadline);
-            int trc = __timer_timeout_r(CLOCK_MONOTONIC,
-                                        TIMER_ABSTIME | RTMUX_TIMEOUT_RECEIVE,
-                                        NULL, &t, NULL);
+            int trc = __libc_timeout_arm(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE,
+                                         (uint64_t) timespec2nsec(&deadline));
             if (trc != EOK) {
                 /* Arming the receive timeout failed: clear any half-set
                  * per-thread timeout state and report the error rather than
                  * masking it as a spurious timeout.
                  */
                 (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
-                err = trc < 0 ? -trc : trc;
+                if (intr)
+                    __libc_wait_exit(&w);
+                err = trc;
                 ready = -1;
                 break;
             }
         }
-        if (intr)
-            __libc_wait_enter_any(&w);
         rc = msg_receive(chid, &pulse, sizeof pulse, NULL);
         if (intr)
             __libc_wait_exit(&w);
