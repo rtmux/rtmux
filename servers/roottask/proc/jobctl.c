@@ -23,6 +23,7 @@
 #include "externs.h"
 #include "private.h"
 #include "root-process.h"
+#include <stdlib.h>
 #include <sys/procmsg.h>
 
 #define JC_DEAD PROC_DEAD_FLAGS
@@ -44,6 +45,7 @@ int proc_snapshot(pid_t pid, struct proc_snap *s)
     s->fd = qinfo.sess_fd;
     s->flags = qinfo.flags;
     s->tty_hold = __atomic_load_n(&root_proc(pid)->tty_hold, __ATOMIC_RELAXED);
+    s->orphan_gone = root_proc(pid)->orphan_gone;
     root_proc_unlock(pid);
     return EOK;
 }
@@ -58,25 +60,92 @@ static pid_t jc_tty_server(int fd)
     return info.pid;
 }
 
+/* Snapshot pid as a link of the group graph: a process whose exit has not been
+ * counted yet (orphan_gone, read under its lock), other than pid 1. Pid 1 is
+ * where the kernel moves the children of a reaped parent, so counting it would
+ * make the outcome depend on whether a parent that exited was reaped yet.
+ */
+static bool jc_link_snapshot(pid_t pid, struct proc_snap *s)
+{
+    return pid > 0 && pid != ROOTTASK_PID && proc_snapshot(pid, s) == EOK &&
+           !s->orphan_gone;
+}
+
+/* Whether pid is in session sid, read from roottask's own slot (no kernel
+ * call): a cheap filter ahead of a snapshot. Group and session change only
+ * under pgrp_mutex, so it is exact for a caller that holds it.
+ */
+static bool jc_in_session(pid_t pid, pid_t sid, pid_t *pgrp)
+{
+    pid_t psid = 0;
+
+    *pgrp = 0;
+    if (pid <= 0)
+        return false;
+    root_process_ids(pid, &psid, pgrp);
+    return psid == sid;
+}
+
 /* Whether the group pgrp of session sid has no member whose parent is in a
  * different group of the same session (POSIX 3.299 "orphaned process group").
- * Dead members and parents do not count.
+ * Members and parents count while they are links (jc_link_snapshot).
  */
 static int jc_orphaned(pid_t pgrp, pid_t sid)
 {
     for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
-        pid_t pid = root_process[i].pid;
+        pid_t pid = root_slot_pid(i), g;
         struct proc_snap m, p;
 
-        if (pid == 0 || proc_snapshot(pid, &m) != EOK)
+        if (!jc_in_session(pid, sid, &g) || g != pgrp ||
+            !jc_link_snapshot(pid, &m))
             continue;
-        if (m.pgrp != pgrp || m.sid != sid || (m.flags & JC_DEAD))
-            continue;
-        if (m.ppid > 0 && proc_snapshot(m.ppid, &p) == EOK && p.sid == sid &&
-            p.pgrp != pgrp && !(p.flags & JC_DEAD))
+        if (m.pgrp == pgrp && m.sid == sid && jc_link_snapshot(m.ppid, &p) &&
+            p.sid == sid && p.pgrp != pgrp)
             return 0;
     }
     return 1;
+}
+
+/* Post signo to pid if it is still a live member of group pgrp in session sid,
+ * and neither pid 1 nor a system server.
+ *
+ * Returns 1 if it was posted, else 0.
+ */
+static int jc_post_member(pid_t pid,
+                          pid_t pgrp,
+                          pid_t sid,
+                          int signo,
+                          pid_t sender)
+{
+    root_proc_info_t qinfo;
+    int n = 0;
+
+    /* Pid 1 and system servers take no terminal signal: it must not take them
+     * down along with the jobs.
+     */
+    if (pid <= 0 || pid == ROOTTASK_PID)
+        return 0;
+
+    /* Post under the lock so the channel cannot go away with the process. */
+    if (!root_proc_lock(pid))
+        return 0;
+    if (root_proc(pid)->system) {
+        root_proc_unlock(pid);
+        return 0;
+    }
+
+    /* Still a member, now that the lock is held: a signal may be kept for a
+     * process that has not registered its system channel yet
+     * (signal_post_locked), so one that left the group meanwhile must not get
+     * it.
+     */
+    if (process_query_info(pid, &qinfo) == EOK && !(qinfo.flags & JC_DEAD) &&
+        qinfo.pgrp == pgrp && qinfo.sess_leader == sid) {
+        signal_post_locked(pid, signo, sender);
+        n = 1;
+    }
+    root_proc_unlock(pid);
+    return n;
 }
 
 /* Post signo to every live member of group pgrp in session sid, except pid 1
@@ -98,35 +167,145 @@ static int jc_signal_group(pid_t pgrp, pid_t sid, int signo, pid_t sender)
         return 1;
 
     for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
-        pid_t pid = root_process[i].pid;
-        struct proc_snap m;
+        pid_t pid = root_slot_pid(i), g;
 
-        if (pid == 0 || pid == ROOTTASK_PID || root_proc(pid)->system ||
-            proc_snapshot(pid, &m) != EOK)
-            continue;
-        if (m.pgrp != pgrp || m.sid != sid || (m.flags & JC_DEAD))
+        if (!jc_in_session(pid, sid, &g) || g != pgrp)
             continue;
 
-        /* Post under the lock so the channel cannot go away with the process.
-         */
-        if (root_proc_lock(pid)) {
-            root_proc_info_t qinfo;
-
-            /* Still a member, now that the lock is held: a signal may be kept
-             * for a process that has not registered its system channel yet
-             * (signal_post_locked), so one that left the group meanwhile must
-             * not get it.
-             */
-            if (process_query_info(pid, &qinfo) == EOK &&
-                !(qinfo.flags & JC_DEAD) && qinfo.pgrp == pgrp &&
-                qinfo.sess_leader == sid) {
-                signal_post_locked(pid, signo, sender);
-                n++;
-            }
-            root_proc_unlock(pid);
-        }
+        n += jc_post_member(pid, pgrp, sid, signo, sender);
     }
     return n;
+}
+
+/* The groups one exit may have orphaned, sorted by pgrp, and what the table
+ * pass found for each. Used only under pgrp_mutex, by one exit at a time.
+ */
+struct jc_cand {
+    pid_t pgrp;
+    unsigned char linked;  /* a member has a parent elsewhere in the session */
+    unsigned char stopped; /* a live member is stopped */
+};
+static struct jc_cand jc_cand[ROOT_PROCESS_MAX];
+
+static int jc_cand_cmp(const void *a, const void *b)
+{
+    pid_t x = ((const struct jc_cand *) a)->pgrp;
+    pid_t y = ((const struct jc_cand *) b)->pgrp;
+
+    return (x > y) - (x < y);
+}
+
+/* The entry of pgrp in the sorted jc_cand[0..n), or NULL. */
+static struct jc_cand *jc_cand_find(pid_t pgrp, unsigned n)
+{
+    struct jc_cand key = {.pgrp = pgrp};
+
+    return bsearch(&key, jc_cand, n, sizeof jc_cand[0], jc_cand_cmp);
+}
+
+/* proc_jobctl_orphan_exit: pid has begun to exit. POSIX _exit: a process group
+ * the exit orphans, with a stopped member, is sent SIGHUP and then SIGCONT.
+ * Only a link through pid can have been cut: its own group, which pid kept from
+ * being orphaned if its parent is in another group of the session, and the
+ * group of each child of pid in another group of the session. Called with no
+ * lock held, before pid is reaped, while its children still name it.
+ *
+ * Exits are counted one at a time under pgrp_mutex, which every change of a
+ * group or session takes too, so membership holds from the check to the
+ * signals. A process stops counting as a link once its own exit has been
+ * counted (orphan_gone), not when it is marked dead: of two linked processes
+ * that exit at once, the second counted sees the first gone and finds the group
+ * it orphans, and a zombie's link, already counted, cannot hang a group up
+ * again. Each pass visits the table once; the kernel is asked only about pid's
+ * children (picked out by the parent their slots record) and about the members
+ * of the groups found, so an exit that orphans nothing costs no query per
+ * process of the session.
+ */
+void proc_jobctl_orphan_exit(pid_t pid)
+{
+    root_proc_info_t qself;
+    struct proc_snap p;
+    pid_t sid, pgrp;
+    unsigned n = 0, u = 0;
+    int sigs[] = {SIGHUP, SIGCONT};
+
+    proc_pgrp_lock();
+    if (!root_proc_lock(pid))
+        goto out;
+    root_proc(pid)->orphan_gone = 1;
+    if (process_query_info(pid, &qself) != EOK) {
+        root_proc_unlock(pid);
+        goto out;
+    }
+    root_proc_unlock(pid);
+    sid = qself.sess_leader;
+    pgrp = qself.pgrp;
+    if (sid <= 0)
+        goto out;
+    if (jc_link_snapshot(qself.parent_pid, &p) && p.sid == sid &&
+        p.pgrp != pgrp)
+        jc_cand[n++] = (struct jc_cand) {.pgrp = pgrp};
+
+    /* The children of pid in other groups of the session. The parent a slot
+     * records (root_process_parent) names every child of pid, as a child is
+     * reparented only when its parent is reaped, which pid is not yet; it can
+     * also name a child of an earlier process with pid's number, which the
+     * snapshot weeds out. So only pid's children are queried.
+     */
+    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+        pid_t cpid = root_slot_pid(i), g;
+        struct proc_snap c;
+
+        if (cpid <= 0 || root_process_parent(cpid) != pid ||
+            !jc_in_session(cpid, sid, &g) || g == pgrp ||
+            !jc_link_snapshot(cpid, &c))
+            continue;
+        if (c.ppid == pid && c.sid == sid && c.pgrp != pgrp)
+            jc_cand[n++] = (struct jc_cand) {.pgrp = c.pgrp};
+    }
+    if (n == 0)
+        goto out;
+    qsort(jc_cand, n, sizeof jc_cand[0], jc_cand_cmp);
+    for (unsigned k = 0; k < n; k++)
+        if (u == 0 || jc_cand[u - 1].pgrp != jc_cand[k].pgrp)
+            jc_cand[u++] = jc_cand[k];
+
+    /* One pass over the members of every candidate group. */
+    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+        pid_t mpid = root_slot_pid(i), g;
+        struct proc_snap m, q;
+        struct jc_cand *e;
+
+        if (!jc_in_session(mpid, sid, &g) || !(e = jc_cand_find(g, u)) ||
+            !jc_link_snapshot(mpid, &m))
+            continue;
+        if ((m.flags & RTMUX_FLG_PROC_STOPPED) && !(m.flags & JC_DEAD))
+            e->stopped = 1;
+
+        /* pid itself is no link any more (orphan_gone). */
+        if (!e->linked && m.ppid != pid && jc_link_snapshot(m.ppid, &q) &&
+            q.sid == sid && q.pgrp != m.pgrp)
+            e->linked = 1;
+    }
+
+    /* Keep only the groups found orphaned and stopped. */
+    n = u;
+    u = 0;
+    for (unsigned k = 0; k < n; k++)
+        if (!jc_cand[k].linked && jc_cand[k].stopped)
+            jc_cand[u++] = jc_cand[k];
+
+    /* SIGHUP to every member of those groups, then SIGCONT, one pass each. */
+    for (unsigned s = 0; u > 0 && s < sizeof sigs / sizeof sigs[0]; s++) {
+        for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+            pid_t mpid = root_slot_pid(i), g;
+
+            if (jc_in_session(mpid, sid, &g) && jc_cand_find(g, u))
+                (void) jc_post_member(mpid, g, sid, sigs[s], pid);
+        }
+    }
+out:
+    proc_pgrp_unlock();
 }
 
 /* proc_jobctl_hangup: the session led by sid lost its terminal when its leader
@@ -187,7 +366,7 @@ int proc_jobctl_signal_fg(pid_t server, pid_t sid, int signo)
         return EINVAL;
     /* Any live member names the session; the leader may be gone. */
     for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
-        pid_t pid = root_process[i].pid;
+        pid_t pid = root_slot_pid(i);
 
         if (pid == 0 || proc_snapshot(pid, &l) != EOK || l.sid != sid ||
             (l.flags & JC_DEAD) || jc_tty_server(l.fd) != server)

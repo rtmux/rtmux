@@ -9,5 +9,5 @@
 # that links libc.so; a linker upgrade can move libc.so, so re-baseline then.
 config sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
 kernel    2  465704  18784     102184
-roottask  2  435925   5756    5295620
+roottask  2  447077   5772    5331972
 libc.so   2  254100   6900      17008

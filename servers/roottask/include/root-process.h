@@ -141,6 +141,12 @@ typedef struct root_process_entry {
      */
     bool system;
 
+    /* proc_jobctl_orphan_exit has counted this process's exit against the group
+     * links it held. Under pgrp_mutex. Kept here, in the padding after system,
+     * so the table of every slot does not grow.
+     */
+    unsigned char orphan_gone;
+
     /* Address-space content (the user-VA mm_map list, anon backing object,
      * rlimit accounting, temp-map scratch). These fields used to live in struct
      * mm_as (kernel-allocated address_t), where the kernel never read them —
@@ -270,6 +276,15 @@ extern root_process_t root_process[ROOT_PROCESS_MAX];
 static inline root_process_t *root_proc(pid_t pid)
 {
     return &root_process[ROOT_PINDEX(pid)];
+}
+
+/* The pid that slot i of root_process[] is tagged with, or 0, read without a
+ * lock, for a walk of the table: only a hint, which root_proc_lock(pid)
+ * confirms.
+ */
+static inline pid_t root_slot_pid(unsigned i)
+{
+    return __atomic_load_n(&root_process[i].pid, __ATOMIC_RELAXED);
 }
 
 /* exit_begun of pid's slot read without root_proc_lock(pid), as a hint: an
