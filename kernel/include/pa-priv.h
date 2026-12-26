@@ -33,7 +33,16 @@
 
 #define verify_all()
 
+/* Most entries in a restriction list handed to __KSYS_PRIV_PA_ALLOC_FULL. */
+#define PA_RESTRICT_MAX 32
+
 /* kcall_args structs mirror those in pa.c — keep the private call layout stable
+ *
+ * __KSYS_PRIV_PA_ALLOC_FULL: for a nonzero size, restriction must name a list
+ * of at most PA_RESTRICT_MAX entries, each one of the kernel's (from pa_init)
+ * or readable by the caller. A NULL restriction or a longer list fails with
+ * EINVAL, an entry the caller cannot read with EFAULT; either way alloc is NULL
+ * and nothing is allocated.
  */
 struct kcall_args_pa_alloc {
     paddr_t size;

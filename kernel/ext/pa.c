@@ -559,20 +559,89 @@ static paddr_t pa_largest_pow2(paddr_t size)
  * caller to deal with.
  */
 
-/* pa_alloc for roottask, then OR quantum_flags_or into the new run's flags. */
+/* Whether p is a restriction entry of the kernel's own (restrict_proc's or
+ * restrict_user's), which roottask has from pa_init and may hand back.
+ */
+static bool pa_restrict_is_kernel(const struct pa_restrict *p)
+{
+    const struct pa_restrict *k;
+
+    if (p == restrict_user)
+        return true;
+    for (k = restrict_proc; k; k = k->next)
+        if (p == k)
+            return true;
+    return false;
+}
+
+/* Copy the restriction entry p into *dst: one of the kernel's own, or read
+ * through a user slice. EOK or EFAULT.
+ */
+static int pa_restrict_get(thread_t *act,
+                           const struct pa_restrict *p,
+                           struct pa_restrict *dst)
+{
+    if (pa_restrict_is_kernel(p)) {
+        *dst = *p;
+        return EOK;
+    }
+    return user_slice_get(act, dst, p, sizeof(*dst)) == EOK ? EOK : EFAULT;
+}
+
+/* Copy the caller's restriction list p into res[PA_RESTRICT_MAX], linked in
+ * order, so that the allocator walks only kernel memory and reads each entry
+ * once.
+ *
+ * Returns EOK, EINVAL (p is NULL, or the list is longer than PA_RESTRICT_MAX,
+ * which a cycle is) or EFAULT (an entry the caller cannot read).
+ */
+static int pa_restrict_copyin(thread_t *act,
+                              const struct pa_restrict *p,
+                              struct pa_restrict *res)
+{
+    size_t i;
+
+    if (!p)
+        return EINVAL;
+    for (i = 0; p && i < PA_RESTRICT_MAX; i++) {
+        if (pa_restrict_get(act, p, &res[i]) != EOK)
+            return EFAULT;
+        p = res[i].next;
+        res[i].next = p ? &res[i + 1] : NULL;
+    }
+    return p ? EINVAL : EOK;
+}
+
+/* pa_alloc for roottask, then OR quantum_flags_or into the new run's flags. The
+ * argument block is the caller's memory, so each input is read once and the run
+ * is flagged through the kernel's own pointer to it.
+ */
 void kext_pa_alloc_full(void *d)
 {
     struct kcall_args_pa_alloc *kap = d;
     thread_t *act = get_active_thread(get_cpunum());
+    struct pa_restrict res[PA_RESTRICT_MAX];
+    paddr_t size = kap->size;
+    unsigned qflags = kap->quantum_flags_or;
+    struct pa_quantum *pq;
     unsigned status = 0;
+    int r = EOK;
 
-    kap->alloc = pa_alloc(kap->size, kap->align, kap->color, kap->flags,
-                          &status, kap->restriction, kap->resv_size);
-    kap->status = status;
-
-    if (kap->alloc && kap->quantum_flags_or != 0) {
-        kap->alloc->flags |= (uint16_t) kap->quantum_flags_or;
+    /* A size of 0 takes the zero-size quantum and reads no restriction. */
+    if (size != 0)
+        r = pa_restrict_copyin(act, kap->restriction, res);
+    if (r != EOK) {
+        kap->alloc = NULL;
+        kap->status = 0;
+        SETKSTATUS(act, r);
+        return;
     }
+    pq = pa_alloc(size, kap->align, kap->color, kap->flags, &status,
+                  size != 0 ? res : NULL, kap->resv_size);
+    if (pq && qflags != 0)
+        pq->flags |= (uint16_t) qflags;
+    kap->alloc = pq;
+    kap->status = status;
     kap->state |= PAS_DONE;
     SETKSTATUS(act, EOK);
 }
@@ -1488,11 +1557,20 @@ void kext_pa_free_list(void *data)
     kext_status(NULL, 0);
 }
 
+/* Whether the one restriction entry data overlaps sysram: 1 or 0, or -EINVAL
+ * for NULL and -EFAULT for an entry the caller cannot read.
+ */
 void kext_pa_sysram_overlap(void *data)
 {
-    struct pa_restrict *res = data;
-    int r = pa_sysram_overlap(res);
-    kext_status(NULL, r);
+    thread_t *act = get_active_thread(get_cpunum());
+    const struct pa_restrict *p = data;
+    struct pa_restrict res;
+
+    if (!p || pa_restrict_get(act, p, &res) != EOK) {
+        kcall_err(act, p ? EFAULT : EINVAL);
+        return;
+    }
+    kext_status(act, pa_sysram_overlap(&res));
 }
 
 

@@ -6,8 +6,10 @@
  */
 
 #include "as.h"
+#include "pa-priv.h"
 
 #include <hwres.h>
+#include <sys/mman.h>
 
 
 static pthread_mutex_t rl_mux = PTHREAD_MUTEX_INITIALIZER;
@@ -373,12 +375,35 @@ int tymem_done(path_object_t *obp)
     return 1;
 }
 
+/* Whether an open with typed-memory flags oflags can allocate from obp's list.
+ * An allocation from system RAM hands the list to the kernel, which takes at
+ * most PA_RESTRICT_MAX entries; a longer list, which a name repeating a term
+ * builds, could never allocate, so the open is refused rather than every
+ * mapping. An open that does not allocate, or a resource-database object, does
+ * not hand the list over.
+ */
+static bool tymem_list_allocatable(const path_object_t *obp, int oflags)
+{
+    const struct pa_restrict *rp;
+    size_t n = 0;
+
+    if (!(oflags &
+          (POSIX_TYPED_MEM_ALLOCATE | POSIX_TYPED_MEM_ALLOCATE_CONTIG)) ||
+        (obp->mem.mm.flags & MM_MEM_RDB))
+        return true;
+    for (rp = obp->mem.mm.restriction; rp; rp = rp->next)
+        if (++n > PA_RESTRICT_MAX)
+            return false;
+    return true;
+}
+
 /* Open a typed-memory object by name.
  *
  * Creates an OBJECT_MEM_TYPED object, copies the name, and builds its
  * restriction list from <name>. Parameters:
  *   name        : typed-memory name to open
- *   oflags      : open flags (unused)
+ *   oflags      : typed-memory flags; an allocating open is refused (EINVAL)
+ *                 when the list is longer than the kernel allocates from
  *   obpp        : OUT — receives the created object on success
  *   creator_pid : pid charged for the object's memory
  * Return value: EOK on success, or an errno on failure.
@@ -410,6 +435,10 @@ int vm_tymem_open(const char *name,
     r = multi_restrict_create(name, obp, &dummy_attr);
     if (r != EOK)
         goto fail2;
+    if (!tymem_list_allocatable(obp, oflags)) {
+        r = EINVAL;
+        goto fail2;
+    }
 
     *obpp = obp;
     pthread_mutex_unlock(&rl_mux);

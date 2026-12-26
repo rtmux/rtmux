@@ -1315,39 +1315,158 @@ out:
     return ret;
 }
 
-void test_pa_pq_range(void)
+/* Run syscall_testing child arg, a fault-injection child that takes the
+ * physical memory capability, and report it as name.
+ */
+static void pa_cap_child_run(const char *arg, const char *name)
 {
-    char *argv[] = {"syscall_testing", "--pa-pq-range-cap-child", NULL};
+    char *argv[] = {"syscall_testing", (char *) arg, NULL};
+    char fixture[64], why[48];
     pid_t pid;
     int status, result;
 
+    snprintf(fixture, sizeof fixture, "%s fixture", name);
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL)) {
-        test_fail("pa pq range fixture", "child did not start");
+        test_fail(fixture, "child did not start");
         return;
     }
     result = cap_child_reap(pid, &status);
     if (result != 1) {
-        test_fail("pa pq range fixture",
+        test_fail(fixture,
                   result == 0 ? "child timed out" :
                   result == -1 ? "waitpid failed" : "killed child not reaped");
         return;
     }
     if (!WIFEXITED(status)) {
-        test_fail("pa pq range fixture", "child did not exit normally");
+        test_fail(fixture, "child did not exit normally");
         return;
     }
     if (WEXITSTATUS(status) == TC_EXIT_SKIP) {
-        test_skip("pa pq range", "fault injection unavailable");
+        test_skip(name, "fault injection unavailable");
         return;
     }
     if (WEXITSTATUS(status) != EXIT_SUCCESS) {
-        char why[48];
-
         snprintf(why, sizeof why, "child step %d failed", WEXITSTATUS(status));
-        test_fail("pa pq range", why);
+        test_fail(name, why);
         return;
     }
-    check(true, "pa pq range", "");
+    check(true, name, "");
+}
+
+void test_pa_pq_range(void)
+{
+    pa_cap_child_run("--pa-pq-range-cap-child", "pa pq range");
+}
+
+/* PA_ALLOC_FULL and PA_SYSRAM_OVERLAP take a restriction list from the caller.
+ * The kernel copies it in: NULL or a list longer than the cap (a cycle is one)
+ * is EINVAL, an entry the caller cannot read EFAULT, and nothing is allocated.
+ */
+#define PRT_MAX 32 /* PA_RESTRICT_MAX */
+
+static long prt_alloc(void *restriction, uint64_t size, void **alloc)
+{
+    struct pa_alloc_test_args a;
+    long rc;
+
+    memset(&a, 0, sizeof a);
+    a.size = size;
+    a.color = PQT_NONE_COLOUR;
+    a.restriction = restriction;
+    a.alloc = (void *) 1; /* the call must clear it if it refuses */
+    rc = syscall_priv(__KSYS_PRIV_PA_ALLOC_FULL, &a);
+    *alloc = a.alloc;
+    return rc;
+}
+
+static void prt_free(void *pq)
+{
+    struct pa_free_test_args f = {pq, 1, 0};
+
+    (void) syscall_priv(__KSYS_PRIV_PA_FREE, &f);
+}
+
+int capgate_child_pa_alloc_restrict(void)
+{
+    struct pa_restrict_test all = {NULL, NULL, 0, ~(uint64_t) 0};
+    struct pa_restrict_test list[PRT_MAX + 1], hole, loop;
+    uint64_t page = (uint64_t) getpagesize();
+    char pidarg[16];
+    char *map;
+    void *pq;
+    unsigned i;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-cap", pidarg, "pa") != 0)
+        return 2;
+
+    /* A NULL restriction is refused, and the kernel is still here after. */
+    if (prt_alloc(NULL, page, &pq) != EINVAL || pq)
+        return 3;
+
+    /* An unreadable head: an unmapped page, and addresses outside user space
+     * (a kernel one, and one past the user half).
+     */
+    map = mmap(NULL, (size_t) page, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED || munmap(map, (size_t) page) != 0)
+        return 4;
+    if (prt_alloc(map, page, &pq) != EFAULT || pq ||
+        prt_alloc((void *) (~(uintptr_t) 0 << 12), page, &pq) !=
+            EFAULT ||
+        pq ||
+        prt_alloc((void *) ((uintptr_t) 1 << 63), page, &pq) !=
+            EFAULT ||
+        pq)
+        return 5;
+
+    /* An unreadable entry past a good one. */
+    hole = all;
+    hole.next = map;
+    if (prt_alloc(&hole, page, &pq) != EFAULT || pq)
+        return 6;
+
+    /* A cycle of entries above all memory, and a list one longer than the cap
+     * whose last entry would fit.
+     */
+    loop.next = &loop;
+    loop.checker = NULL;
+    loop.start = (uint64_t) 1 << 62;
+    loop.end = ~(uint64_t) 0;
+    if (prt_alloc(&loop, page, &pq) != EINVAL || pq)
+        return 7;
+    for (i = 0; i < PRT_MAX + 1; i++) {
+        list[i] = loop;
+        list[i].next = &list[i + 1];
+    }
+    list[PRT_MAX] = all;
+    if (prt_alloc(list, page, &pq) != EINVAL || pq)
+        return 8;
+
+    /* At the cap the list is taken, and the last entry gives the page. */
+    list[PRT_MAX - 1] = all;
+    if (prt_alloc(list, page, &pq) != 0 || !pq)
+        return 9;
+    prt_free(pq);
+
+    /* A size of 0 reads no restriction. */
+    if (prt_alloc(NULL, 0, &pq) != 0 || !pq)
+        return 10;
+
+    /* The overlap query reads one entry the same way. */
+    if (syscall_priv(__KSYS_PRIV_PA_SYSRAM_OVERLAP, NULL) != -EINVAL ||
+        syscall_priv(__KSYS_PRIV_PA_SYSRAM_OVERLAP, map) != -EFAULT ||
+        syscall_priv(__KSYS_PRIV_PA_SYSRAM_OVERLAP, &all) != 1 ||
+        syscall_priv(__KSYS_PRIV_PA_SYSRAM_OVERLAP, &loop) != 0)
+        return 11;
+    return EXIT_SUCCESS;
+}
+
+void test_pa_alloc_restrict(void)
+{
+    pa_cap_child_run("--pa-alloc-restrict-cap-child", "pa alloc restriction");
 }
 
 /* This private ABI mirrors roottask's query_object call. */
@@ -4683,6 +4802,7 @@ void test_capgate(void)
     test_keydata_cap_holder();
     test_pa_sizes_flags();
     test_pa_pq_range();
+    test_pa_alloc_restrict();
     test_query_object_buffer(false);
     test_debug_attach_flags();
     test_debug_flag_status();
