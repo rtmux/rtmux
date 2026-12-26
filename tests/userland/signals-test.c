@@ -1535,6 +1535,7 @@ void test_sigthread_prio_stable(void)
 enum eintr_kind {
     EK_READ,
     EK_NANOSLEEP,
+    EK_CLOCK_NANOSLEEP,
     EK_SLEEP,
     EK_SEM,
     EK_COND,
@@ -1605,6 +1606,10 @@ static void *eintr_worker(void *arg)
         ej.ret = nanosleep(&ts, &rem);
         ej.rem_ns = (long) rem.tv_sec * 1000000000L + rem.tv_nsec;
         break;
+    case EK_CLOCK_NANOSLEEP: /* returns the error number; errno stays 0 */
+        ej.ret = clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &rem);
+        ej.rem_ns = (long) rem.tv_sec * 1000000000L + rem.tv_nsec;
+        break;
     case EK_SLEEP:
         ej.sleep_rem = sleep(30);
         ej.ret = 0;
@@ -1650,6 +1655,7 @@ static int eintr_state(int kind)
 {
     switch (kind) {
     case EK_NANOSLEEP:
+    case EK_CLOCK_NANOSLEEP:
     case EK_SLEEP:
     case EK_POLL_SLEEP:
         return STATE_NANOSLEEP;
@@ -1724,29 +1730,60 @@ static void test_eintr_read_pipe(void)
     eintr_close_pipe();
 }
 
+/* A sleep is never restarted, so any caught signal ends it, a handler with
+ * SA_RESTART too, as POSIX has it for nanosleep, clock_nanosleep and sleep.
+ * Each sleeps 30 s and is signalled 100 ms after it blocked: about 29.9 s are
+ * left (sleep: 29 whole seconds).
+ */
 static void test_eintr_nanosleep(void)
 {
+    static const int flags[] = {0, SA_RESTART};
     pthread_t t;
 
-    eintr_install(0);
-    t = eintr_start(EK_NANOSLEEP);
-    (void) kill(getpid(), SIGUSR1);
-    check(eintr_wait_done(2000) && ej.ret == -1 && ej.err == EINTR,
-          "eintr_nanosleep: nanosleep() returns EINTR", "not interrupted");
-    check(ej.rem_ns > 0 && ej.rem_ns < 30000000000L,
-          "eintr_nanosleep: remainder is set and shorter than the request",
-          "bad remainder");
-    if (t)
-        pthread_join(t, NULL);
+    for (unsigned f = 0; f < sizeof flags / sizeof flags[0]; f++) {
+        const char *restart = flags[f] ? " under SA_RESTART" : "";
+        char name[96];
 
-    t = eintr_start(EK_SLEEP);
-    (void) kill(getpid(), SIGUSR1);
-    check(eintr_wait_done(2000) && ej.sleep_rem > 0 && ej.sleep_rem <= 30,
-          "eintr_sleep: sleep() returns the unslept seconds",
-          "sleep() was not interrupted");
-    if (t)
-        pthread_join(t, NULL);
-    eintr_uninstall();
+        eintr_install(flags[f]);
+        t = eintr_start(EK_NANOSLEEP);
+        sleep_ms(100);
+        (void) kill(getpid(), SIGUSR1);
+        snprintf(name, sizeof name, "eintr_nanosleep: nanosleep()%s returns EINTR",
+                 restart);
+        check(eintr_wait_done(2000) && ej.ret == -1 && ej.err == EINTR, name,
+              "not interrupted");
+        if (t)
+            pthread_join(t, NULL);
+        snprintf(name, sizeof name,
+                 "eintr_nanosleep: nanosleep()%s leaves about 29.9 s", restart);
+        check(ej.rem_ns > 29000000000L && ej.rem_ns < 29950000000L, name,
+              "bad remainder");
+
+        t = eintr_start(EK_CLOCK_NANOSLEEP);
+        sleep_ms(100);
+        (void) kill(getpid(), SIGUSR1);
+        snprintf(name, sizeof name,
+                 "eintr_nanosleep: clock_nanosleep()%s returns EINTR", restart);
+        check(eintr_wait_done(2000) && ej.ret == EINTR, name, "not interrupted");
+        if (t)
+            pthread_join(t, NULL);
+        snprintf(name, sizeof name,
+                 "eintr_nanosleep: clock_nanosleep()%s leaves about 29.9 s",
+                 restart);
+        check(ej.rem_ns > 29000000000L && ej.rem_ns < 29950000000L, name,
+              "bad remainder");
+
+        t = eintr_start(EK_SLEEP);
+        sleep_ms(100);
+        (void) kill(getpid(), SIGUSR1);
+        snprintf(name, sizeof name,
+                 "eintr_sleep: sleep()%s returns the 29 unslept seconds", restart);
+        check(eintr_wait_done(2000) && ej.sleep_rem == 29, name,
+              "sleep() was not interrupted, or the count is off");
+        if (t)
+            pthread_join(t, NULL);
+        eintr_uninstall();
+    }
 }
 
 static void test_eintr_sem_wait(void)

@@ -82,7 +82,7 @@ int __libc_signal_pause(void) __hidden;
  * own stack. While registered, the thread can be broken out of the call with
  * EINTR when a signal with a handler installed without SA_RESTART is delivered
  * (one waiter per signal: the lowest-tid registered thread). A call that is
- * never restarted (poll, and select without a mask) enters with
+ * never restarted (poll, select without a mask, and the sleeps) enters with
  * __libc_wait_enter_any instead, and any caught signal ends it, SA_RESTART or
  * not. When no such handler exists the bracket is a single atomic load.
  *
@@ -103,16 +103,15 @@ void __libc_wait_enter(libc_waiter_t *w) __hidden;
 void __libc_wait_enter_any(libc_waiter_t *w) __hidden;
 void __libc_wait_exit(libc_waiter_t *w) __hidden;
 
-/* A nanosleep-style timed sleep bracketed as above; any picks
- * __libc_wait_enter_any.
+/* A nanosleep-style timed sleep, registered with __libc_wait_enter_any: a sleep
+ * is never restarted, so any caught signal ends it.
  *
  * Returns EOK or a positive errno (see nanosleep.c).
  */
 int __libc_sleep(clockid_t clock_id,
                  int flags,
                  uint64_t ns,
-                 uint64_t *remaining,
-                 int any) __hidden;
+                 uint64_t *remaining) __hidden;
 
 /* Unlink every registration of this thread. A cancelled or exiting thread
  * leaves its wrapped call without returning through it, so its on-stack record
