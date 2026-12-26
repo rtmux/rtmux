@@ -831,7 +831,9 @@ DESIGN_NOTES = {
     "raise": "runs the registered handler synchronously in the calling thread",
     "sigaction": "signal handlers are notification-backed and intentionally scoped; "
     "a caught signal installed without SA_RESTART interrupts one blocked call "
-    "(the lowest-tid registered waiter) with EINTR, SA_RESTART interrupts none "
+    "(the lowest-tid registered waiter) with EINTR; with SA_RESTART it interrupts "
+    "only a call that is never restarted: poll, select, pselect, ppoll and the "
+    "sleeps "
     "(RTMUX_TCTL_INTERRUPT, signals-test.c eintr_*/restart_read)",
     "signal": "signal handlers are notification-backed and intentionally scoped; "
     "signal() installs without SA_RESTART, so a caught signal interrupts a "

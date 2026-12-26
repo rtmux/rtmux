@@ -467,7 +467,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
      */
     if (waitable == 0 && timeout_ms >= 0) {
         int rc = __libc_sleep(CLOCK_MONOTONIC, 0,
-                              (uint64_t) timeout_ms * 1000000U, NULL, 1);
+                              (uint64_t) timeout_ms * 1000000U, NULL);
 
         if (rc != EOK) {
             errno = rc;

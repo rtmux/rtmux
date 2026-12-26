@@ -12,26 +12,22 @@
 #include "signal-state.h"
 
 /* A timed sleep registered as an interruptible wait: flags as for
- * __timer_timeout_r (TIMER_ABSTIME or 0), any as for __libc_wait_enter_any (any
- * caught signal ends it) or not (a handler with SA_RESTART spares it). When a
- * signal ends it and remaining is not NULL, *remaining gets the time left.
+ * __timer_timeout_r (TIMER_ABSTIME or 0). A sleep is never restarted, so any
+ * caught signal ends it, SA_RESTART or not, as POSIX has it. When a signal ends
+ * it and remaining is not NULL, *remaining gets the time left.
  *
  * Returns EOK, or a positive errno: EINTR for a signal.
  */
 int __libc_sleep(clockid_t clock_id,
                  int flags,
                  uint64_t ns,
-                 uint64_t *remaining,
-                 int any)
+                 uint64_t *remaining)
 {
     uint64_t left;
     libc_waiter_t w;
     int r;
 
-    if (any)
-        __libc_wait_enter_any(&w);
-    else
-        __libc_wait_enter(&w);
+    __libc_wait_enter_any(&w);
     r = __timer_timeout_r(clock_id, flags | RTMUX_TIMEOUT_NANOSLEEP, NULL, &ns,
                           remaining ? &left : NULL);
     __libc_wait_exit(&w);
@@ -57,7 +53,7 @@ int nanosleep(const struct timespec *rqtp, struct timespec *rmtp)
         return -1;
     }
     r = __libc_sleep(CLOCK_REALTIME, 0, __rtmux_timespec2nsec(rqtp),
-                     rmtp ? &left : NULL, 0);
+                     rmtp ? &left : NULL);
     if (r != EOK) {
         if (rmtp && r == EINTR)
             __rtmux_nsec2timespec(rmtp, left);
@@ -80,7 +76,7 @@ int clock_nanosleep(clockid_t clock_id,
         return EINVAL;
 
     ret = __libc_sleep(clock_id, flags, __rtmux_timespec2nsec(rqtp),
-                       rmtp ? &left : NULL, 0);
+                       rmtp ? &left : NULL);
 
     /* As for nanosleep(): only an interrupted relative sleep has a remainder.
      */
