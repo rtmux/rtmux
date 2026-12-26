@@ -116,7 +116,13 @@ cleanup()
     fi
 }
 
-trap cleanup EXIT INT TERM
+# Clean up once, on the way out. A signal ends the run rather than letting it
+# resume after cleanup(), which could then install a half-written .config, and
+# is raised again with its handler reset, so that the EXIT trap still runs and a
+# calling shell sees the script die by it and stops.
+trap cleanup EXIT
+trap 'trap - INT; kill -INT $$' INT
+trap 'trap - TERM; kill -TERM $$' TERM
 
 find_mkfs_ext4()
 {
