@@ -9453,41 +9453,78 @@ static void test_proc_fd_closed_descriptor_hidden(void)
         (void) close(reopened);
 }
 
-static void test_spawn_cloexec_fd_not_inherited(void)
+/* fd has FD_CLOEXEC set, and a spawned child finds its number closed. */
+static void fd_closed_at_exec(int fd, const char *name)
 {
     char fdarg[16];
-    char *argv[] = {
-        "syscall_testing",
-        "--expect-fd-closed",
-        fdarg,
-        NULL,
-    };
+    char *argv[] = {"syscall_testing", "--expect-fd-closed", fdarg, NULL};
+    char what[64];
     pid_t pid;
-    int child_fd;
     int status = 0;
+    int flags = fcntl(fd, F_GETFD);
     int rc;
-    bool exited;
 
-    child_fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
-    if (child_fd == -1) {
+    (void) snprintf(what, sizeof(what), "%s close-on-exec", name);
+    check(flags != -1 && (flags & FD_CLOEXEC), what,
+          "the descriptor must be opened with FD_CLOEXEC");
+    (void) snprintf(fdarg, sizeof(fdarg), "%d", fd);
+    (void) snprintf(what, sizeof(what), "%s not inherited", name);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != EOK) {
+        test_fail(what, strerror(rc));
+        return;
+    }
+    check(wait_child_exit(pid, &status, 100) && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          what, "a spawned child must not inherit the descriptor");
+}
+
+static void test_spawn_cloexec_fd_not_inherited(void)
+{
+    int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+
+    if (fd == -1) {
         test_fail("spawn cloexec fixture", strerror(errno));
         return;
     }
+    fd_closed_at_exec(fd, "spawn cloexec fd");
+    (void) close(fd);
+}
 
-    (void) snprintf(fdarg, sizeof(fdarg), "%d", child_fd);
-    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
-    if (rc != EOK) {
-        test_fail("spawn cloexec child", strerror(rc));
-        (void) close(child_fd);
-        return;
+/* POSIX has shm_open set FD_CLOEXEC and closes message queues and named
+ * semaphores at exec.
+ */
+static void test_ipc_fds_cloexec(void)
+{
+    static const char shm_name[] = "/vfs-cloexec-shm";
+    static const char mq_name[] = "/vfs-cloexec-mq";
+    static const char sem_name[] = "/vfs-cloexec-sem";
+    int shm;
+    mqd_t mq;
+    sem_t *sem;
+
+    (void) shm_unlink(shm_name);
+    (void) mq_unlink(mq_name);
+    (void) sem_unlink(sem_name);
+    shm = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    mq = mq_open(mq_name, O_RDWR | O_CREAT | O_EXCL, 0600, NULL);
+    sem = sem_open(sem_name, O_CREAT | O_EXCL, 0600, 0);
+    if (shm == -1 || mq == (mqd_t) -1 || sem == SEM_FAILED) {
+        test_fail("ipc cloexec fixture", strerror(errno));
+    } else {
+        fd_closed_at_exec(shm, "shm_open");
+        fd_closed_at_exec((int) mq, "mq_open");
+        fd_closed_at_exec((int) sem->count, "sem_open");
     }
-
-    exited = wait_child_exit(pid, &status, 100);
-
-    check(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "spawn cloexec fd not inherited",
-          "close-on-exec descriptors must not leak into spawned children");
-    (void) close(child_fd);
+    if (shm != -1)
+        (void) close(shm);
+    if (mq != (mqd_t) -1)
+        (void) mq_close(mq);
+    if (sem != SEM_FAILED)
+        (void) sem_close(sem);
+    (void) shm_unlink(shm_name);
+    (void) mq_unlink(mq_name);
+    (void) sem_unlink(sem_name);
 }
 
 static void test_proc_wait_handle_shape(void)
@@ -16875,6 +16912,7 @@ void test_vfs(void)
     test_devctl_flags_contract();
     test_proc_fd_closed_descriptor_hidden();
     test_spawn_cloexec_fd_not_inherited();
+    test_ipc_fds_cloexec();
     test_proc_wait_handle_shape();
     test_spawn_returns_wait_handle();
     test_spawn_missing_binary_is_unobservable();
