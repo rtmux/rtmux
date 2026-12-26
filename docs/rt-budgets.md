@@ -37,6 +37,7 @@ the exact configuration of that run.
 | Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
 | Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
 | Connection attach and detach on one channel instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach and detach on one channel instruction count |
+| Thread create and join instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Thread create and join instruction count |
 | Contended mutex wait and wake instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Contended mutex wait and wake instruction count |
 | Stepped message transfer instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Stepped message transfer instruction count |
 | Reply-blocked client claim instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Reply-blocked client claim instruction count |
@@ -5801,6 +5802,18 @@ The rows below are the segments gated so far:
   well (`RESCHED_POSTED`), and by a further 25 when the detach's wakes came to
   read each thread's send mark, fence, and read its wake count before its state
   (`send_coid`, `force_ready_wait`).
+- thread create and join: `pthread_create` with default attributes and
+  `pthread_join`, so the create, the new thread's first run and return, its
+  exit and reap (`thread_destroy`, with its grace period, which finds no other
+  hart to wait for) and the join's wake. The thread runs at the probe's
+  priority, so it first runs when the join blocks. The stack comes from
+  roottask's cache once the warm-up has filled it; a create that has to map a
+  new stack is not this row's.
+  The row fell from 36112 to 32577 when the reap stopped walking every
+  process's capability table for caps naming the thread while no THREAD cap
+  has been made (`rtmux_cap_type_minted`): that walk visited each process slot,
+  so its share grew with the number of processes (about 4600 instructions a
+  reap with 13 slots, about 68000 with 73).
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6119,6 +6132,25 @@ samples: 10
 max-count: 4402
 p99-count: 4402
 budget-count: 4402
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Thread create and join instruction count
+unit: count
+gate-row: thread-create-join
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 32577
+p99-count: 32577
+budget-count: 32577
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

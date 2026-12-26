@@ -363,10 +363,26 @@ static void thread_destroy_wait_inactive(thread_t *thp, process_t *prp)
     }
 }
 
+/* Whether a cap can name a dying thread, so that its soul must not recycle
+ * before cap_revoke_object_all_tables, a walk of every process's table. Only a
+ * THREAD cap can name a thread_t, and none has been made while
+ * rtmux_cap_type_minted says so. Invariant for any THREAD cap mint: it holds
+ * the thread from a tthread_rcu lookup or a tthread_pin across the alloc. The
+ * mark is set inside that hold, and the reap reads it only after its grace
+ * period and pin wait outlast the hold, so a reap that reads the mark clear
+ * cannot race a mint over thp. A mint over a thread reached any other way
+ * (pc_curthread, a cached pointer) is outside this argument: drop the skip.
+ */
+static bool thread_cap_named(void)
+{
+    return rtmux_cap_type_minted(RTMUX_CAP_TYPE_THREAD);
+}
+
 /* Revoke every capability naming the dying thread before its soul recycles, as
  * the process and connection soul-free paths do. The caller holds no spinlock;
  * the scan takes process_vector_slock and each cap-table lock and does not
- * dereference thp. Nothing matches until a THREAD cap is minted.
+ * dereference thp. It is skipped while no THREAD cap has been made
+ * (thread_cap_named).
  *
  * Revoke leaves a pinned slot's object live until its last unpin, so a future
  * THREAD-cap lookup must promote the thread_t to a tthread_pin before dropping
@@ -376,7 +392,8 @@ static void thread_soul_free(process_t *prp, thread_t *thp)
 {
     THR_EV(thp);
     sync_chains_assert_not_queued(thp, "freed");
-    cap_revoke_object_all_tables(thp);
+    if (thread_cap_named())
+        cap_revoke_object_all_tables(thp);
     object_free(prp, &thread_souls, thp);
 }
 
@@ -1809,7 +1826,8 @@ void rdecl thread_destroy(thread_t *thp)
          */
         THR_EV(thp);
         sync_chains_assert_not_queued(thp, "freed");
-        cap_revoke_object_all_tables(thp);
+        if (thread_cap_named())
+            cap_revoke_object_all_tables(thp);
         object_free_track_heap_detail(prp, &thread_souls, thp,
                                       &stats_object_free_heap,
                                       &stats_clear_cycles, &stats_link_cycles);
