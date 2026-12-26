@@ -6471,46 +6471,73 @@ disarm walks the wheel and each arm moves the hardware deadline), `late` arms
 one behind the others (the same lock round trips and no walk), `spin` only burns
 its hart in user mode. The wheel holds the given number of timers that never
 come due. p99 of the lateness in microseconds. A repeat of one binary gives
-identical figures (three runs of this one did), but a different build or an
-added case changes them, so each figure is one run of a deterministic and
-arbitrary schedule, not a mean with a spread. The deadlines are absolute and
-more than one period (500 us) of lateness leaves the next one already past, so that wake
-returns at once and is recorded late by the accumulated amount: a p99 above one
-period includes such catch-up wakes, and the probe does not count them. The
-table is from the build of this change:
+identical figures, but a different build or kernel command line changes the
+interleaving of the harts, so one run is one deterministic and arbitrary
+schedule. The table therefore gives, for each cell, the median of the p99 over
+42 schedules and, in brackets, the lowest and highest p99 of those 42: one
+build, booted with a padding argument of 0 to 41 characters added to the kernel
+command line (`rtmux.pad=`, which nothing reads), on QEMU 8.2.2. The deadlines
+are absolute and more than one period (500 us) of lateness leaves the next one
+already past, so that wake returns at once and is recorded late by the
+accumulated amount: a p99 above one period may include such catch-up wakes,
+and the probe does not distinguish catch-up wakes from the other samples.
 
 | Armed timers | none | spin cpu2 | late boot | late cpu2 | early boot | early cpu2 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 34.9 | 35.0 | 151.8 | 737.4 | 27.0 | 802.0 |
-| 16 | 35.2 | 52.2 | 149.0 | 612.1 | 1020.4 | 750.2 |
-| 128 | 37.7 | 37.8 | 232.2 | 741.4 | 1020.9 | 748.6 |
-| 1024 | 57.4 | 311.8 | 160.0 | 732.1 | 56.2 | 832.2 |
+| 1 | 35 (18-35) | 35 (35-420) | 147 (144-188) | 738 (601-874) | 24 (20-524) | 739 (570-879) |
+| 16 | 35 (35-35) | 35 (35-59) | 149 (144-233) | 740 (587-874) | 21 (19-33) | 758 (585-823) |
+| 128 | 35 (35-11751) | 35 (35-69) | 149 (149-228) | 741 (600-832) | 21 (19-31) | 759 (623-886) |
+| 1024 | 35 (18-35) | 35 (35-56) | 148 (144-224) | 738 (606-823) | 21 (19-36) | 800 (623-872) |
 
-The smallest lateness without a disturber rises from 17.9 us at one armed timer
-to 40.4 us at 1024. That is the clock interrupt's walk: 11,200 more
-instructions at 2 ns each on this clock is 22.4 us, and the minimum rose by
-22.5 us.
+The smallest lateness without a disturber is 17.9 us at one armed timer and
+at 1024: the clock interrupt no longer walks the armed timers. Before the walk
+stopped at each slot's head it rose to 40.4 us at 1024 (11,200 more
+instructions at 2 ns each on this clock is 22.4 us), and this tree with that
+change reverted reads 40.1 to 40.5 us.
 
 What the figures show and do not show:
 
 - A thread working the wheel from another hart moves the p99 of an unrelated
-  timer from 35 to 57 us to between 0.6 and 0.85 ms with the disturber on cpu2
-  at every armed count, and for `late` on the boot hart to 150 to 230 us; the
-  `early boot` column reads 27 and 56 us at 1 and 1024 timers and 1.02 ms at 16
-  and 128, which is the schedule and not a trend. A hart that only spins
-  (`spin`) mostly leaves the p99 near the floor, but not always: 52.2 us at 16
-  timers and 311.8 us at 1024 here. Earlier builds of the probe read 121.7 us at
-  one timer and 57.5 us at 1024 for the same case, and one sample at 1024 read
-  207 us, which was not repeated or confirmed. A case that does nothing to the
-  wheel moving by a factor of five between builds is the size of the noise from
-  the emulator's hart scheduling, and it limits what the other columns can
-  claim: only the cpu2 columns, 0.6 to 0.85 ms in every row of two builds, are
-  well above it.
-- The `late` disturber walks nothing and moves the p99 as far as `early` does,
-  at one armed timer as at 1024. So that lateness is not the walk: it comes
-  from the arms and disarms themselves, taking and dropping the shared lock and,
-  for `early`, moving the hardware deadline. The cause inside that path is not
-  isolated here.
+  timer from 35 us (the median of every `none` cell) to between 0.57 and
+  0.89 ms with the disturber on cpu2, in all 168 runs of each of the
+  `late cpu2` and `early cpu2` columns (42 schedules at each of four armed
+  counts). `late` on the boot hart moves it to a median of about
+  150 us (144 to 233).
+- The walk is not most of that lateness, and the overdue rearm in
+  `idle_dispatch` is none of it. The same tree with the overdue-rearm fix
+  reverted and with both reverted (42 schedules each) and with the walk change
+  alone reverted (12 schedules) reads the same cpu2 columns: medians pooled over
+  the four armed counts of 739 to 744 us for `late` and 750 to 804 us for
+  `early`, every run above 0.55 ms. Most `late cpu2` runs fall near 600 us or
+  near 740 us, and its cell medians agree within 6 us across the four trees; the
+  `early cpu2` medians agree within 32 us except at 1024 timers, where the walk
+  adds to them: 837 and 843 us with the walk change reverted (no run below 824
+  us) against 800 and 750 us with it (runs from 607 us).
+- What the walk change did remove is the rest of what the wheel's size did to
+  other columns. With it reverted the `none` column at 1024 timers reads 57 us
+  and `spin cpu2` at 1024 reads about 312 us in half the schedules (21 of 42
+  with both changes reverted, 6 of 12 with the walk change alone) and about 207
+  us in most of the rest, no run below 57 us; once the walk is gone the same
+  column reads a median of 35 us, so that is the clock interrupt's walk and not
+  the spinning hart. `early boot` reads 1.02 ms in 39 of 42 schedules at one
+  armed timer and above 250 us in 48 of its 168 runs (both changes reverted; 15
+  of 48 with the walk change alone reverted). On this tree `early boot` exceeds
+  250 us in 3 of 168 runs (524 us at most). The overdue-rearm fix moves no
+  column by more than the spread between schedules (`early boot` exceeds 250 us
+  in none of 168 runs with it reverted).
+- Two of the 168 `none` runs read a p99 of 6.3 and 11.8 ms, both at 128 armed
+  timers (their latest wakes 8.2 and 13.7 ms late, and the catch-up wakes
+  after a late one count in the p99), with no disturber running. Both repeat exactly on their binary and command line,
+  so they are schedules of the guest and not of the host. Runs like them
+  appear on every tree measured, with either change or both reverted (1 to 3
+  of each tree's runs, 1.0 to 21.3 ms), so neither change causes them; the
+  cause is not isolated here.
+- The `late` disturber walks nothing and moves the p99 nearly as far as `early`
+  does (738 against 739 us at one armed timer, 738 against 800 at 1024), and
+  `spin`, which makes no kernel calls in its loop, does not. So the cpu2
+  lateness comes from the arm and disarm calls themselves: the kernel entries,
+  the sorted insert, taking and dropping the shared lock and, for `early`,
+  moving the hardware deadline. Which of these it is is not isolated here.
 - The disturber is a worst case: tens of thousands of arm and disarm pairs in
   200 ms on one hart. A system that arms timers at a realistic rate holds the
   lock for a small fraction of that.
@@ -6531,11 +6558,14 @@ the 102.8 us pte-span ceiling) and the 250 us timer-expiry reference:
   a timeout and each armed POSIX timer, which is tens to hundreds on this system.
   The sorted insert still grows with the armed count, about 2 instructions per
   timer.
-- The shared-queue coupling does exceed the 250 us timer-expiry reference in the
-  cpu2 rows (0.6 to 0.85 ms p99 against a floor of 35 to 57 us), at every
-  armed count and with a scan-free disturber, but only under a tight arm and
+- The shared-queue coupling does exceed the 250 us timer-expiry reference in
+  every run of the `late cpu2` and `early cpu2` columns (0.57 to 0.89 ms p99
+  against a median of 35 us without a disturber), at every armed count and
+  with a scan-free disturber, but it was measured only under a tight arm and
   disarm loop on a hart, on an emulator whose hart scheduling is part of the
-  figure.
+  figure. Other columns exceed it only in a few runs (`spin cpu2` twice
+  at one armed timer, 299 and 420 us; `early boot` three times, 524 us at
+  most; and the multi-millisecond `none` runs above).
 
 Reading for per-hart sleep queues: the scan does not justify it. A disarm no
 longer walks the wheel (the earliest deadline is read from the head of each
