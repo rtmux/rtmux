@@ -1132,7 +1132,7 @@ void *loader_load(void *parm)
     uid_t uid;
     gid_t gid;
     struct stat statl;
-    char buffer[_POSIX_PATH_MAX + 1];
+    char *buffer; /* the resolved program path, PATH_MAX + 1 bytes */
     void *base;
     size_t size;
     char *interp_name = NULL, *interp_arg = NULL;
@@ -1142,7 +1142,6 @@ void *loader_load(void *parm)
     unsigned prealloc;
     size_t argspace;
 
-    buffer[0] = '\0';
     lcp->ctx.tid = pthread_self();
     resetids = (lcp->msg.spawn.i.parms.flags & POSIX_SPAWN_RESETIDS) != 0;
 
@@ -1242,8 +1241,14 @@ void *loader_load(void *parm)
     (void) setregid(getegid(), getgid());
 
     loader_debug_fault(p);
+
+    /* On the heap, not this thread's small stack, which the ELF loader and the
+     * interpreter lookup below need.
+     */
+    if (!(buffer = lcp->ctx.path = malloc(PATH_MAX + 1)))
+        LOADER_EXIT(ENOMEM);
     if (lcp->msg.spawn.i.parms.flags & SPAWN_SEARCH_PATH) {
-        if (searchpath(p, search, buffer, sizeof buffer, &lcp->ctx.exit_line) ==
+        if (searchpath(p, search, buffer, PATH_MAX + 1, &lcp->ctx.exit_line) ==
             -1) {
             LOADER_EXIT(errno);
         }
@@ -1251,16 +1256,17 @@ void *loader_load(void *parm)
         if (is_exec(p, &lcp->ctx.exit_line) == -1) {
             LOADER_EXIT(errno);
         } else if (*p != '/') {
-            if (!getcwd(buffer, sizeof buffer))
-                LOADER_EXIT(errno);
+            /* A cwd too long for the buffer makes the path too long too. */
+            if (!getcwd(buffer, PATH_MAX + 1))
+                LOADER_EXIT(errno == ERANGE ? ENAMETOOLONG : errno);
             size_t len = strlen(buffer);
             if (len && buffer[len - 1] == '/')
                 len--;
-            if (len + strlen(p) + 2 > sizeof buffer)
+            if (len + strlen(p) + 2 > PATH_MAX + 1)
                 LOADER_EXIT(ENAMETOOLONG);
             buffer[len++] = '/';
             strcpy(buffer + len, p);
-        } else if (!memccpy(buffer, p, '\0', sizeof(buffer))) {
+        } else if (!memccpy(buffer, p, '\0', PATH_MAX + 1)) {
             LOADER_EXIT(ENAMETOOLONG);
         }
     }

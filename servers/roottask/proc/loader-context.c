@@ -10,6 +10,7 @@
 #include "root-mutex.h"
 #include "root-process.h"
 #include <sys/mman.h> /* PROT_* for roottask_mmap_anon_user */
+#include <stdlib.h>
 #include <sys/spawn-limits.h>
 
 /* Loader contexts come from the roottask_mmap_anon_user window, which only
@@ -584,6 +585,8 @@ void loader_context_free(struct loader_context *lcp)
 {
     unsigned k = loader_class_of(lcp->ctx.size);
 
+    free(lcp->ctx.path);
+    lcp->ctx.path = NULL;
     root_mutex_lock(&loader_context_mutex);
     loader_owner_put(lcp->ctx.owner, k);
     __atomic_store_n(&lcp->ctx.held_since, 0, __ATOMIC_RELEASE);

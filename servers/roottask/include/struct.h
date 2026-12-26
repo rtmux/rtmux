@@ -88,6 +88,10 @@ struct loader_context_base {
      */
     uint64_t interrupt_after;
     int fds_done; /* fd inheritance closed: no more _PROC_SPAWN_FD keys */
+    /* The program path the loader resolved (malloc'd, PATH_MAX + 1 bytes), kept
+     * off the loader's small stack; freed with the context.
+     */
+    char *path;
     int tid;
     unsigned long flags;
     unsigned msgsize;

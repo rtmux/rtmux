@@ -37,13 +37,11 @@ int posix_spawnp(pid_t *restrict pid,
                  char *const argv[restrict],
                  char *const envp[restrict])
 {
-    if (!file || *file == '\0')
-        return EINVAL;
-
     /* A path with a slash is not searched; posix_spawn() resolves a relative
-     * one against the directory the chdir file actions leave.
+     * one against the directory the chdir file actions leave, and answers for a
+     * missing or empty file too.
      */
-    if (strchr(file, '/'))
+    if (!file || *file == '\0' || strchr(file, '/'))
         return posix_spawn(pid, file, file_actions, attrp, argv, envp);
 
     __env_lock();

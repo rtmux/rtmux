@@ -10959,9 +10959,9 @@ static void test_spawnp_absolute_path(void)
           "posix_spawnp absolute path", "expected clean child exit");
 
     pid = (pid_t) -1;
-    check(posix_spawnp(&pid, "", NULL, NULL, argv, NULL) == EINVAL &&
+    check(posix_spawnp(&pid, "", NULL, NULL, argv, NULL) == ENOENT &&
               pid == (pid_t) -1,
-          "posix_spawnp empty file", "expected EINVAL without child");
+          "posix_spawnp empty file", "expected ENOENT without child");
 }
 
 static void test_spawn_search_contract(void)

@@ -416,16 +416,12 @@ int elf_load(int fd,
     char interp_path[PATH_MAX];
     struct {
         struct _proc_spawn_debug i;
-        char filler[_POSIX_PATH_MAX];
+        char filler[NAME_MAX + 1]; /* the basename, see below */
     } debug_msg;
 
 
     if (lsp)
         lsp->read_msgs = 0;
-    if (strlen(path) >
-        ((sizeof(debug_msg) - offsetof(struct _proc_spawn_debug, name)) - 1)) {
-        return ENAMETOOLONG;
-    }
     nhead = image_read_head(lsp, fd, buffer, sizeof buffer, &ehdr);
     if (nhead < 0)
         return -1; /* not ELF — let caller try #! interpreter */
