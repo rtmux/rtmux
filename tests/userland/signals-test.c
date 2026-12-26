@@ -2206,8 +2206,11 @@ static void test_waitpid_nohang_no_eintr(void)
         }
         atomic_store(&nohang_fire, r);
         end = test_mono_ns() + 1000000000ULL;
-        do { /* at least one poll per round */
-            pid_t got = waitpid(-1, &st, WNOHANG);
+        /* At least one poll per round, of this case's own child: a waitpid(-1)
+         * could collect a child an earlier case left behind.
+         */
+        do {
+            pid_t got = waitpid(child, &st, WNOHANG);
 
             if (got == -1 && errno == EINTR)
                 eintr++;
