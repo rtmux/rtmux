@@ -24,6 +24,7 @@
 #include <sys/rtmux-core.h>
 
 #include "connect.h"
+#include "rtmux-libc-local.h"
 #include "signal-state.h"
 #include "timeout-arm.h"
 
@@ -210,23 +211,28 @@ int sem_post(sem_t *sem)
     return sem_ret(sync_sem_post_r(sem));
 }
 
+/* One take of a named semaphore: a zero-byte read whose blocking mode rides on
+ * this request (xflag), so a trywait and a wait on one descriptor never see
+ * each other's mode, as a toggle of the shared O_NONBLOCK flag let them. A
+ * blocking take is registered as a signal wait, as read() is.
+ */
+static int named_sem_take(sem_t *sem, unsigned xflag)
+{
+    libc_waiter_t w;
+    ssize_t r;
+
+    if (xflag & _IO_XFLAG_NONBLOCK)
+        return _readx((int) sem->count, NULL, 0, xflag, NULL, 0) == 0 ? 0 : -1;
+    __libc_wait_enter(&w);
+    r = _readx((int) sem->count, NULL, 0, xflag, NULL, 0);
+    __libc_wait_exit(&w);
+    return r == 0 ? 0 : -1;
+}
+
 int sem_trywait(sem_t *sem)
 {
-    int fd;
-    int flags;
-    int ret;
-
-    if (sem && sem->owner == RTMUX_SYNC_NAMED_SEM) {
-        fd = (int) sem->count;
-        flags = fcntl(fd, F_GETFL);
-        if (flags == -1)
-            return -1;
-        if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1)
-            return -1;
-        ret = read(fd, NULL, 0) == 0 ? 0 : -1;
-        (void) fcntl(fd, F_SETFL, flags);
-        return ret;
-    }
+    if (sem && sem->owner == RTMUX_SYNC_NAMED_SEM)
+        return named_sem_take(sem, _IO_XFLAG_NONBLOCK);
 
     if (!sem || sem->owner != RTMUX_SYNC_SEM) {
         errno = EINVAL;
@@ -243,7 +249,7 @@ int sem_wait(sem_t *sem)
 
     pthread_testcancel();
     if (sem && sem->owner == RTMUX_SYNC_NAMED_SEM)
-        return read((int) sem->count, NULL, 0) == 0 ? 0 : -1;
+        return named_sem_take(sem, _IO_XFLAG_BLOCK);
 
     if (!sem || sem->owner != RTMUX_SYNC_SEM) {
         errno = EINVAL;
