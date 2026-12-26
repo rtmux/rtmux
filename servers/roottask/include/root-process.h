@@ -238,7 +238,8 @@ typedef struct root_process_entry {
     /* Signals sent to the process before its libc registered the system channel
      * they are delivered on (_PROC_SYSCHAN, early in crt0): bit signo of
      * early_sigs is set, and early_sender is the last sender. proc_syschan
-     * delivers them once the channel exists. Under root_proc_lock(pid).
+     * hands them over in its reply once the channel exists, except a kept
+     * SIGKILL, which ends the process instead. Under root_proc_lock(pid).
      * early_sender comes first so that it shares a word with tty_hold.
      */
     pid_t early_sender;

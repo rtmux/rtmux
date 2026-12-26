@@ -13,6 +13,7 @@
  */
 
 #include <stdalign.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <string.h>
@@ -118,7 +119,7 @@ int cpuid(void)
 
 void __rtmux_syschan_init(void)
 {
-    int chid, coid;
+    int chid, coid, rc;
     struct _proc_syschan msg;
     struct _proc_syschan_reply reply;
     iov_t siov, riov;
@@ -178,7 +179,13 @@ void __rtmux_syschan_init(void)
     SETIOV(&siov, &msg, sizeof(msg));
     SETIOV(&riov, &reply, sizeof(reply));
 
-    msg_sendv(coid, &siov, 1, &riov, 1);
+    memset(&reply, 0, sizeof reply); /* no signals if the send fails */
+    (void) msg_sendv(coid, &siov, 1, &riov, 1);
+
+    /* The signals kept for this image until now, before the system thread can
+     * receive anything newer.
+     */
+    __libc_signal_carried(reply.sigs, (pid_t) reply.sender);
 
     /* Detach the temporary connection — roottask has stored the kernel channel
      * pointer in prp->sys_chp
@@ -201,5 +208,10 @@ void __rtmux_syschan_init(void)
      * change it (the channel is FIXED_PRIORITY): handlers run at the priority
      * the process was started with, not at the kernel's notification priority.
      */
-    __thread_create(0, (void *) __systhrd_entry, NULL, &attr);
+    rc = __thread_create(0, (void *) __systhrd_entry, NULL, &attr);
+
+    /* A stop the image started with stops it before main runs: the system
+     * thread carries it out first thing, holding this thread.
+     */
+    __libc_signal_carried_wait(rc != -1);
 }

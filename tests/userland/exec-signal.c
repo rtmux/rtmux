@@ -10,7 +10,7 @@
  * A signal is a notification on the system channel of the image that runs when
  * it is sent, and an exec ends that image: its system thread, its channel and
  * its libc's pending set. Whatever was sent and not delivered has to reach the
- * new image. Three cases, each with a child of this binary:
+ * new image. Five cases, each with a child of this binary:
  *
  * - exec_keeps_pending: the child blocks SIGUSR1, raises it, and execs. The
  *   new image unblocks it and must die of it. Nothing races here: the signal is
@@ -27,6 +27,10 @@
  *   The child must die of SIGTERM, whichever point of an exec the signal met:
  *   the old image's system thread, the queue of a channel about to be
  *   destroyed, or the gap before the new image has a channel.
+ * - start_stop_then_cont and start_stop_cont_discarded: SIGTSTP sent as soon as
+ *   the child is spawned, likely before it has a channel, stops it before main;
+ *   SIGCONT then lets it run to its end. Sent with a SIGCONT straight after,
+ *   the stop is discarded and the child never stops.
  *
  * A child that survives exits with a status of its own, and a child that is
  * not reaped in XSIG_GIVE_UP_MS fails the case; it is then killed until it
@@ -34,6 +38,7 @@
  */
 
 #include <errno.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -84,7 +89,10 @@ int exec_signal_chain(const char *count)
 }
 
 /* --xsig-loop N: exec for ever (N times at most), with every signal at its
- * default.
+ * default. An early mode: each image execs before it sends a message, so on
+ * one hart its system thread, which runs only once the startup thread blocks,
+ * has received nothing; a signal left on its channel is carried to the next
+ * image, which must act on it before it can exec again.
  */
 int exec_signal_loop(const char *count)
 {
@@ -266,9 +274,56 @@ static void xsig_loop_case(void)
     check(lost == 0 && errors == 0, name, detail);
 }
 
+/* A stop sent as soon as a child is spawned, likely before it has a system
+ * channel (it is then kept, and handed to the child's libc at registration),
+ * stops it; SIGCONT then lets it run to its end. Sent with a SIGCONT straight
+ * after, it is discarded and the child is never left stopped.
+ */
+static void xsig_stop_case(const char *name, bool cont_at_once)
+{
+    char detail[160], how[80];
+    int status = 0, stopped = 0, reaped, rc;
+    pid_t pid;
+
+    if ((rc = xsig_spawn(&pid, "--xsig-chain", "0")) != 0) {
+        (void) snprintf(detail, sizeof detail, "spawn failed, errno %d", rc);
+        test_fail(name, detail);
+        return;
+    }
+    if (kill(pid, SIGTSTP) != 0 || (cont_at_once && kill(pid, SIGCONT) != 0)) {
+        (void) snprintf(detail, sizeof detail, "kill failed, errno %d", errno);
+        (void) xsig_reap(pid, &status);
+        test_fail(name, detail);
+        return;
+    }
+    if (!cont_at_once) {
+        for (int ms = 0; ms < XSIG_GIVE_UP_MS && !stopped; ms += 2) {
+            if (waitpid(pid, &status, WUNTRACED | WNOHANG) == pid)
+                stopped = WIFSTOPPED(status) ? 1 : -1;
+            else
+                sleep_ms(2);
+        }
+        if (stopped != 1) {
+            if (stopped == 0)
+                (void) xsig_reap(pid, &status);
+            test_fail(name, stopped ? "the child ended instead of stopping"
+                                    : "the child never stopped");
+            return;
+        }
+        (void) kill(pid, SIGCONT);
+    }
+    reaped = xsig_reap(pid, &status);
+    xsig_describe(how, sizeof how, reaped, status);
+    (void) snprintf(detail, sizeof detail, "the child: %s", how);
+    check(reaped && WIFEXITED(status) && WEXITSTATUS(status) == XSIG_SURVIVED,
+          name, detail);
+}
+
 void test_exec_signal(void)
 {
     xsig_usr1_case("exec_keeps_pending", "pending", -1);
     xsig_usr1_case("exec_chain_holds_signal", "chain", 0);
     xsig_loop_case();
+    xsig_stop_case("start_stop_then_cont", false);
+    xsig_stop_case("start_stop_cont_discarded", true);
 }

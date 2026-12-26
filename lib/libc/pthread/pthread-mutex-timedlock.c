@@ -10,15 +10,15 @@
 #include <time.h>
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
-#include "pthread-ulock-debug.h"
+#include "pthread-mutex-try.h"
 #include "timeout-arm.h"
 #include "time-util.h"
 
-/* timedlock never acquires the mutex itself: every success routes through
- * pthread_mutex_trylock or pthread_mutex_lock, both of which already run the
- * ulock-debug acquire hook. So there is no separate return EOK to instrument
- * here (and adding an unused __pc would trip -Wunused). The header is included
- * only to keep this file's dependency on the hook API explicit.
+/* timedlock never acquires the mutex itself: every success routes through the
+ * trylock below or pthread_mutex_lock, both of which run the lock-order
+ * checker's acquire hook. The trylock records the lock as a blocking one: a
+ * timedlock waits when the mutex is busy, so a lock it takes at once is still
+ * ordered after the locks held.
  */
 
 int pthread_mutex_timedlock(pthread_mutex_t *mutex,
@@ -27,7 +27,7 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
     uint64_t timeout;
     int ret;
 
-    ret = pthread_mutex_trylock(mutex);
+    ret = __libc_mutex_trylock(mutex, __builtin_return_address(0), true);
     if (ret != EBUSY)
         return ret;
 

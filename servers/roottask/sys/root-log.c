@@ -327,6 +327,17 @@ void root_console_write(const char *buf, size_t len)
 }
 
 
+#ifdef CONFIG_ULOCK_DEBUG
+/* The lock-rank checker's output (libc's weak default writes to stderr, which
+ * roottask serves itself: the reporting thread can hold the locks that write
+ * needs).
+ */
+void __ulock_debug_write(const char *buf, size_t len)
+{
+    root_console_write(buf, len);
+}
+#endif
+
 /* root_console_getchar -- block until a character is available on the kernel
  * console, return it. Wraps __KSYS_PRIV_CON_GETC.
  */

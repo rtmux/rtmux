@@ -10,6 +10,7 @@
 #include <sys/storage.h>
 #include "root-process.h"
 #include <sys/rtmux-core.h>
+#include <sys/ulock-debug.h>
 #include <time.h>
 
 struct proc_mux_lock {
@@ -51,6 +52,11 @@ static int rdecl acquire_lock(struct proc_mux_lock **lpp, uint64_t end_ns)
         lp = mux_free_list;
         if (lp) {
             mux_free_list = lp->next;
+
+            /* A recycled lock guards another object now: the lock-rank checker
+             * must forget the old owner's order.
+             */
+            __ulock_debug_forget(&lp->mux);
         } else {
             if (fallback_lock.requestors == ~0U) {
                 pthread_mutexattr_t attr;
