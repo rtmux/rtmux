@@ -596,6 +596,42 @@ RTMux still does not bound the active handler to a small constant: LKL executes
 arbitrary Linux kernel code against a real block/packet backend, so no fixed
 WCET is claimed for the LKL client path.
 
+A read or write of a regular file moves all its bytes in the one request, though
+lkl-fsd receives a request into a buffer of `msg_max_size` bytes (`/stats`):
+the bytes past that buffer are read from the client, and a large read's reply
+written to it, 64 KiB at a time through one transfer buffer that only the
+request holding the admission lock uses. A transfer is short only at end of
+file, or at an error or a signal or timeout that unblocks the client after some
+bytes moved, as POSIX allows; lkl-fsd checks for the unblock between pieces, and
+a native READ, whose reply has no count, fails with `EINTR` then. So a large
+transfer holds the admission lock for all of its LKL calls, and the head-of-line
+bound above grows with the largest transfer a client asks for. A part of a
+combined message has no receive ID to read the rest with, so it still moves only
+the bytes received with it. A transfer in pieces stops between pieces when the
+client asks to be unblocked (a signal or a timeout), with the bytes moved so far
+or `EINTR` if none.
+
+Reading 16 MiB from `/fs/root` in 1 MiB `pread()` calls took 6.53 s when each
+reply carried at most one receive buffer (1573 bytes) and takes 0.164 s with
+whole transfers (`lkl-fsd-whole-io-test` in `lkl-fsd-tree`, QEMU TCG, one hart,
+both runs at once on a host with a load average of about 40, 2026-12-24).
+
+lkl-fsd opens its LKL descriptors without `O_APPEND` and applies `O_APPEND`
+itself, from the open's flags, so `F_SETFL` turns it on and off and a `pwrite()`
+lands at its offset, as POSIX requires (Linux would append it). A plain
+`write()` on an `O_APPEND` open takes the size with `fstat` and writes there,
+one LKL call more than the same write without `O_APPEND`, which is one LKL write
+when its payload arrived in the receive buffer and one per 64 KiB piece
+otherwise, and an `O_SYNC` or `O_DSYNC` open adds one for the sync, all under
+the admission lock. An inode marked
+append-only (`chattr +a`), which refuses a writable open without `O_APPEND`, is
+opened with LKL's `O_APPEND` instead, and Linux then appends every write to it;
+as on Linux, `F_SETFL` cannot clear `O_APPEND` on that open (`EPERM`).
+Reads, `stat`, native `STAT` and `SEEK_END` see the file's live size, so a
+descriptor opened before another one grew the file reads the new bytes; `/stats`
+counts `writes` and the `write_lkl_calls` they made (guest case
+`lkl-fsd-append-test` in `lkl-fsd-tree`).
+
 lkl-fsd also enforces no file permissions. That it gives a file an open creates
 to the client's effective user and group is bookkeeping, not access control.
 
@@ -1015,8 +1051,20 @@ commit timer, no inode table initialization in the background), so that the
 timers write nothing; short memory or journal space still would. It checks that
 a copy onto the mount causes no FLUSH, also after 7 s, that a sync of the file
 and a `sync()` each do, that no FLUSH fails, and that the disk sees more after
-the guest's last reading, with the shutdown sweep run. `lkl-fsd-flush-fail` checks that a
-failed FLUSH is `EIO` to the client.
+the guest's last reading, with the shutdown sweep run. Between the two,
+`lkl-fsd-sync-test` checks that a `write()`, a `pwrite()` and a native write on
+an `O_SYNC` open, an `O_DSYNC` open and an open given `O_DSYNC` by `F_SETFL`
+each raise dev-nvme's FLUSH counter and cost one LKL call more in `/stats`, and
+that a plain write, and one after `F_SETFL` clears `O_DSYNC`, raise neither.
+`lkl-fsd` answers such a write only after `fsync` (`O_SYNC`) or `fdatasync`
+(`O_DSYNC` alone) of the LKL file, on both write routes; when that fails the
+write fails with the sync's error, but its bytes stay in the file (whether they
+reached the disk is unknown) and, as on Linux, the descriptor's offset stays
+where it was, also for a plain `write()`; a positioned write (`pwrite()`, the
+native write) leaves the offset alone either way. `lkl-fsd-flush-fail` checks
+that a failed FLUSH is `EIO` to the client, from `fsync` and from each of those
+flagged writes (`lkl-fsd-sync-test fail`, which also checks the byte and the
+offset).
 
 ### lkl-fsd operation examples
 
@@ -1062,8 +1110,8 @@ modes below.
 `_IO_NATIVE_WRITE`) on `/fs/root` regular files.  Native messages carry no path;
 authority is the open control block behind the client's fd, so a native `READ`
 needs `_IO_FLAG_RD`, a native `WRITE` needs `_IO_FLAG_WR`, a write to a
-read-only mount returns `EROFS`, and a successful `WRITE` refreshes the cached
-stat.  Malformed requests fail closed: an unsupported version or a short body is
+read-only mount returns `EROFS`, and a `WRITE` lands at its offset unless the
+open has `O_APPEND`, when it lands at the end of file.  Malformed requests fail closed: an unsupported version or a short body is
 `EINVAL`, oversized transfer metadata is `E2BIG` (the native proxy rejects it
 before the fs handler), and an out-of-range write length is `EINVAL` with no
 integer overflow.  The `lkl-native-test` guest program (run in the
@@ -1105,7 +1153,14 @@ The I/O service implements open, unlink, rename, readlink, read, write, readdir,
 stat, lseek, sync, and mount-flag/statvfs devctl by translating RTMux I/O
 messages to LKL syscalls.  It creates files with the mode the client sends, which
 already has the client's umask applied, and gives a file an open creates to the
-client's effective user and group.
+client's effective user and group. A directory is read with `getdents64` at the
+LKL descriptor's own offset, so its `lseek` serves only a rewind (`SEEK_SET` to
+0, what `rewinddir` sends: the descriptor goes back to the first entry and the
+buffered entries are dropped) and a query (`SEEK_CUR` by 0); both answer 0, and
+any other seek fails `EINVAL`, as there is no `seekdir`. A rewind waits for the
+request in flight rather than failing `EAGAIN`, since `rewinddir` cannot report
+an error. `lkl-fsd-tricky` checks a rewind part way through and after the end
+of a 200-entry directory.
 `scripts/qemu-regress.sh --mode syscall-testing-disk` runs the conformance suite
 with ext4 mounted, including its rename cases, when `CONFIG_LKL_SERVERS=y` is set
 in the environment or in `.config`, and

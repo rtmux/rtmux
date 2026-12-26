@@ -148,6 +148,9 @@ INSTALL_BIN = syscall_testing \
               rt-latency/lkl-native-test \
               rt-latency/lkl-multi-test \
               rt-latency/lkl-fsd-read-test \
+              rt-latency/lkl-fsd-whole-io-test \
+              rt-latency/lkl-fsd-append-test \
+              rt-latency/lkl-fsd-sync-test \
               rt-latency/lkl-supervisor \
               rt-latency/lkl-stale-handle-test \
               rt-latency/lkl-contain-test \

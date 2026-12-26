@@ -6,8 +6,11 @@
  * the --differential write-path oracle. It confirms lkl-fsd exposes the on-disk
  * shapes the host image carries: a hardlink (shared inode, link count 2), a
  * sparse file (logical size >> allocated blocks), a directory with many
- * entries, and byte-exact content. Prints one PASS/FAIL line and exits non-zero
- * on any failure so the init chain gates on it.
+ * entries, and byte-exact content. The directory, more than one getdents64 fill
+ * of lkl-fsd's 4 KiB buffer, also checks rewinddir: after part of a listing and
+ * after its end, the stream lists every entry again, and a directory descriptor
+ * refuses any seek but a rewind or a position query. Prints one PASS/FAIL line
+ * and exits non-zero on any failure so the init chain gates on it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -15,7 +18,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,13 +41,65 @@ static void check(int ok, const char *name)
     }
 }
 
+/* Reads up to limit entries of dir (all with a negative limit) and marks each
+ * fN in seen[N]; the count of other names, "." and ".." aside, goes to *other,
+ * and one more for a readdir that failed rather than reached the end.
+ *
+ * Returns the entries read, "." and ".." aside.
+ */
+static int list_bigdir(DIR *dir, int limit, bool seen[BIGDIR_ENTRIES + 1],
+                       int *other)
+{
+    struct dirent *de;
+    int count = 0;
+
+    while (limit < 0 || count < limit) {
+        char *end;
+        long i;
+
+        errno = 0;
+        if ((de = readdir(dir)) == NULL) {
+            if (errno != 0)
+                (*other)++;
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        count++;
+        /* fN exactly: no sign, space or leading zero for strtol to pass. */
+        i = 0;
+        if (de->d_name[0] == 'f' && de->d_name[1] >= '1' &&
+            de->d_name[1] <= '9')
+            i = strtol(de->d_name + 1, &end, 10);
+        if (i >= 1 && i <= BIGDIR_ENTRIES && *end == '\0' && !seen[i])
+            seen[i] = true;
+        else
+            (*other)++;
+    }
+    return count;
+}
+
+/* After a rewinddir, dir lists f1..f200 once each and nothing else. */
+static void check_full_listing(DIR *dir, const char *name)
+{
+    bool seen[BIGDIR_ENTRIES + 1] = {false};
+    int other = 0;
+    int count = list_bigdir(dir, -1, seen, &other);
+
+    /* A repeated or unknown name counts in other, so 200 with no other is
+     * f1..f200 once each.
+     */
+    if (count != BIGDIR_ENTRIES || other != 0)
+        printf("  note %s: %d entries, %d others\n", name, count, other);
+    check(count == BIGDIR_ENTRIES && other == 0, name);
+}
+
 int main(void)
 {
     struct stat orig, hlink, sparse;
     char buf[32];
     ssize_t n;
     int fd;
-    int count = 0;
     DIR *dir;
 
     /* Hardlink: orig.txt and hardlink.txt are one inode with link count 2. */
@@ -72,18 +129,47 @@ int main(void)
         check(0, "stat sparse.bin");
     }
 
-    /* Large directory: every entry Linux wrote is enumerable. */
+    /* Large directory: every entry Linux wrote is enumerable, and rewinddir
+     * after 50 entries and after the end of the listing starts it again.
+     */
     dir = opendir(ROOT "/bigdir");
     if (dir) {
-        struct dirent *de;
+        bool seen[BIGDIR_ENTRIES + 1] = {false};
+        int other = 0;
 
-        while ((de = readdir(dir)) != NULL) {
-            if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0)
-                count++;
-        }
+        check_full_listing(dir, "bigdir enumerates all 200 entries");
+        rewinddir(dir);
+        check(list_bigdir(dir, 50, seen, &other) == 50,
+              "bigdir reads 50 entries before a rewind");
+        rewinddir(dir);
+        check_full_listing(dir, "rewinddir mid-listing lists all 200 again");
+        rewinddir(dir);
+        check_full_listing(dir, "rewinddir after the end lists all 200 again");
         closedir(dir);
+    } else {
+        check(0, "opendir bigdir for rewinddir");
     }
-    check(count == BIGDIR_ENTRIES, "bigdir enumerates all 200 entries");
+
+    /* A directory descriptor takes a rewind and a position query and nothing
+     * else: its entries have no byte offsets to seek to.
+     */
+    fd = open(ROOT "/bigdir", O_RDONLY);
+    if (fd >= 0) {
+        off_t r;
+
+        r = lseek(fd, 0, SEEK_SET);
+        check(r == 0, "lseek of a directory to 0 is a rewind");
+        r = lseek(fd, 0, SEEK_CUR);
+        check(r == 0, "lseek of a directory by 0 from SEEK_CUR answers 0");
+        r = lseek(fd, 1, SEEK_SET);
+        check(r == -1 && errno == EINVAL, "lseek of a directory to 1 is EINVAL");
+        r = lseek(fd, 0, SEEK_END);
+        check(r == -1 && errno == EINVAL,
+              "lseek of a directory with SEEK_END is EINVAL");
+        close(fd);
+    } else {
+        check(0, "open bigdir");
+    }
 
     if (fails == 0) {
         printf("lkl-fsd-read-test: PASS\n");
