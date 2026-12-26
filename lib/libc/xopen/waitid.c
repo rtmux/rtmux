@@ -40,6 +40,12 @@ int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options)
     msg.i.options = options;
     SETIOV(iov + 0, &msg.i, sizeof msg.i);
     SETIOV(iov + 1, infop, sizeof *infop);
+
+    /* A WNOHANG poll never waits, so no signal may interrupt it (POSIX allows
+     * EINTR only for a call that waits): it is not registered as a wait.
+     */
+    if (options & WNOHANG)
+        return msg_sendv(ROOTTASK_COID, iov + 0, 1, iov + 1, infop ? 1 : 0);
     __libc_wait_enter(&w);
     r = msg_sendv(ROOTTASK_COID, iov + 0, 1, iov + 1, infop ? 1 : 0);
     __libc_wait_exit(&w);
