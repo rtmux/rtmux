@@ -18,15 +18,32 @@
 #ifndef __PTHREAD_ULOCK_DEBUG_H_INCLUDED
 #define __PTHREAD_ULOCK_DEBUG_H_INCLUDED
 
+#include <sys/ulock-debug.h> /* __ulock_debug_forget */
+
 #ifdef CONFIG_ULOCK_DEBUG
 
 void __ulock_debug_acquire(const void *lock, const void *pc);
+void __ulock_debug_acquire_try(const void *lock, const void *pc);
 void __ulock_debug_release(const void *lock);
+void __ulock_debug_thread_exit(void);
+
+/* After a condition wait on mutex m: a wait can return without m (an
+ * inconsistent robust mutex comes back ENOTRECOVERABLE, released), and the
+ * checker must not keep it held.
+ */
+#define __ulock_debug_cond_return(m)                                   \
+    do {                                                               \
+        if (((m)->owner & ~RTMUX_SYNC_WAITING) != LIBC_TLS()->__owner) \
+            __ulock_debug_release(m);                                  \
+    } while (0)
 
 #else
 
+#define __ulock_debug_cond_return(m) ((void) 0)
 #define __ulock_debug_acquire(lock, pc) ((void) 0)
+#define __ulock_debug_acquire_try(lock, pc) ((void) 0)
 #define __ulock_debug_release(lock) ((void) 0)
+#define __ulock_debug_thread_exit() ((void) 0)
 
 #endif /* CONFIG_ULOCK_DEBUG */
 

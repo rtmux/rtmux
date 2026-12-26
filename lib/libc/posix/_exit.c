@@ -13,6 +13,7 @@
 #include <sys/procmsg.h>
 
 #include "signal-state.h"
+#include "../pthread/pthread-ulock-debug.h"
 
 static _Noreturn void proc_exit_message(int status, uint16_t by_signal)
 {
@@ -26,6 +27,9 @@ static _Noreturn void proc_exit_message(int status, uint16_t by_signal)
 
     SETIOV(&siov, &msg, sizeof(msg));
     SETIOV(&riov, &reply, sizeof(reply));
+
+    /* The thread may run on another process's memory (a roottask loader). */
+    __ulock_debug_thread_exit();
 
     /* Send to ROOTTASK_COID (connection 0 to proc service, always exists). This
      * blocks until proc service handles it — the process is dead after this

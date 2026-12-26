@@ -43,6 +43,7 @@
 #include "malloc-core.h"
 #ifndef MALLOC_HOST_TEST
 #include "pi-lock.h"
+#include <sys/untracked-lock.h>
 #endif
 
 #define RTMUX_PAGE_SIZE 4096
@@ -143,8 +144,8 @@ static union overhead *nextf[NBUCKETS];
  * thread on the same hart starves the holder forever (roottask hung exactly
  * this way). The mutex blocks the waiter and boosts the holder. It is
  * statically initialized (pi-lock.h), so no user allocation is needed to take
- * it. It must not use CONFIG_ULOCK_DEBUG tracking, whose acquire hook allocates
- * and would recurse.
+ * it, and taken with __libc_untracked_lock (sys/untracked-lock.h), which
+ * CONFIG_ULOCK_DEBUG does not track.
  */
 #ifdef MALLOC_HOST_TEST
 static pthread_mutex_t alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -153,19 +154,45 @@ static inline void alloc_lock(void)
 {
     (void) pthread_mutex_lock(&alloc_mutex);
 }
-#else
-static pthread_mutex_t alloc_mutex = LIBC_PI_MUTEX_INITIALIZER;
-
-static inline void alloc_lock(void)
-{
-    __libc_pi_lock(&alloc_mutex);
-}
-#endif
 
 static inline void alloc_unlock(void)
 {
     (void) pthread_mutex_unlock(&alloc_mutex);
 }
+#else
+static pthread_mutex_t alloc_mutex = LIBC_PI_MUTEX_INITIALIZER;
+
+/* libc's internal lock: the fast path and kernel wait of pthread_mutex_lock,
+ * without its ULOCK_DEBUG hook or recursion count, which none of these locks
+ * needs (each is non-recursive), retried as __libc_pi_lock_again says.
+ * ETIMEDOUT is the caller's own armed timeout (a timed lock that took its mutex
+ * without blocking, whose checker hook then waited here): this lock is never
+ * timed, and the wake ended that timeout, so it waits again.
+ */
+void __libc_untracked_lock(pthread_mutex_t *m)
+{
+    int err;
+
+    while ((err = __mutex_lock(m)) == ETIMEDOUT || __libc_pi_lock_again(err))
+        ;
+}
+
+void __libc_untracked_unlock(pthread_mutex_t *m)
+{
+    if (__mutex_unlock(m) != EOK)
+        __builtin_trap();
+}
+
+static inline void alloc_lock(void)
+{
+    __libc_untracked_lock(&alloc_mutex);
+}
+
+static inline void alloc_unlock(void)
+{
+    __libc_untracked_unlock(&alloc_mutex);
+}
+#endif
 
 /* Statistics. MALLOC_NO_STATS builds the allocator without them, for the host
  * benchmark that measures what they cost. The small-block counters (st_*) have

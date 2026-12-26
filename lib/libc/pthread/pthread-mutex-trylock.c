@@ -9,11 +9,21 @@
 #include <pthread.h>
 #include <sys/rtmux-core.h>
 #include "cpucfg.h"
+#include "pthread-mutex-try.h"
 #include "pthread-ulock-debug.h"
 
-int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
+/* What the lock-order checker records for a lock this took: a trylock waited
+ * for nothing and orders nothing; timedlock's first try stands for a lock that
+ * would have waited, and orders it after the locks held.
+ */
+#define TRY_TAKEN()                               \
+    (ordered ? __ulock_debug_acquire(mutex, __pc) \
+             : __ulock_debug_acquire_try(mutex, __pc))
+
+int __libc_mutex_trylock(pthread_mutex_t *mutex,
+                         const void *__attribute__((__unused__)) __pc,
+                         bool __attribute__((__unused__)) ordered)
 {
-    const void *__attribute__((__unused__)) __pc = __builtin_return_address(0);
     unsigned long owner, id = LIBC_TLS()->__owner;
     int ret;
 
@@ -32,21 +42,21 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
             if (((unsigned long) mutex->count & depth_mask) == depth_mask)
                 return EAGAIN;
             ++mutex->count;
-            __ulock_debug_acquire(mutex, __pc);
+            TRY_TAKEN();
             return EOK;
         }
         ret = __rtmux_pthread_ret(sync_mutex_trylock_r((sync_t *) mutex));
         if (ret != EOK && ret != EOWNERDEAD)
             return ret;
         ++mutex->count;
-        __ulock_debug_acquire(mutex, __pc);
+        TRY_TAKEN();
         return ret;
     }
 
     /* Is it unlocked? */
     if ((owner = __mutex_smp_cmpxchg(&mutex->owner, 0, id)) == 0) {
         ++mutex->count;
-        __ulock_debug_acquire(mutex, __pc);
+        TRY_TAKEN();
         return EOK;
     }
     /* Is it recursive and locked by me? */
@@ -55,7 +65,7 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
             if ((mutex->count & RTMUX_SYNC_COUNTMASK) == RTMUX_SYNC_COUNTMASK)
                 return EAGAIN; /* Unix 98 recursive-count saturation */
             ++mutex->count;
-            __ulock_debug_acquire(mutex, __pc);
+            TRY_TAKEN();
             return EOK;
         }
     }
@@ -67,7 +77,7 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
         }
 
         ++mutex->count;
-        __ulock_debug_acquire(mutex, __pc);
+        TRY_TAKEN();
         return EOK;
     }
 
@@ -80,4 +90,9 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
     }
 
     return EBUSY;
+}
+
+int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
+{
+    return __libc_mutex_trylock(mutex, __builtin_return_address(0), false);
 }
