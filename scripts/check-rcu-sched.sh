@@ -698,7 +698,7 @@ if ! awk '
         saw_pinned_unlock = NR
     }
     in_set && /sched_set_claim\(thp, act\)/ { saw_claim = NR }
-    in_set && /sched_thread\(thp, kap->policy, &param\)/ { saw_sched = NR }
+    in_set && /sched_thread\(thp, policy, &param\)/ { saw_sched = NR }
     in_set && /tthread_unpin\(thp\)/ { saw_unpin = NR }
     in_set && /process_unpin\(prp\)/ { saw_prp_unpin = NR }
     in_set && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
