@@ -22,10 +22,14 @@
  * steps, messages of three sizes, a server that reads and writes its blocked
  * client, a timed semaphore wait satisfied before its timeout with 1 and with
  * 256 far-future timers armed (which must cost the same), a thread created and
- * joined, from its creation to its reap, the timer wheel's walks (disarm,
- * sorted insert, an insert into one slot of 1024), and the three interrupts-off
- * segments of a clock interrupt's timer expiry, which the kernel counts itself,
- * for a burst of 51 fires and for a full rotation of the wheel. Each is
+ * joined, from its creation to its reap, the first FP instruction of a new
+ * thread, a signal the probe sends itself through roottask, the semaphore round
+ * trip on a sync chain another waiter shares, the map and the unmap of 256 KiB
+ * of anonymous memory, a round trip to a server in another process, the timer
+ * wheel's walks (disarm, sorted insert, an insert into one slot of 1024), and
+ * the three interrupts-off segments of a clock interrupt's timer expiry, which
+ * the kernel counts itself, for a burst of 51 fires and for a full rotation of
+ * the wheel. Each is
  * measured up to forty times, and a row is reported only when at least ten
  * samples give its lowest count. A timer interrupt that lands in a bracket only
  * adds instructions, so such a sample is higher and is discarded; extra work on
@@ -67,9 +71,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
-#include <sys/wait.h>
 #include <sys/syspage.h>
+#include <sys/wait.h>
 
 #include "../outcome.h"
 
@@ -1707,6 +1713,479 @@ static int forced_failures(void)
     return fails;
 }
 
+/* rows of paths outside message passing */
+
+/* Below a count this low the first FP instruction ran without its trap. */
+#define FPU_TRAP_MIN 20
+
+static uint64_t fpu_sample;
+
+/* The first FP instruction of a new thread, which starts with FP off and takes
+ * the first-use trap (fpu_first_use): the trap, the load of the thread's save
+ * area into the registers, and the retried instruction.
+ */
+static void *fpu_row_body(void *arg)
+{
+    uint64_t t0, t1;
+
+    (void) arg;
+    t0 = rd_instret();
+    __asm__ volatile("fadd.d ft0, ft0, ft0" ::: "ft0", "memory");
+    t1 = rd_instret();
+    fpu_sample = net_count(t0, t1);
+    return NULL;
+}
+
+/* One thread per sample, made and joined outside its bracket, which is the
+ * thread's own: MEASURE_ROW cannot hold it.
+ */
+static int row_fpu_first_use(uint64_t *out)
+{
+    uint64_t v[ATTEMPTS], low;
+
+    for (int s = -WARMUP; s < ATTEMPTS; s++) {
+        pthread_t t;
+
+        sync_to_tick();
+        if (pthread_create(&t, NULL, fpu_row_body, NULL) != 0 ||
+            pthread_join(t, NULL) != 0) {
+            printf("icount-gate: FAIL fpu-first-use: a create or join failed\n");
+            return -3;
+        }
+        if (s >= 0)
+            v[s] = fpu_sample;
+    }
+    if (!settled(v, ATTEMPTS, &low) || scale_inexact) {
+        print_samples("fpu first use", v, ATTEMPTS);
+        return -1;
+    }
+    *out = low;
+    if (low < FPU_TRAP_MIN) {
+        printf("icount-gate: FAIL fpu-first-use: %llu instructions, the first FP "
+               "instruction did not trap\n", (unsigned long long) low);
+        return -3;
+    }
+    return 0;
+}
+
+/* A watchdog for the rows that wait on a peer which may never answer: a thread
+ * above the probe that sleeps until a deadline and, on reaching it, runs the
+ * row's action, which ends the probe's wait, and marks the row failed. It is
+ * started before a row's first sample and stopped after its last, so its timer
+ * is armed through every sample alike and nothing is armed or taken in a
+ * bracket.
+ */
+#define WATCHDOG_SEC 30
+
+static struct {
+    sem_t done;
+    pthread_t tid;
+    void (*fire)(void);
+    volatile int fired;
+} watchdog;
+
+static void *watchdog_run(void *arg)
+{
+    struct sched_param sp = {.sched_priority = SERVER_PRIO + 1};
+    struct timespec ts;
+
+    (void) arg;
+    (void) __sched_set(0, 0, SCHED_FIFO, &sp);
+    (void) clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += WATCHDOG_SEC;
+    while (sem_timedwait(&watchdog.done, &ts) == -1) {
+        if (errno == EINTR)
+            continue;
+        watchdog.fired = 1;
+        watchdog.fire();
+        break;
+    }
+    return NULL;
+}
+
+static int watchdog_start(void (*fire)(void))
+{
+    watchdog.fired = 0;
+    watchdog.fire = fire;
+    if (sem_init(&watchdog.done, 0, 0) == -1)
+        return -1;
+    if (pthread_create(&watchdog.tid, NULL, watchdog_run, NULL) != EOK) {
+        (void) sem_destroy(&watchdog.done);
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns whether the watchdog fired. */
+static int watchdog_stop(void)
+{
+    (void) sem_post(&watchdog.done);
+    (void) pthread_join(watchdog.tid, NULL);
+    (void) sem_destroy(&watchdog.done);
+    return watchdog.fired;
+}
+
+/* The signal a process sends itself through roottask. kill() of the caller's
+ * own pid is taken in libc and never reaches the kernel, so the row sends the
+ * _PROC_KILL message kill() sends for any other pid. Roottask checks the sender
+ * and delivers the signal with kext_signal_deliver, a notification on this
+ * process's system channel, which makes the system thread ready, and replies:
+ * the bracket holds that, up to the reply. The system thread is below this one,
+ * so it runs once this thread waits for the handler's post, outside the
+ * bracket. That wait is not gated: one in every eight reads some 2150
+ * instructions fewer than the rest, before the handler is entered, also with
+ * each wait started right after a clock interrupt, and the period moved to
+ * seven when a thread was added to the probe. Its counts, from the waits after
+ * the warmup, are printed as an info line. Roottask replies with success also
+ * when the delivery failed (it keeps no error but a missing channel), so a lost
+ * signal would leave the wait blocked: the watchdog posts the semaphore in its
+ * place, and the row fails.
+ */
+static sem_t signal_sem;
+static int signal_sent, signal_waits;
+static uint64_t signal_wait_v[ATTEMPTS];
+
+static void signal_row_handler(int signo)
+{
+    (void) signo;
+    (void) sem_post(&signal_sem);
+}
+
+static void signal_lost(void)
+{
+    (void) sem_post(&signal_sem);
+}
+
+static int signal_send_self(void)
+{
+    proc_kill_t msg;
+
+    if (watchdog.fired)
+        return -1;
+
+    msg.i.type = _PROC_KILL;
+    msg.i.zero = 0;
+    msg.i.pid = (int32_t) getpid();
+    msg.i.signo = SIGUSR1;
+    if (msg_sendnc(ROOTTASK_COID, &msg.i, sizeof msg.i, 0, 0) == -1)
+        return -1;
+    signal_sent = 1; /* only a signal sent has a handler to wait for */
+    return 0;
+}
+
+/* Before each sample, outside the bracket: wait for the handler of the signal
+ * sent before, then let every thread below this one run until it blocks, the
+ * system thread back in its receive among them, and take this thread's priority
+ * back. Each sample then finds the system thread in its receive.
+ */
+static int signal_settle(void)
+{
+    struct sched_param low = {.sched_priority = 1}, sp = {.sched_priority = PROBE_PRIO};
+    int rc = 0;
+
+    if (watchdog.fired)
+        return -1;
+    if (signal_sent) {
+        uint64_t t0 = rd_instret(), t1;
+        int k = signal_waits++ - WARMUP;
+
+        signal_sent = 0;
+        rc = sem_wait(&signal_sem) != 0 || watchdog.fired ? -1 : 0;
+        t1 = rd_instret();
+        if (k >= 0 && k < ATTEMPTS)
+            signal_wait_v[k] = net_count(t0, t1);
+    }
+    (void) __sched_set(0, 0, SCHED_FIFO, &low);
+    sched_yield();
+    (void) __sched_set(0, 0, SCHED_FIFO, &sp);
+    return rc;
+}
+
+static int row_signal(uint64_t *out)
+{
+    struct sigaction sa;
+    int failed = 0, rc;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = signal_row_handler;
+    /* With SA_RESTART the handler does not end the wait on its semaphore. */
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sem_init(&signal_sem, 0, 0) == -1 || sigaction(SIGUSR1, &sa, NULL) == -1)
+        return -2;
+    if (watchdog_start(signal_lost) != 0)
+        return -2;
+    rc = MEASURE_ROW_PRE("signal sent to itself through roottask",
+                         (void) (failed |= signal_settle() != 0),
+                         (void) (failed |= signal_send_self() != 0), 0, out);
+    failed |= signal_settle() != 0;
+    if (watchdog_stop()) {
+        printf("icount-gate: FAIL signal-self: a handler never ran\n");
+        failed = 1;
+    }
+    if (!failed && signal_waits >= WARMUP + ATTEMPTS)
+        print_samples("info signal handler wait, not gated,", signal_wait_v, ATTEMPTS);
+
+    /* The handler stays installed, as a signal that came late would otherwise
+     * meet the default action and end the probe.
+     */
+    if (failed) {
+        printf("icount-gate: FAIL signal-self: a send or a wait for its handler "
+               "failed\n");
+        return -3;
+    }
+    return rc;
+}
+
+/* A sync chain shared with a waiter on another semaphore. The chain is picked
+ * by key bits 4 to 10 exclusive-or'd with bits 13 to 19 (sync_chain_idx), so
+ * two semaphores 2048 bytes apart in one page share a chain wherever the page
+ * lands. The semaphore round trip runs on the first of such a pair, with a
+ * thread of its own waiting on the second: the wait's enqueue and the post's
+ * search for a waiter each step past it. As in the round trip row, a chain that
+ * some other process's waiter shares adds steps, so the row runs SYNC_PAIRS
+ * places in the page and keeps the lowest settled count.
+ */
+#define CHAIN_PAGE 4096
+#define CHAIN_SHARE ((size_t) 2048)
+
+static union {
+    sem_t sem;
+    char bytes[CHAIN_PAGE];
+} chain_page __attribute__((aligned(CHAIN_PAGE)));
+
+static sem_t *chain_sem(size_t off)
+{
+    return (sem_t *) (void *) (chain_page.bytes + off);
+}
+
+static void *chain_bystander(void *arg)
+{
+    (void) sem_wait(arg);
+    return NULL;
+}
+
+static int row_sync_shared(uint64_t *out)
+{
+    uint64_t settled_low = UINT64_MAX, any_low = UINT64_MAX;
+
+    for (int i = 0; i < SYNC_PAIRS; i++) {
+        size_t off = (size_t) i * 2 * sizeof(sem_t);
+        sem_t *pair = chain_sem(off), *other = chain_sem(off + CHAIN_SHARE);
+        pthread_t tid;
+        uint64_t n;
+        int rc;
+
+        if (sem_init(other, 0, 0) == -1 ||
+            pthread_create(&tid, NULL, chain_bystander, other) != EOK)
+            return -2;
+        sched_yield(); /* the bystander runs and waits */
+        rc = row_sync_pair(pair, 0, &n);
+        (void) sem_post(other);
+        pthread_join(tid, NULL);
+        (void) sem_destroy(other);
+        if (rc == -2)
+            return rc;
+        if (rc == 0 && n < settled_low)
+            settled_low = n;
+        if (n < any_low)
+            any_low = n;
+    }
+    if (settled_low != UINT64_MAX) {
+        *out = settled_low;
+        return 0;
+    }
+    *out = any_low;
+    return -1;
+}
+
+/* One whole anonymous mmap of 256 KiB, and its munmap: roottask's work, its
+ * page-table calls and the kernel's, as the caller sees them. Every page is
+ * backed at the mmap (there is no demand paging), so the mapping needs no
+ * mlock, which libc answers without a kernel call. The size keeps the map's
+ * bracket well under the 1 ms clock period, so that most samples take no clock
+ * interrupt; at 1 MiB every sample took one. Every sample maps the same range,
+ * at a hint, which the sample before it unmapped, so the map row's unmap and
+ * the unmap row's map are outside the bracket. A new range for each sample read
+ * counts that moved by a few instructions from one sample to the next and never
+ * settled. A mapping that does not take the hint fails the row.
+ */
+#define PTE_ROW_LEN ((size_t) 256 << 10)
+#define PTE_ROW_AT ((uintptr_t) 0x08000000)
+
+static int pte_row_err;
+static uintptr_t pte_row_got;
+
+static void *pte_row_map(void)
+{
+    void *p = mmap((void *) PTE_ROW_AT, PTE_ROW_LEN, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    if (p == MAP_FAILED) {
+        pte_row_err = errno;
+        return NULL;
+    }
+    if ((uintptr_t) p != PTE_ROW_AT) {
+        pte_row_err = EADDRINUSE;
+        pte_row_got = (uintptr_t) p;
+        (void) munmap(p, PTE_ROW_LEN);
+        return NULL;
+    }
+    return p;
+}
+
+static int row_pte(int unmap, uint64_t *out, const char *name)
+{
+    void *p = NULL;
+    int failed = 0, rc;
+
+    if (unmap) {
+        rc = MEASURE_ROW_PRE(name, failed |= (p = pte_row_map()) == NULL,
+                             failed |= munmap(p, PTE_ROW_LEN) != 0, 0, out);
+    } else {
+        rc = MEASURE_ROW_PRE(name,
+                             failed |= p != NULL && munmap(p, PTE_ROW_LEN) != 0,
+                             failed |= (p = pte_row_map()) == NULL, 0, out);
+        if (p)
+            failed |= munmap(p, PTE_ROW_LEN) != 0;
+    }
+    if (failed) {
+        printf("icount-gate: FAIL %s: a map at the hint or an unmap failed "
+               "(%s, mapped at %#lx)\n",
+               name, strerror(pte_row_err), (unsigned long) pte_row_got);
+        return -3;
+    }
+    return rc;
+}
+
+/* A round trip to a server in another process, so each sample switches the
+ * address space twice (as_switch). The server is this program, started with
+ * SWITCH_SERVER_ARG and the chid of a channel it sends its own chid to; it
+ * echoes each message and ends on a failed receive or reply. Every send and its
+ * echo are checked, the echo outside the bracket, each into a buffer filled
+ * with ECHO_FILL first, so that a reply short of the zero-padded message fails.
+ * The watchdog, armed once the spawn has returned and until the server's exit,
+ * kills a server that stops answering, which fails the send waiting on it.
+ */
+#define SELF_PATH "/bin/icount-gate"
+#define SWITCH_SERVER_ARG "--switch-server"
+#define SWITCH_STOP "stop"
+#define SWITCH_WAIT_NS ((uint64_t) 10 * 1000000000)
+#define ECHO_FILL 0xa5
+
+/* Both halves of the exchange run inside the bracket, so neither is inlined
+ * into main: their code would follow the register pressure of whatever main
+ * holds (one spill and reload around the send moved the row by 2).
+ */
+__attribute__((noinline)) static int switch_server(const char *arg)
+{
+    struct sched_param sp = {.sched_priority = SERVER_PRIO};
+    char buf[8];
+    int chid, coid;
+
+    if (__sched_set(0, 0, SCHED_FIFO, &sp) == -1 || (chid = channel_create(0)) == -1)
+        return EXIT_FAILURE;
+    coid = connect_attach((uint32_t) 0, getppid(), atoi(arg), RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1 || msg_send(coid, &chid, sizeof chid, NULL, 0) == -1)
+        return EXIT_FAILURE;
+    (void) __connect_detach((uint64_t) coid);
+    for (;;) {
+        int rcvid = msg_receive(chid, buf, sizeof buf, NULL);
+
+        if (rcvid == -1)
+            return EXIT_FAILURE;
+        if (rcvid == 0)
+            continue; /* a notification */
+        if (msg_reply(rcvid, 0, buf, sizeof buf) == -1)
+            return EXIT_FAILURE;
+        if (!memcmp(buf, SWITCH_STOP, sizeof SWITCH_STOP))
+            return EXIT_SUCCESS;
+    }
+}
+
+static pid_t switch_pid;
+
+static void switch_lost(void)
+{
+    (void) kill(switch_pid, SIGKILL);
+}
+
+__attribute__((noinline)) static int row_switch(uint64_t *out)
+{
+    char arg[16], sbuf[8] = "icount", rbuf[8], stop[8] = SWITCH_STOP;
+    char *argv[] = {SELF_PATH, SWITCH_SERVER_ARG, arg, NULL};
+    struct _msg_info info;
+    uint64_t ns = SWITCH_WAIT_NS;
+    int rchid, chid, rcvid, coid = -1, status, rc = -2, failed = 0;
+    pid_t pid;
+
+    if ((rchid = channel_create(0)) == -1)
+        return -2;
+    snprintf(arg, sizeof arg, "%d", rchid);
+    if (posix_spawn(&pid, SELF_PATH, NULL, NULL, argv, NULL) != 0) {
+        (void) channel_destroy(rchid);
+        return -2;
+    }
+    switch_pid = pid;
+    if (watchdog_start(switch_lost) != 0) {
+        (void) kill(pid, SIGKILL);
+        (void) waitpid(pid, &status, 0);
+        (void) channel_destroy(rchid);
+        return -2;
+    }
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL) == -1 ||
+        (rcvid = msg_receive(rchid, &chid, sizeof chid, &info)) <= 0 || info.pid != pid) {
+        printf("icount-gate: FAIL process-switch: the server never sent its channel\n");
+        goto out;
+    }
+    (void) msg_reply(rcvid, 0, NULL, 0);
+    coid = connect_attach((uint32_t) 0, pid, chid, RTMUX_SIDE_CHANNEL, 0);
+
+    /* Once, outside the bracket: a send that fails would measure the failure.
+     */
+    memset(rbuf, ECHO_FILL, sizeof rbuf);
+    if (coid == -1 || msg_send(coid, sbuf, 8, rbuf, 8) == -1 || memcmp(rbuf, sbuf, 8)) {
+        printf("icount-gate: FAIL process-switch: a send outside the bracket failed\n");
+        goto out;
+    }
+    /* Before each sample the echo of the one before is checked and the buffer
+     * filled again.
+     */
+    rc = MEASURE_ROW_PRE("round trip to another process",
+                         ((void) (failed |= memcmp(rbuf, sbuf, 8) != 0),
+                          (void) memset(rbuf, ECHO_FILL, sizeof rbuf)),
+                         (void) (failed |= msg_send(coid, sbuf, 8, rbuf, 8) == -1), 0,
+                         out);
+    if (failed || memcmp(rbuf, sbuf, 8)) {
+        printf("icount-gate: FAIL process-switch: a measured send failed or its echo "
+               "differed\n");
+        rc = -3;
+    }
+    memset(rbuf, ECHO_FILL, sizeof rbuf);
+    if (msg_send(coid, stop, sizeof stop, rbuf, sizeof rbuf) == -1 ||
+        memcmp(rbuf, stop, sizeof stop)) {
+        printf("icount-gate: FAIL process-switch: the send that stops the server failed\n");
+        rc = ROW_STOP_FAILED;
+    }
+out:
+    if (rc == -2 || rc == ROW_STOP_FAILED)
+        (void) kill(pid, SIGKILL);
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (waitpid(pid, &status, 0) != pid ||
+        (rc != -2 && rc != ROW_STOP_FAILED &&
+         (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS))) {
+        printf("icount-gate: FAIL process-switch: the server did not exit cleanly\n");
+        rc = -3;
+    }
+    if (watchdog_stop()) {
+        printf("icount-gate: FAIL process-switch: the server stopped answering\n");
+        rc = -3;
+    }
+    (void) channel_destroy(rchid);
+    return rc;
+}
+
 /* ---- thread row: a thread created, run, exited and joined ---- */
 
 static void *thread_row_body(void *arg)
@@ -1728,10 +2207,54 @@ static int thread_create_join(void)
     return pthread_join(t, NULL) != 0 ? -1 : 0;
 }
 
+/* Each sample allocates kernel objects, the thread and its timeout timer among
+ * them, and frees them again. A type's freed objects stay in its pool unless
+ * the pool holds more than the most in use during the type's last 100
+ * allocations, and the excess goes back to the kernel heap; an allocation from
+ * an empty pool grows it from the heap (object_alloc_common and
+ * object_free_track_heap_common). A heap call walks the heap's first-fit free
+ * list, whose length the whole boot set, so a sample that makes one reads a
+ * count that any change to the boot image moves: the firmware, or the size of a
+ * program in the image. 56 samples need not span a 100-allocation window, so
+ * whether they did was left to how many objects the boot had allocated before.
+ *
+ * Before the row, outside its bracket: TIMER_DRAIN timers made and destroyed
+ * one at a time bring the timer pool down to its floor (the timed-wait rows
+ * leave 256 spare, of which every later timer freed would return one to the
+ * heap), and SOUL_SETTLE threads made and joined one at a time span a whole
+ * window, after which each pool keeps what one thread uses. Every sample then
+ * takes its objects from the pools and gives them back, with no heap call.
+ */
+#define TIMER_DRAIN (2 * (TIMER_LOAD_MAX + TIMED_BG_MAX))
+#define SOUL_SETTLE 128
+
+static int soul_settle(void)
+{
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+
+    for (int i = 0; i < TIMER_DRAIN; i++) {
+        int id = __timer_create(CLOCK_MONOTONIC, &ev);
+
+        if (id == -1)
+            return -1;
+        (void) __timer_destroy((timer_t) id);
+    }
+    for (int i = 0; i < SOUL_SETTLE; i++) {
+        if (thread_create_join() != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int row_thread(uint64_t *out)
 {
     int failed = 0, rc;
 
+    if (soul_settle() != 0) {
+        printf("icount-gate: FAIL thread-create-join: the pools could not be "
+               "settled\n");
+        return -3;
+    }
     rc = MEASURE_ROW("thread create and join",
                      (void) (failed |= thread_create_join()), out);
     if (failed) {
@@ -1805,12 +2328,25 @@ static int row_spawn(const char *path, const char *name)
     return scale_inexact ? -1 : 0;
 }
 
-int main(void)
+/* Print a settled row's line; returns 1 for a row that failed. */
+static int row_print(int rc, const char *row, uint64_t n)
+{
+    if (rc != 0)
+        return 1;
+    printf("icount-gate: row %s count %llu samples %d identical\n", row,
+           (unsigned long long) n, SAMPLES);
+    return 0;
+}
+
+int main(int argc, char *argv[])
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
-    uint64_t n;
-    int shift = cmdline_icount_shift(), rc, fails = 0;
+    uint64_t n, sync_alone;
+    int shift, rc, fails = 0;
 
+    if (argc == 3 && !strcmp(argv[1], SWITCH_SERVER_ARG))
+        return switch_server(argv[2]);
+    shift = cmdline_icount_shift();
     if (shift < 0) {
         printf("icount-gate: FAIL the boot line has no rtmux.icount=; "
                "the instruction counter is not exposed or not exact\n");
@@ -1876,6 +2412,7 @@ int main(void)
                (unsigned long long) n, SAMPLES);
     else
         fails++;
+    sync_alone = rc == 0 ? n : 0;
 
     rc = row_mutex(&n);
     if (rc == 0)
@@ -2044,6 +2581,30 @@ int main(void)
             fails++;
     }
     timer_unload();
+
+    /* After the timer rows, so that the time these take does not move the timer
+     * rows' place in the boot: their counts change once the system's own timers
+     * do, a few seconds into it. Each row's result is taken in a statement of
+     * its own, so that its count is stored before row_print reads it.
+     */
+    rc = row_fpu_first_use(&n);
+    fails += row_print(rc, "fpu-first-use", n);
+    rc = row_signal(&n);
+    fails += row_print(rc, "signal-self", n);
+    rc = row_sync_shared(&n);
+    fails += row_print(rc, "sync-roundtrip-shared-chain", n);
+    if (rc == 0 && sync_alone && n <= sync_alone) {
+        printf("icount-gate: FAIL sync-roundtrip-shared-chain: %llu instructions, "
+               "no more than the %llu of a chain of its own\n",
+               (unsigned long long) n, (unsigned long long) sync_alone);
+        fails++;
+    }
+    rc = row_pte(0, &n, "pte map of 256 KiB");
+    fails += row_print(rc, "pte-map-256k", n);
+    rc = row_pte(1, &n, "pte unmap of 256 KiB");
+    fails += row_print(rc, "pte-unmap-256k", n);
+    rc = row_switch(&n);
+    fails += row_print(rc, "process-switch-roundtrip", n);
 
     {
         static const struct {

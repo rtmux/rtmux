@@ -44,6 +44,12 @@ the exact configuration of that run.
 | Direct message round trip of 64 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 64 bytes instruction count |
 | Direct message round trip of 1024 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 1024 bytes instruction count |
 | Direct message round trip of 4096 bytes instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip of 4096 bytes instruction count |
+| First FP instruction of a new thread instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: First FP instruction of a new thread instruction count |
+| Signal sent to the process itself through roottask instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Signal sent to the process itself through roottask instruction count |
+| Semaphore round trip on a shared sync chain instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Semaphore round trip on a shared sync chain instruction count |
+| Anonymous mmap of 256 KiB instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Anonymous mmap of 256 KiB instruction count |
+| Anonymous munmap of 256 KiB instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Anonymous munmap of 256 KiB instruction count |
+| Message round trip to another process instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Message round trip to another process instruction count |
 | Timer disarm of the earliest timer, 1 other armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 1 other armed, instruction count |
 | Timer disarm of the earliest timer, 16 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 16 others armed, instruction count |
 | Timer disarm of the earliest timer, 128 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 128 others armed, instruction count |
@@ -1061,7 +1067,11 @@ Roottask now issues one call per 2 MiB region (`PTE_OP_PREEMPT` in
 page tables a call needs are counted under the lock, allocated with it dropped,
 and installed under it. A count that requires allocation has its own timed
 hold, charged to the operation that requested the tables. PREALLOC also has
-a separate operation counter. Outside a load, a successful MAP into empty
+a separate operation counter, which no mapping reaches today: `setup_mappings`
+(`servers/roottask/mem/as/mmap.c`) calls `pte_prealloc` only for the part of
+an entry past the bytes it preloads, and its one caller preloads the whole
+mapping, as there is no demand paging. The instrumented rt-check run reads
+`explicit_prealloc_calls=0` after `pte-span`'s five locked 64 MiB rounds. Outside a load, a successful MAP into empty
 user slots takes a local fence. Changes to valid entries in that address
 space flush the harts running it before the call returns.
 
@@ -5845,7 +5855,8 @@ The rows below are the segments gated so far:
   are keyed by physical address, so a semaphore that shares its chain with an
   unrelated waiter pays a longer walk depending on page placement alone; the row
   measures four adjacent semaphore pairs and keeps the lowest settled count.
-  The walk past an unrelated waiter on a shared chain is therefore not gated.
+  The walk past an unrelated waiter on a shared chain is the shared-chain
+  row's, below.
   The row rose by 14 when the wake came to read the priority it queues the
   thread at only after it has made the thread READY, behind a full fence, so
   that a priority change racing the wake is never lost (`ready_queue_prio`),
@@ -5911,6 +5922,22 @@ The rows below are the segments gated so far:
   It fell by 16 when the allocator's lock came to be taken through the mutex
   fast path and kernel wait directly, without the `pthread_mutex_lock`
   wrapper (`__libc_untracked_lock`), as the create allocates.
+  Each sample allocates three kernel objects, the thread and its timeout timer
+  among them, and frees them again. A freed object stays in its type's pool
+  unless the pool holds more than the most in use over the type's last 100
+  allocations, and goes back to the kernel heap otherwise; an empty pool grows
+  from the heap. The row's 56 samples need not span such a window, and the
+  timed-wait rows before it leave 256 spare timers, so a sample could grow
+  from the heap and free back to it, and its count then held two walks of the
+  heap's first-fit free list, whose length the whole boot sets: with the probe
+  of the change that added the rows after it, under OpenSBI 1.7, the walks
+  took 136 instructions more than with main's probe (32753 against 32617, each
+  the same in 20 boots), with no change to the path. Before the row, outside
+  its bracket, the probe now makes and destroys 2560 timers one at a time,
+  which brings the timer pool down to its floor, then makes and joins 128
+  threads, which span a whole window: every sample then takes its objects from
+  the pools and returns them there, with no heap call, and the row fell by
+  1108, to the same count with either probe and either firmware.
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -5949,6 +5976,81 @@ The rows below are the segments gated so far:
   change to the per-byte cost shows in the difference between two rows as well
   as in each. The server's loop is inside every bracket, so a change to the
   probe's own server moves the message rows together.
+
+- first FP instruction (`fpu-first-use`): a thread created and joined for
+  each sample, outside the bracket, which is the new thread's own: its first
+  `fadd.d` traps with FP off (`fpu_first_use`, `arch/riscv/trap-handler.c`),
+  which loads the save area `thread_create` allocated zeroed, takes the hart's
+  registers and retries the instruction. A thread made at boot, whose save area
+  is allocated by its first use, is not this row's. The probe fails a count
+  under 20, which would mean the instruction did not trap. With FP off the
+  instruction is illegal, and the trap goes first to OpenSBI in M-mode, which
+  tries to emulate it and sends it on to the kernel: 366 of the 633
+  instructions are OpenSBI's, so the count is keyed to the firmware
+  `scripts/emu.sh` boots, the distro OpenSBI 1.7 for the distro QEMU; QEMU's
+  bundled OpenSBI 1.3 reads 576.
+- signal to itself (`signal-self`): `kill()` of the caller's own pid is taken
+  in libc and never enters the kernel, so the row sends the `_PROC_KILL`
+  message `kill()` sends for another pid. The row ends at roottask's reply:
+  the request, roottask's check of the sender, and `kext_signal_deliver`, a
+  notification on the probe's system channel that makes its system thread
+  ready. Roottask replies with success also when the delivery failed, so the
+  wait for the handler, outside the bracket, is bounded by a watchdog thread
+  armed before the row's first sample, which ends the wait and fails the row.
+  That wait, the system thread's return from its receive through `specialret`
+  (which copies the notification out), libc's dispatch, the handler and the
+  probe's wake, is not gated: one wait in every eight reads about 2150
+  instructions fewer, before the handler is entered, than the rest (4498
+  against 6648), also with each wait started right after a clock interrupt,
+  and the period became seven when the watchdog thread was added, so neither
+  one wait nor a fixed sum of them settles. The cause is not found; it is not
+  `object_free`'s return of a soul to the heap, as no-ops added there moved
+  neither count. The probe prints the waits' counts, after the warmup, as an
+  info line (`info signal handler wait, not gated, samples:`), so the cost of
+  `specialret`, the handler's dispatch and the wake stays visible.
+- semaphore round trip on a shared chain (`sync-roundtrip-shared-chain`): the
+  semaphore round trip with a third thread waiting on a semaphore 2048 bytes
+  away in the same page. The chain index takes key bits 4 to 10 exclusive-or'd
+  with bits 13 to 19 (`sync_chain_idx`), so the two share a chain wherever the
+  page lands. Inside the bracket the probe's post of the first semaphore
+  searches past the other waiter for the peer, and the peer, once it has posted
+  back, waits on that semaphore again on the same chain before the probe runs:
+  14 instructions above the round trip on a chain of its own
+  (5443), and the probe fails the row when it is not above. It runs at four
+  places in the page and keeps the lowest settled count, as the round trip row
+  does.
+- anonymous map and unmap of 256 KiB (`pte-map-256k`, `pte-unmap-256k`): one
+  whole `mmap` of 256 KiB of anonymous memory at a hint, and one whole
+  `munmap` of it, inside one 2 MiB region: roottask's work, its page-table
+  calls and the kernel's, as the caller sees them, not the `as_slock` hold
+  alone. Every page is backed at the `mmap`, as there is no demand paging, so
+  the rows make no `mlock`, which libc answers without a kernel call. The map
+  takes about 0.27 ms of the instruction clock, a quarter of the 1 ms clock
+  period, so most of its samples take no clock interrupt (one in five reads
+  347 above the rest); at 1 MiB the map took 1.07 ms and every sample
+  held an interrupt, so its lowest count was not the path alone. It fell by
+  58025 when roottask came to clear new pages more cheaply. Every
+  sample maps the range the
+  sample before it unmapped, outside the bracket; with a new 2 MiB region for
+  each sample the 1 MiB map read counts that moved by a few instructions from
+  one sample to the next (537311 to 538775 over forty) and never settled, so a
+  map into a region that needs a new page table is not this row's. With these
+  rows the work of a page-table change is blocking in instructions, while the
+  wall-clock ceiling of its hold ("pte span" blocks) stays observation-only.
+- round trip to another process (`process-switch-roundtrip`): the direct round
+  trip to a server in a process of its own, the probe started again with
+  `--switch-server`, so each sample switches the address space twice
+  (`as_switch`): 100 no-ops added to `as_switch` raised this row by 200, and
+  the same-process round trip not at all. It reads below that row (6316),
+  whose server runs another loop, so the difference between the two is not
+  the cost of the switch. The client's row and the server are kept out of
+  line (`noinline`): inlined into `main`, the measured send took a register
+  spill and reload whenever `main` grew. Every measured send, its echo and the
+  server's replies are checked, the echo outside the bracket into a buffer
+  filled with a nonzero byte first, so that a short reply fails. A watchdog
+  thread, armed once the spawn has returned and until the server's exit, kills
+  a server that stops answering, which fails the send waiting on it and the
+  row; a spawn request that roottask never answers is not covered.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6037,6 +6139,23 @@ The rows below are the segments gated so far:
   reservations owed. The counter reads are compiler barriers, so no load or
   store of the expiry moves across one into another segment or out of all of
   them.
+
+Paths with no row of their own:
+
+- `channel_lend_pending`: the donating and the notification round trips call
+  it once a sample (a send or a notification that finds the server outside its
+  receive), so they gate it; 1000 no-ops added to it raised those two rows by
+  1000 and no other row.
+- a user page fault: there is no demand paging, and an anonymous page is mapped
+  at `mmap` with its accessed and dirty bits set, so a store to a fresh one
+  takes no fault. The one fault a mapped page takes is the first store to a
+  tracked shared file mapping (`user_fault_stale`), and only on a hart that
+  leaves the dirty bit to software (Svade), which depends on the emulated hart
+  and its firmware settings, not on the kernel; no server in the boot image
+  serves a file that can be mapped shared and writable, either.
+- an interrupt to its IST: `interrupt_ist_fire` exists only with
+  `CONFIG_DEBUG_INJECT`, which the configuration the gate pins (`config-hash`)
+  leaves off, and the probe has no device interrupt it can raise.
 
 The yield, message and semaphore rows rose by 8, 4 and 4 (the donating row by 8)
 when the kernel's tick-to-nanosecond conversion changed from a multiply by an
@@ -6297,9 +6416,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32615
-p99-count: 32615
-budget-count: 32615
+max-count: 31507
+p99-count: 31507
+budget-count: 31507
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6414,6 +6533,120 @@ samples: 10
 max-count: 9742
 p99-count: 9742
 budget-count: 9742
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: First FP instruction of a new thread instruction count
+unit: count
+gate-row: fpu-first-use
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 633
+p99-count: 633
+budget-count: 633
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Signal sent to the process itself through roottask instruction count
+unit: count
+gate-row: signal-self
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 19692
+p99-count: 19692
+budget-count: 19692
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Semaphore round trip on a shared sync chain instruction count
+unit: count
+gate-row: sync-roundtrip-shared-chain
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 5457
+p99-count: 5457
+budget-count: 5457
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Anonymous mmap of 256 KiB instruction count
+unit: count
+gate-row: pte-map-256k
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 136363
+p99-count: 136363
+budget-count: 136363
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Anonymous munmap of 256 KiB instruction count
+unit: count
+gate-row: pte-unmap-256k
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 65559
+p99-count: 65559
+budget-count: 65559
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Message round trip to another process instruction count
+unit: count
+gate-row: process-switch-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 5935
+p99-count: 5935
+budget-count: 5935
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
