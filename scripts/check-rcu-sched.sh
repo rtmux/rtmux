@@ -1654,7 +1654,6 @@ kernel/ext/process.c:    rcu_sched_synchronize();
 kernel/ipc/channel.c:        rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
 kernel/ipc/connect.c:    rcu_sched_synchronize();
-kernel/ipc/connect.c:        rcu_sched_synchronize();
 kernel/sched/dispatch.c:    rcu_sched_synchronize();
 kernel/thread/lifecycle.c:        (void) rcu_sched_synchronize_detail(&stats_busy);
 kernel/thread/lifecycle.c:            rcu_sched_synchronize();'

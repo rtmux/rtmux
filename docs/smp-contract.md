@@ -386,8 +386,27 @@ For local channels:
   drop since is counted past it and starts the next pass, so none is lost to a
   scan that stopped short.  Each reaped connection is claimed, taken off the
   server's limits as a channel destroy frees it, and freed after a later grace
-  period (`rcu_sched_defer`): an attach waits for one only once four are
-  waiting.  A close or an exit waits for none.  A client that attaches and
+  period (`rcu_sched_defer`).  Once four are waiting a reclaim pass starts one
+  and waits for it up to 50 us (`rcu_sched_try_synchronize`); the budget is
+  per pass, and an attach that restarts (`CONNECT_ATTACH_AGAIN`) makes a
+  second pass with a budget of its own.  If a hart held in a long kernel call
+  keeps the grace period from ending, the records go back to wait for any
+  later grace-period wait (`rcu_sched_abandon`), so while fewer than 64 wait
+  no attach waits out the held hart.  Those records are freed only when some
+  later grace-period wait takes the list (another attach's reclaim, a channel
+  destroy, a thread or process teardown); on an idle system that may be long
+  in coming, as it already was for the three that wait below the threshold.
+  With 64 or more waiting the attach waits in full for the grace
+  period it started (`rcu_sched_finish`) and frees the records its take found
+  on the list.  64 is an advisory threshold, not a bound: it is checked after
+  the claim, so attaches on several harts at once each add their batch past
+  it, and another hart's wait may have taken the list first and then given it
+  back, so the attach that waits need not free its own batch.  A thread
+  teardown whose grace period outlasts its wait keeps the records it took
+  with the queued reap, and `thread_reap_poll` runs at most eight of them per
+  poll once that grace period ends, as an idle hart runs the poll with
+  interrupts masked; a reap stays queued until its records have all run.  A
+  close or an exit waits for none.  A client that attaches and
   detaches in a loop therefore leaves its last connection and up to a few
   reaped ones awaiting their grace period (without the reap the loop fills the
   server's chancons and the connection pool: a client was refused after 8400
