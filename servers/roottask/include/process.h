@@ -189,7 +189,7 @@ int ProcessDestroyChancons(pid_t pid, int type_filter);
 int ProcessDestroyFdcons(pid_t pid);
 int ProcessClearPls(pid_t pid);
 int process_clear_lcp(pid_t pid);
-pid_t ProcessIndexToPid(unsigned index);
+pid_t ProcessIndexToPid(unsigned *index);
 int process_set_ocb_list(pid_t pid, void *head);
 int ProcessExitFinalize(pid_t pid);
 int ProcessFlagsOp(pid_t pid, uint32_t set, uint32_t clear);

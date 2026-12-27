@@ -729,20 +729,12 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
 
         pid = 0;
         if (*pos > 0) {
-            unsigned offset3;
+            unsigned index = (unsigned) *pos;
 
-            offset3 = (unsigned) *pos;
-            prp = query_object(_QUERY_PROCESS, offset3, _QUERY_PROCESS_VECTOR,
-                               0, &offset3, 0, 0);
-            if (!prp)
+            pid = ProcessIndexToPid(&index);
+            if (!pid)
                 break;
-
-            /* prp lives in kernel heap (PTE_U=0); the full pid (with generation
-             * bits) comes from the index via the dedicated kernel extension.
-             */
-            pid = ProcessIndexToPid(offset3);
-            query_object_done(pid);
-            *pos = offset3;
+            *pos = index;
         }
 
         switch (*pos) {

@@ -384,7 +384,8 @@ void kext_process_destroy(void *data)
         if (!(prp = vector_lookup(&process_vector, PINDEX(pid))) ||
             prp->pid != pid || prp->destroying)
             err = ESRCH;
-        else if (prp->querying || prp->reparenting)
+        else if (__atomic_load_n(&prp->querying, __ATOMIC_ACQUIRE) ||
+                 prp->reparenting)
             err = EAGAIN;
         else
             prp->destroying = true;
@@ -448,7 +449,18 @@ void kext_process_destroy(void *data)
                     "failed (%d)\n",
                     (int) pid, (int) ev.sigev_value.sival_int, nrc);
         }
-        KEXT_PREEMPT(act);
+
+        /* The call runs again from its start: give the claim back, or it would
+         * find the process taken and answer ESRCH, and nobody would finish the
+         * teardown. The children moved so far stay moved.
+         */
+        if (NEED_PREEMPT(act)) {
+            kspinlock_lock(&process_vector_slock);
+            prp->destroying = false;
+            kspinlock_unlock(&process_vector_slock);
+            KCALL_RESTART(act);
+            return;
+        }
     }
 
     kspinlock_lock(&process_vector_slock);
@@ -1408,11 +1420,18 @@ void kext_reparent(void *data)
     prp->reparenting = true;
     kspinlock_unlock(&process_vector_slock);
 
-    /* Only destroy changes the parent besides this call, and the pin above
-     * keeps destroy out, so the parent read here stays the parent.
+    /* The mark keeps this process's destroy out, but not its parent's, which
+     * moves it under the old parent's lock. So a parent still named once the
+     * lock is held stays the parent, and as the kernel process is never torn
+     * down, this retries at most once.
      */
-    old_parent = __atomic_load_n(&prp->parent, __ATOMIC_ACQUIRE);
-    process_child_locks_lock(old_parent, new_parent);
+    for (;;) {
+        old_parent = __atomic_load_n(&prp->parent, __ATOMIC_ACQUIRE);
+        process_child_locks_lock(old_parent, new_parent);
+        if (__atomic_load_n(&prp->parent, __ATOMIC_ACQUIRE) == old_parent)
+            break;
+        process_child_locks_unlock(old_parent, new_parent);
+    }
 
     for (pp = &old_parent->child; *pp; pp = &(*pp)->sibling) {
         if (*pp == prp) {

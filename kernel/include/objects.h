@@ -314,7 +314,13 @@ typedef struct process_entry {
     uint8_t terming_priority;
     uint8_t process_priority;
     siginfo_t fault_siginfo;
-    bool querying;
+
+    /* Roottask's queries of this process still open (kext_query_object, until
+     * kext_query_object_done), of which several threads can have one each.
+     * Atomic, without a lock: every process lock roottask takes makes one.
+     * kext_process_destroy answers EAGAIN until the last is done.
+     */
+    uint32_t querying;
 
     /* Set under process_vector_slock by the one kext_process_destroy that owns
      * the teardown; a concurrent destroy of the same pid sees it and backs off.
