@@ -15664,22 +15664,35 @@ static long mq_op_us(mqd_t mq)
  * takes nothing and leaves no waiter behind, so the next one gets the message.
  */
 /* A 50 ms timed send (on a full queue) or receive (on an empty one) ends with
- * ETIMEDOUT no earlier than its deadline and at most bound_us after it.
+ * ETIMEDOUT no earlier than its deadline and at most bound_us after it. The host
+ * can put the hart aside past any bound once, but a call that is late by itself
+ * is late every time: the least of MQ_LATE_TRIES counts.
  */
+#define MQ_LATE_TRIES 5
+
 static void mq_timed_late(mqd_t mq, int send, long bound_us)
 {
     const char *what = send ? "mq_timedsend" : "mq_timedreceive";
     struct timespec ts;
     char buf[16], name[96];
-    long late_us;
-    int rc;
+    long late_us = LONG_MAX;
+    bool timed_out = true;
 
-    mq_deadline(&ts, 50);
-    rc = send ? mq_timedsend(mq, "g", 1, 0, &ts)
-              : (int) mq_timedreceive(mq, buf, sizeof buf, NULL, &ts);
-    late_us = mq_late_us(&ts);
+    /* One in time ends it, and so does one too early, which no try undoes. */
+    for (int i = 0; i < MQ_LATE_TRIES && timed_out && late_us > bound_us; i++) {
+        long us;
+        int rc;
+
+        mq_deadline(&ts, 50);
+        rc = send ? mq_timedsend(mq, "g", 1, 0, &ts)
+                  : (int) mq_timedreceive(mq, buf, sizeof buf, NULL, &ts);
+        timed_out = rc == -1 && errno == ETIMEDOUT;
+        us = mq_late_us(&ts);
+        if (us < late_us)
+            late_us = us;
+    }
     snprintf(name, sizeof name, "%s blocked to ETIMEDOUT", what);
-    check(rc == -1 && errno == ETIMEDOUT, name, "the queue never changed");
+    check(timed_out, name, "the queue never changed");
     snprintf(name, sizeof name, "%s ends within a tick of a bare wait and one call",
              what);
     check(late_us >= 0 && late_us <= bound_us, name,

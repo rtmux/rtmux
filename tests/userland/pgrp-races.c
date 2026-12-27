@@ -257,60 +257,111 @@ static void *join_thread(void *p)
     return NULL;
 }
 
-/* setpgid joins a group inside the window the last member's reap lands in: a
- * serial order has the reap first (EPERM) or the join first (it works, and the
- * group lives on in the process that joined). The window holds the join until
- * the reap is done, so only the first is right.
- */
-static void pgrp_join_vs_reap(void)
+enum { JOIN_TRIES = 5 };
+
+/* What one try at the join race saw. */
+struct join_try {
+    bool spawned, grouped, armed, started;
+    bool held;   /* the join was held in its window */
+    bool inside; /* and still was once the last member was reaped */
+    struct join_arg join;
+    pid_t left_in; /* the joiner's group afterwards */
+};
+
+static void join_vs_reap_once(struct join_try *t)
 {
     int hx, hm, hy;
     pid_t x = test_hold_spawn("--getsid-hold", &hx);
     pid_t m = test_hold_spawn("--getsid-hold", &hm);
     pid_t y = test_hold_spawn("--getsid-hold", &hy);
-    struct join_arg a = {0};
     pthread_t th;
-    char detail[96];
-    bool held;
+    int st;
+    bool reaped;
 
-    check(x != (pid_t) -1 && m != (pid_t) -1 && y != (pid_t) -1,
-          "pgrp join race: spawn children", "the case needs three children");
-    if (x == (pid_t) -1 || m == (pid_t) -1 || y == (pid_t) -1)
+    *t = (struct join_try) {0};
+    t->spawned = x != (pid_t) -1 && m != (pid_t) -1 && y != (pid_t) -1;
+    if (!t->spawned)
         goto out;
     /* Group x: the child it is named for, then m alone once x is gone. */
-    check(setpgid(x, x) == 0 && setpgid(m, x) == 0 && getpgid(m) == x,
-          "pgrp join race: group of two", "m must join x's group");
+    t->grouped = setpgid(x, x) == 0 && setpgid(m, x) == 0 && getpgid(m) == x;
     test_hold_release(x, hx);
     x = (pid_t) -1;
-    a.who = y;
-    a.group = getpgid(m);
-    if (!pgw_arm(PGRP_WINDOW_SETPGID, PGW_MS)) {
-        test_skip("pgrp join race", "no debug window in this roottask");
+    t->join.who = y;
+    t->join.group = getpgid(m);
+    t->armed = t->grouped && pgw_arm(PGRP_WINDOW_SETPGID, PGW_MS);
+    if (!t->armed)
         goto out;
+    t->started = pthread_create(&th, NULL, join_thread, &t->join) == 0;
+    if (t->started) {
+        /* Reap the last member only once the join is held in its window: a join
+         * not yet started would come after the reap and pass untested.
+         */
+        t->held = test_window_held(PGRP_WINDOW_SETPGID, PGW_MS / 10);
+
+        /* Polled for: a queued wait is answered at the end of the child's
+         * teardown, which first takes the lock a held setpgid keeps
+         * (proc_jobctl_orphan_exit), so it would end only with the window. The
+         * status is there to collect from the start of the teardown.
+         */
+        (void) close(hm);
+        reaped = test_waitpid_ms(m, &st, 5000);
+        t->inside = reaped && t->held &&
+                    pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_SETPGID);
+        (void) pthread_join(th, NULL);
+        if (!reaped)
+            (void) test_waitpid(m, &st);
+        m = (pid_t) -1;
+        t->left_in = getpgid(y);
     }
-    if (pthread_create(&th, NULL, join_thread, &a) != 0) {
-        test_fail("pgrp join race", "pthread_create");
-        goto out;
-    }
-    /* Reap the last member only once the join is held in its window: a join
-     * not yet started would come after the reap and pass untested.
-     */
-    held = test_window_held(PGRP_WINDOW_SETPGID, PGW_MS / 10);
-    test_hold_release(m, hm);
-    m = (pid_t) -1;
-    (void) pthread_join(th, NULL);
-    snprintf(detail, sizeof detail,
-             "joined a group whose last member was reaped: rc %d errno %d "
-             "group %d",
-             a.rc, a.err, (int) getpgid(y));
-    check(held, "pgrp join race: the join is held in its window",
-          "roottask never held the setpgid");
-    check(a.rc == -1 && a.err == EPERM, "setpgid vs the last member's reap",
-          detail);
+    (void) pgw_arm(PGRP_WINDOW_NONE, 0);
 out:
     test_hold_release(x, hx);
     test_hold_release(m, hm);
     test_hold_release(y, hy);
+}
+
+/* setpgid joins a group inside the window the last member's reap lands in: a
+ * serial order has the reap first (EPERM) or the join first (it works, and the
+ * group lives on in the process that joined). The reap is seen to end while the
+ * window is open, so only the first is right. A try on a host too slow to reap
+ * within the window says nothing: make another.
+ */
+static void pgrp_join_vs_reap(void)
+{
+    struct join_try t;
+    char detail[112];
+
+    for (int i = 0; i < JOIN_TRIES; i++) {
+        join_vs_reap_once(&t);
+        if (!t.started || t.inside)
+            break;
+    }
+    check(t.spawned, "pgrp join race: spawn children",
+          "the case needs three children");
+    if (!t.spawned)
+        return;
+    check(t.grouped, "pgrp join race: group of two", "m must join x's group");
+    if (!t.grouped)
+        return;
+    if (!t.armed) {
+        test_skip("pgrp join race", "no debug window in this roottask");
+        return;
+    }
+    if (!t.started) {
+        test_fail("pgrp join race", "pthread_create");
+        return;
+    }
+    check(t.inside, "pgrp join race: the reap ends while the join is held",
+          t.held ? "the last member was not reaped within the window"
+                 : "roottask never held the setpgid");
+    if (!t.inside)
+        return;
+    snprintf(detail, sizeof detail,
+             "joined a group whose last member was reaped: rc %d errno %d "
+             "group %d",
+             t.join.rc, t.join.err, (int) t.left_in);
+    check(t.join.rc == -1 && t.join.err == EPERM && t.left_in != t.join.group,
+          "setpgid vs the last member's reap", detail);
 }
 
 /* The session leader child of the terminal cases. It binds its session to the
