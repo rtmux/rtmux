@@ -176,6 +176,8 @@ uint64_t rdecl clock_next_deadline(systime_t *qtp,
                                    uint64_t *cands);
 void rdecl timer_expiry(systime_t *qtp);
 void rdecl timer_pending(void);
+struct kstat_timer_expiry;
+void rdecl timer_expiry_stats(struct kstat_timer_expiry *out);
 
 /* Deferral flag. Set by timer_expiry when it has work that cannot run from trap
  * context; checked by kernel_exit (and cpu_idle) which calls timer_pending() to

@@ -10,6 +10,11 @@
 # printed "soul.%s.used" is the documented "soul.<name>.used", "timer.%u.intr"
 # is "timer.<hart>.intr".
 #
+# Also gate the snapshot bound: the gauges other than the soul pools, the
+# per-hart lines and the instrumented ones, each at its conversion's widest (20
+# digits for a 64-bit value, 10 for a 32-bit one, 11 for a signed one), must fit
+# SYSFS_KSTATS_GAUGES, or the last of them are dropped for kstats.truncated=1.
+#
 # SPDX-License-Identifier: Apache-2.0
 
 import re
@@ -46,6 +51,40 @@ def printed_keys():
     return keys
 
 
+# Widest text of each conversion a gauge prints.
+WIDTH = {"llu": 20, "lld": 20, "lu": 20, "ld": 20, "zu": 20, "u": 10, "x": 10,
+         "d": 11}
+
+
+def gauge_bound():
+    """(widest gauge bytes, SYSFS_KSTATS_GAUGES, problems): the gauges that
+    share SYSFS_KSTATS_GAUGES, each line at its widest."""
+    text = SOURCE.read_text()
+    func = re.search(r"^static size_t synth_kstats\(.*?^\}", text, re.S | re.M)
+    bound = re.search(r"^#define SYSFS_KSTATS_GAUGES (\d+)", text, re.M)
+    precheck = re.search(r"^#define SYSFS_KSTATS_PRECHECK(.*?)^#else", text,
+                         re.S | re.M)
+    if not func or not bound or not precheck:
+        return None, None, ["synth_kstats, SYSFS_KSTATS_GAUGES or "
+                            "SYSFS_KSTATS_PRECHECK not found"]
+    own = set(re.findall(r'sizeof\("([\w.]+)=', precheck.group(1)))
+    body = re.sub(r"/\*.*?\*/", "", func.group(0), flags=re.S)
+    literals = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', body))
+    total, problems = 0, []
+    for line in literals.split("\\n"):
+        m = re.fullmatch(r"([a-z_][\w.%]*)=%([a-z]+)", line)
+        if not m:
+            continue
+        key, conv = m.groups()
+        if key.startswith("soul.") or "%" in key or key in own:
+            continue
+        if conv not in WIDTH:
+            problems.append(f"{key}: no width for %{conv}")
+            continue
+        total += len(key) + 1 + WIDTH[conv] + 1
+    return total, int(bound.group(1)), problems
+
+
 def documented_keys():
     """The keys in the first column of the "## Keys" table, with a <...>
     placeholder normalized to <>."""
@@ -79,8 +118,17 @@ def main():
         print(f"check-kstats-keys: {key} is in the docs/kstats.md Keys table but "
               f"sysfs.c does not print it", file=sys.stderr)
         rc = 1
+    widest, bound, problems = gauge_bound()
+    for problem in problems:
+        print(f"check-kstats-keys: {problem}", file=sys.stderr)
+        rc = 1
+    if widest is not None and widest > bound:
+        print(f"check-kstats-keys: the gauges take {widest} bytes at their "
+              f"widest, past SYSFS_KSTATS_GAUGES ({bound})", file=sys.stderr)
+        rc = 1
     if rc == 0:
-        print(f"check-kstats-keys: ok ({len(printed)} keys)")
+        print(f"check-kstats-keys: ok ({len(printed)} keys, gauges at most "
+              f"{widest} of {bound} bytes)")
     return rc
 
 

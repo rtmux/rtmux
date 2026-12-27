@@ -12,6 +12,8 @@
 extern void __strap_entry(void);
 extern char boot_command_line_orig[];
 
+uint8_t cpu_icount_boot;
+
 /* The rtmux.icount= token (scripts/emu.sh instruction-count clock). */
 static bool cmdline_has_icount(void)
 {
@@ -48,7 +50,8 @@ void init_cpu(void)
      * instret (IR), on the boot hart only, so that mode is one-hart. Needs
      * mcounteren delegation, which OpenSBI does.
      */
-    w_scounteren(cmdline_has_icount() ? 0x6 : 0x2);
+    cpu_icount_boot = cmdline_has_icount();
+    w_scounteren(cpu_icount_boot ? 0x6 : 0x2);
 }
 
 /* One trap vector with cause-based dispatch: no interrupt code to generate. */

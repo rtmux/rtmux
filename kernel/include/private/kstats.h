@@ -83,6 +83,23 @@ struct kstat_tlb {
     uint64_t refresh_drain_timeouts; /* those whose transfer drain ran late */
 };
 
+/* The last timer_expiry that fired a timer (kernel/time/timer-core.c). The
+ * instruction counts are read only on an instruction-count boot and are 0
+ * otherwise.
+ */
+struct kstat_timer_expiry {
+    uint64_t seq;               /* expiries that fired a timer */
+    uint32_t torn;              /* 1 if the record changed while it was read */
+    uint32_t slots;             /* wheel slots its walk visited */
+    uint32_t timers;            /* timers its walk examined */
+    uint32_t fires;             /* timers it fired */
+    uint32_t capped;            /* 1 if it stopped at the per-interrupt cap */
+    uint32_t others;            /* timers on other queues as it began */
+    uint64_t walk_instret;      /* the walk, wheel lock held */
+    uint64_t recompute_instret; /* the earliest-deadline rebuild, lock held */
+    uint64_t drain_instret;     /* delivery, lock released, interrupts off */
+};
+
 struct kcall_args_soul_stats {
     struct kstat_soul_rec *out; /* caller buffer */
     unsigned n;                 /* capacity in records */
@@ -97,6 +114,8 @@ struct kcall_args_soul_stats {
     struct kstat_heap heap;       /* out: kernel heap allocation counts */
     struct kstat_tlb tlb;         /* out: TLB shootdown counters */
     uint64_t chan_gate_overflows; /* out: channel_gate_overflows */
+    /* out: the last timer expiry that fired a timer */
+    struct kstat_timer_expiry expiry;
     int ret;
 };
 

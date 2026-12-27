@@ -71,14 +71,15 @@
 
 /* /sys/kstats at every field's widest (20 digits for a 64-bit value, 10 for a
  * 32-bit one): three lines per soul pool, none longer than its .reserved line,
- * then the other gauges (about 1.2 KiB, bounded by SYSFS_KSTATS_GAUGES) and a
- * timer.N.intr line of at most 40 bytes per hart. A snapshot that still does
- * not fit ends in kstats.truncated=1, which has room of its own.
+ * then the other gauges (bounded by SYSFS_KSTATS_GAUGES, which
+ * scripts/check-kstats-keys.py checks against their widest) and a timer.N.intr
+ * line of at most 40 bytes per hart. A snapshot that still does not fit ends in
+ * kstats.truncated=1, which has room of its own.
  */
 #define SYSFS_KSTATS_POOL(name, var) \
     +3 * (sizeof("soul." #name ".reserved=\n") - 1 + 10)
 #define SYSFS_KSTATS_POOLS (0 KSTAT_SOUL_LIST(SYSFS_KSTATS_POOL))
-#define SYSFS_KSTATS_GAUGES 2048
+#define SYSFS_KSTATS_GAUGES 2560
 #if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
 #define SYSFS_KSTATS_PRECHECK                                                  \
     (sizeof("mmapfd.precheck_samples=\n") + 20 +                               \
@@ -395,6 +396,23 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned long long) reap_max,
                    (unsigned long long) reap_slow,
                    (unsigned long long) repeats);
+    }
+    if (rc == EOK) {
+        const struct kstat_timer_expiry *e = &ks.expiry;
+
+        kstats_put(&o,
+                   "timer.expiry.seq=%llu\ntimer.expiry.torn=%u\n"
+                   "timer.expiry.slots=%u\ntimer.expiry.timers=%u\n"
+                   "timer.expiry.fires=%u\ntimer.expiry.capped=%u\n"
+                   "timer.expiry.others=%u\n"
+                   "timer.expiry.walk_instret=%llu\n"
+                   "timer.expiry.recompute_instret=%llu\n"
+                   "timer.expiry.drain_instret=%llu\n",
+                   (unsigned long long) e->seq, e->torn, e->slots, e->timers,
+                   e->fires, e->capped, e->others,
+                   (unsigned long long) e->walk_instret,
+                   (unsigned long long) e->recompute_instret,
+                   (unsigned long long) e->drain_instret);
     }
     timer_count = ks.timer_count;
     if (rc == EOK && timer_count > CONFIG_PROCESSORS_MAX)
