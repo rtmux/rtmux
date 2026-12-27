@@ -1043,9 +1043,17 @@ out:
 
 /* The descriptor whose readiness the next poll wait consumes after seeing it
  * and before collecting it, as a second reader could; -1 for none. libc calls
- * this hook from that window in the waiting thread itself.
+ * this hook from that window in the waiting thread itself. A nonzero
+ * poll_steal_signo is raised there too, once the byte is taken and the writer's
+ * write has returned (poll_steal_written), at poll_steal_raised: a write still
+ * registered would be the blocked call the signal interrupts. A write that has
+ * not returned within a second leaves poll_steal_signo unraised (and nonzero).
  */
 static int poll_steal_fd = -1;
+static int poll_steal_signo;
+static int poll_steal_written;
+static bool poll_steal_did_raise;
+static struct timespec poll_steal_raised;
 
 void __rtmux_test_poll_ready(struct pollfd *fds, nfds_t nfds)
 {
@@ -1053,8 +1061,20 @@ void __rtmux_test_poll_ready(struct pollfd *fds, nfds_t nfds)
 
     if (poll_steal_fd < 0 || nfds != 1 || fds[0].fd != poll_steal_fd)
         return;
-    if (read(poll_steal_fd, &c, 1) == 1)
-        __atomic_store_n(&poll_steal_fd, -1, __ATOMIC_RELEASE);
+    if (read(poll_steal_fd, &c, 1) != 1)
+        return;
+    __atomic_store_n(&poll_steal_fd, -1, __ATOMIC_RELEASE);
+    if (poll_steal_signo) {
+        for (int i = 0;
+             i < 100 && !__atomic_load_n(&poll_steal_written, __ATOMIC_ACQUIRE);
+             i++)
+            sleep_ms(10);
+        if (!__atomic_load_n(&poll_steal_written, __ATOMIC_ACQUIRE))
+            return;
+        clock_gettime(CLOCK_MONOTONIC, &poll_steal_raised);
+        poll_steal_did_raise = true;
+        (void) raise(poll_steal_signo);
+    }
 }
 
 /* Write a byte once the poller is blocked in its wait, so the wait (not the
@@ -1075,6 +1095,7 @@ static void *poll_steal_writer(void *arg)
 
     w->blocked = test_thread_blocked(w->poller, STATE_RECEIVE);
     w->wrote = write(w->fd, "a", 1) == 1;
+    __atomic_store_n(&poll_steal_written, 1, __ATOMIC_RELEASE);
     if (!w->twice)
         return NULL;
     for (int i = 0; i < 100 && __atomic_load_n(&poll_steal_fd, __ATOMIC_ACQUIRE) >= 0;
@@ -1143,6 +1164,89 @@ static void test_poll_consumed_readiness(void)
     (void) close(fds[1]);
 }
 
+static volatile sig_atomic_t poll_window_caught;
+
+static void poll_window_handler(int signo)
+{
+    (void) signo;
+    poll_window_caught++;
+}
+
+/* A signal caught while the wait collects readiness that a racer consumed ends
+ * the wait with EINTR at once, as one caught during its receive does, with
+ * SA_RESTART or without: the next receive must not block to the deadline.
+ */
+static void test_poll_signal_in_window(void)
+{
+    struct sigaction sa = {.sa_handler = poll_window_handler}, old;
+    struct poll_steal_write w;
+    struct pollfd pfd;
+    pthread_t tid;
+    char name[96], detail[128];
+    long ms;
+    int fds[2], rc, err;
+
+    sigemptyset(&sa.sa_mask);
+    /* Each case has a pipe of its own: a byte the last one left must not make
+     * the next poll ready at its first scan.
+     */
+    for (int restart = 0; restart <= 1; restart++) {
+        snprintf(name, sizeof name,
+                 "poll ends with EINTR on a signal caught as it collects%s",
+                 restart ? " (SA_RESTART)" : "");
+        if (pipe(fds) != 0) {
+            test_fail(name, strerror(errno));
+            break;
+        }
+        sa.sa_flags = restart ? SA_RESTART : 0;
+        if (sigaction(SIGUSR1, &sa, &old) != 0) {
+            test_fail(name, strerror(errno));
+            (void) close(fds[0]);
+            (void) close(fds[1]);
+            break;
+        }
+        poll_window_caught = 0;
+        w = (struct poll_steal_write){.poller = pthread_self(), .fd = fds[1]};
+        poll_steal_written = 0;
+        poll_steal_did_raise = false;
+        poll_steal_signo = SIGUSR1;
+        poll_steal_fd = fds[0];
+        if (pthread_create(&tid, NULL, poll_steal_writer, &w) != 0) {
+            test_fail(name, "pthread_create failed");
+            poll_steal_fd = -1;
+            poll_steal_signo = 0;
+            (void) sigaction(SIGUSR1, &old, NULL);
+            (void) close(fds[0]);
+            (void) close(fds[1]);
+            break;
+        }
+        pfd = (struct pollfd){.fd = fds[0], .events = POLLIN};
+        errno = 0;
+        /* The deadline only bounds a broken wait. */
+        rc = poll(&pfd, 1, 5000);
+        err = errno;
+        ms = ms_since(&poll_steal_raised);
+        (void) pthread_join(tid, NULL);
+        (void) sigaction(SIGUSR1, &old, NULL);
+        if (poll_steal_fd == -1 && !poll_steal_did_raise) {
+            test_fail(name, "fixture: the writer's write did not return");
+        } else {
+            snprintf(detail, sizeof detail,
+                     "rc=%d errno=%d caught=%d stolen=%d after %ld ms "
+                     "blocked=%d",
+                     rc, err, (int) poll_window_caught, poll_steal_fd == -1,
+                     poll_steal_did_raise ? ms : -1L, (int) w.blocked);
+            check(rc == -1 && err == EINTR && poll_window_caught == 1 &&
+                      poll_steal_did_raise && ms < 100 && w.blocked && w.wrote,
+                  name, detail);
+        }
+        poll_steal_fd = -1;
+        poll_steal_signo = 0;
+        (void) close(fds[0]);
+        (void) close(fds[1]);
+    }
+}
+
 /* A regular file whose service has no readiness notification (sysfs) is
  * never ready for POLLPRI: poll waits out its timeout and returns 0, as the
  * scan that ends a wait reports it, rather than arming it as an error.
@@ -1183,6 +1287,7 @@ static void test_posix_stubs_fail_closed(void)
           "nfds==0 with zero timeout must return immediately");
     test_poll_negative_timeout();
     test_poll_consumed_readiness();
+    test_poll_signal_in_window();
     test_poll_unnotified_pri();
 
     /* tcflush, tcdrain, tcsendbreak, and tcflow are backed by the terminal
