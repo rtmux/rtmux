@@ -777,6 +777,45 @@ The receiver increments that counter only after its own `sfence.vma`, so
 callers may free or recycle page-table storage, or a page they unmapped, only
 after the helper returns.
 
+A wait for those acknowledgements reports a late hart and goes on waiting.
+`cpu_tlb_flush_complete`, `cpu_tlb_flush_as` and `cpu_tlb_flush_adp` report a
+target hart that has not answered in `TLB_ACK_REPORT_MS` (250 ms,
+`arch/riscv/cpu-pte.c`), once per shootdown, naming the hart, the wrapper, its
+caller's return address and the time waited, after reading the hart's ticket
+once more; when such a wait ends they name the last hart to answer, how long
+it took, and whether it went offline instead.  They never give up on a hart.
+Waiting is safe: nothing the old entries name is reused before the
+acknowledgement, so a slow hart costs time, not memory safety.  And a
+wall-clock limit inside a guest cannot tell a dead hart from one its host has
+not run, or from the guest paused as a whole.  A hart that really is dead, or
+spins with interrupts off for good, is named by the hart watchdog on a
+`CONFIG_STALL_DETECTOR` kernel (`kernel/debug/hartwatch.c`), which logs a hart
+whose timer interrupts have stopped for 2 s; the waiter keeps taking its own
+interrupts, so it keeps watching.  The wait re-sends the IPI every 1024 spins
+and ends early for a hart that goes offline.  Page refresh
+(`cpu_tlb_flush_adp_by`, `KREFRESH_WAIT_US`) keeps its own deadline and does not
+report: on a late hart it takes back no page and the call fails with `EAGAIN`.
+
+Neither line waits for the console lock: each is written only if the lock is
+free at once (`kprintf_bounded`), else parked, and a parked report is written
+at the first later look of the wait (every 64 reads of the ticket) that finds
+the lock free (`kprintf_flush_parked`).  The waiter may be asked for another
+shootdown at any time and must not spin behind another hart's print.  A hart
+stuck while it holds the console lock therefore still hides the report for as
+long as it holds it.  The 250 ms is sized for QEMU TCG on a loaded host:
+four-hart `rt-check-instr` runs there saw legitimate acknowledgements take up
+to 42.1 ms (`docs/rt-budgets.md`, TLB shootdown waits).  A false report costs
+one line.
+
+A kernel path that keeps interrupts off for long delays every shootdown of its
+hart unless it answers the flush requests made of that hart as it goes
+(`cpu_tlb_flush_poll`).  Page refresh's waits, the SMP bring-up waits for a
+hart to join (up to 500 ms each) and `__KSYS_DBGPRINT`, which any process can
+call with any length and which writes to the SBI console 256 bytes at a time,
+do.  A kernel call runs with interrupts off from entry to its return or its
+next restart, so the same holds for a call that user input can make long; the
+transfer paths end each step on a time budget (`XFER_BUDGET_US`) and restart.
+
 `mm_mdestroy` takes a process's page directory out of its `address_t` under
 `as_slock` before `cpu_pgdir_free` frees it: a manipulation of that address
 space already in `cpu_pte_manipulate` holds `as_slock` across its walk and

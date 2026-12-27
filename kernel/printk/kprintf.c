@@ -496,7 +496,6 @@ void kprintf_rl_print(unsigned long seen,
     kprintf_emit(buffer, len, false);
 }
 
-#ifdef CONFIG_STALL_DETECTOR
 /* kprintf_lock() that gives up after "spins" failed attempts. True: lock held,
  * release with kprintf_unlock. False: not held, interrupt state restored. It
  * never steals another hart's hold (contrast stall_dump()).
@@ -553,8 +552,8 @@ void kprintf_flush_parked(unsigned spins)
 /* kprintf() that cannot block behind a wedged console owner: if the lock is not
  * won in "spins" attempts the line is parked in this CPU's crash row (overflow
  * dropped) and written by this CPU's next locked print. The caller runs with
- * interrupts off (timer-trap context), so nothing else on this CPU touches the
- * row meanwhile.
+ * interrupts off (timer-trap context, or a TLB shootdown wait), so nothing else
+ * on this CPU touches the row meanwhile.
  */
 int kprintf_bounded(unsigned spins, const char *fmt, ...)
 {
@@ -572,6 +571,7 @@ int kprintf_bounded(unsigned spins, const char *fmt, ...)
     return (int) len;
 }
 
+#ifdef CONFIG_STALL_DETECTOR
 /* kprintf_bounded() for a line that must get out even if the lock owner is
  * wedged mid-print. Failing the lock, the line goes out in one lock-free SBI
  * write with a leading newline and "[cpu] " prefix, touching no shared console

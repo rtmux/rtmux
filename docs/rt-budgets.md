@@ -5677,9 +5677,10 @@ instructions later, after the range probe's note; run 5 samples it where
 The span stays within about a tenth of a millisecond. The acknowledgement wait
 is, on a loaded TCG host, mostly a matter of whether the targets' vCPU threads
 run, though the sender's own can count too: the first run's longest
-interrupts-off spans were 6.9 to 14.1 ms per hart. These are loaded-host TCG
-figures from five boots and no budget is asserted on them; a board's figures
-are open.
+interrupts-off spans were 6.9 to 14.1 ms per hart. The 38.9 and 42.1 ms waits
+are why a late hart is reported at 250 ms rather than the 10 ms first proposed
+(docs/smp-contract.md, IPI Commands). These are loaded-host TCG figures from
+five boots and no budget is asserted on them; a board's figures are open.
 
 ### Image text per process
 
