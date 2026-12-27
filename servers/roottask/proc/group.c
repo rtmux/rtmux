@@ -203,7 +203,7 @@ int proc_pgrp_inherit(pid_t child, pid_t parent)
 
         rc = pgrp_first_enter(child, pgid, sid);
         if (rc == EOK)
-            c->session = sep;
+            drop = root_session_swap(c, sep);
         else
             drop = sep;
     }

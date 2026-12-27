@@ -45,7 +45,6 @@ typedef struct root_proc_info {
     pid_t sess_pgrp;
     int32_t sess_fd;
 
-    void *session; /* roottask-owned session_t, in roottask user VA */
     uintptr_t base_addr;
     uintptr_t boundary_addr;
     uint64_t max_cpu_time;

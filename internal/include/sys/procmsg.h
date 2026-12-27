@@ -664,6 +664,14 @@ enum {
  * disarms, and -pid succeeds only if a spawn by pid took the arm (EBUSY
  * otherwise).
  *
+ * QUERY_STALL: arg2 names a pid whose next fstat of /proc/<pid>/fd by the
+ * caller stalls in its process query, after it reads the process's session and
+ * before it reads the session's fields, until the slot's session changes or two
+ * seconds pass, once; 0 disarms. -pid fails with EINPROGRESS while a query of
+ * pid is in the stall; once it has left, it succeeds if the reap reached the
+ * slot during the stall (an operation on the slot waited for the stall, or the
+ * session changed under it) and fails with EALREADY if not; EBUSY otherwise.
+ *
  * MSYNC_DISCARD: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
  * sends 0, unmaps every mapping of its range and drops the clean cached pages
  * there, so that the next access has to initialize them again.
@@ -696,7 +704,8 @@ enum {
     S(PGRP_DEBUG_UNDO_SPLIT, 16)      \
     S(PGRP_DEBUG_MSYNC_FAIL, 17)      \
     S(PGRP_DEBUG_MSYNC_DISCARD, 18)   \
-    S(PGRP_DEBUG_SPAWN_NO_LOADER, 19)
+    S(PGRP_DEBUG_SPAWN_NO_LOADER, 19) \
+    S(PGRP_DEBUG_QUERY_STALL, 20)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,
