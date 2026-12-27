@@ -52,19 +52,39 @@ static int proc_may_signal(const struct _cred_info *s,
 /* The bits of a kept set that name a signal: 1 .. NSIG-1. */
 #define SIGNAL_KEPT_MASK (((1ULL << NSIG) - 1) & ~1ULL)
 
+/* The signals whose default action stops the process. */
+#define SIGNAL_STOP_MASK                                         \
+    ((1ULL << SIGSTOP) | (1ULL << SIGTSTP) | (1ULL << SIGTTIN) | \
+     (1ULL << SIGTTOU))
+
+/* Add the newer signals to a kept set: a stop among them discards a kept
+ * SIGCONT, and a SIGCONT the kept stops (POSIX 2.4.3), as libc's pending set
+ * does; a set alone cannot say later which came last.
+ *
+ * Returns the new set.
+ */
+static uint64_t kept_add(uint64_t older, uint64_t newer)
+{
+    if (newer & (1ULL << SIGCONT))
+        older &= ~SIGNAL_STOP_MASK;
+    if (newer & SIGNAL_STOP_MASK)
+        older &= ~(1ULL << SIGCONT);
+    return (older | newer) & SIGNAL_KEPT_MASK;
+}
+
 /* signal_post_locked — deliver signo to process pid, or keep it for later.
  *
  * A signal is a notification on the target's system channel, which its libc
  * registers early in crt0. A process can be named by kill from the moment its
  * spawn returns, which is before that, and an exec leaves it without one from
  * the end of the old image to the start of the new, so a signal for a live
- * process with no channel is kept in its slot and proc_syschan delivers it when
- * the channel appears. Like libc's own pending set, the kept set holds one
- * instance of a signal, and one sender, the last, for all of them. A process
- * that never registers a channel (it is not linked with this libc, or its
- * start-up failed) never gets them; a SIGKILL is kept only while the process is
- * loading (signal_one ends the process itself otherwise, and signal_loaded does
- * when loading is over).
+ * process with no channel is kept in its slot and proc_syschan hands it to the
+ * process when the channel appears. Like libc's own pending set, the kept set
+ * holds one instance of a signal, and one sender, the last, for all of them. A
+ * process that never registers a channel (it is not linked with this libc, or
+ * its start-up failed) never gets them; a SIGKILL is kept only while the
+ * process is loading (signal_one ends the process itself otherwise, and
+ * signal_loaded does when loading is over).
  *
  * The kernel finds the channel from the pid at the moment of delivery and says
  * when there is none; no channel pointer is held here, as a process may destroy
@@ -83,8 +103,10 @@ void signal_post_locked(pid_t pid, int signo, pid_t sender)
      * and be delivered to it, long after the fact.
      */
     if (signal_kill(pid, signo, sender) == ENXIO) {
-        root_proc(pid)->early_sigs |= 1ULL << signo;
-        root_proc(pid)->early_sender = sender;
+        root_process_t *slot = root_proc(pid);
+
+        slot->early_sigs = kept_add(slot->early_sigs, 1ULL << signo);
+        slot->early_sender = sender;
     }
 }
 
@@ -105,32 +127,34 @@ static int signal_take_kept_kill_locked(pid_t pid)
     return proc_exit_begin_locked(pid, SIGKILL, 1);
 }
 
-/* signal_flush_early_locked — deliver what signal_post_locked kept.
+/* signal_take_early_locked — hand over what signal_post_locked kept.
  *
  * Called by proc_syschan once the system channel is registered, with
  * root_proc_lock(pid) held across the registration and this call, so no signal
- * is kept after the flush or delivered ahead of an earlier one. A kept SIGKILL
- * (the process registered before signal_loaded got to it) is not delivered but
- * carried out, as everywhere else. A signal the kernel has no channel for stays
- * kept, with those after it; one that fails otherwise is dropped, as a post
- * that fails so would drop it. Parameters:
- *   pid : the process
+ * is kept after it. The kept signals go back in the registration's reply, and
+ * the process's libc acts on them before its main runs: posted on the channel
+ * instead, they could still sit there when an image that execs at once asks for
+ * its exec, which would carry them to the next image again, and so on for as
+ * long as start-up won that race. A kept SIGKILL (the process registered before
+ * signal_loaded got to it) is not handed over but carried out, as everywhere
+ * else. Parameters:
+ *   pid    : the process
+ *   sigs   : set to the kept signals, signal n at bit n, which are no longer
+ *            kept
+ *   sender : set to their last sender
  * Return value: 1 if a kept SIGKILL started the process's exit, and the caller
  * must run proc_exit_finish(pid) after dropping the lock; else 0.
  */
-int signal_flush_early_locked(pid_t pid)
+int signal_take_early_locked(pid_t pid, uint64_t *sigs, pid_t *sender)
 {
     root_process_t *slot = root_proc(pid);
 
+    *sigs = 0;
+    *sender = slot->early_sender;
     if (slot->early_sigs & (1ULL << SIGKILL))
         return signal_take_kept_kill_locked(pid);
-    for (int signo = 1; signo < NSIG && slot->early_sigs; signo++) {
-        if (!(slot->early_sigs & (1ULL << signo)))
-            continue;
-        if (signal_kill(pid, signo, slot->early_sender) == ENXIO)
-            break;
-        slot->early_sigs &= ~(1ULL << signo);
-    }
+    *sigs = slot->early_sigs;
+    slot->early_sigs = 0;
     return 0;
 }
 
@@ -143,8 +167,8 @@ int signal_flush_early_locked(pid_t pid)
  * received, and the ones the old image's libc held pending when it asked for
  * the exec (blocked, or received while the exec was being prepared). The
  * process has no system channel from here until the new image registers one, so
- * every later signal is kept as well, and proc_syschan delivers them all, to a
- * libc that starts with the old image's blocked and ignored sets. Parameters:
+ * every later signal is kept as well, and proc_syschan hands them all to a libc
+ * that starts with the old image's blocked and ignored sets. Parameters:
  *   pid     : the process that execs
  *   pending : libc's pending set as a sigset_t word, signal n at bit n-1
  */
@@ -153,6 +177,7 @@ void signal_exec_keep_locked(pid_t pid, uint64_t pending)
     root_process_t *slot = root_proc(pid);
     pid_t sender = 0;
     uint64_t queued = process_syschan_detach(pid, &sender);
+    uint64_t older = slot->early_sigs | ((pending << 1) & SIGNAL_KEPT_MASK);
 
     /* libc does not say who sent what it held; a sender is reported only for
      * the queued ones, or stays as it was for signals kept earlier.
@@ -161,7 +186,11 @@ void signal_exec_keep_locked(pid_t pid, uint64_t pending)
         slot->early_sender = sender;
     else if (!slot->early_sigs)
         slot->early_sender = 0;
-    slot->early_sigs |= (queued | (pending << 1)) & SIGNAL_KEPT_MASK;
+
+    /* The queued signals are newer than what libc held and what was kept
+     * before. Within one set the order is not known.
+     */
+    slot->early_sigs = kept_add(older, queued);
 }
 
 /* signal_loaded — the loader has started process pid: carry out a SIGKILL that

@@ -194,7 +194,7 @@ uint64_t process_syschan_detach(pid_t pid, pid_t *sender);
 /* Defined in servers/roottask/proc/signal.c. */
 void signal_post_locked(pid_t pid, int signo, pid_t sender);
 void signal_exec_keep_locked(pid_t pid, uint64_t pending);
-int signal_flush_early_locked(pid_t pid);
+int signal_take_early_locked(pid_t pid, uint64_t *sigs, pid_t *sender);
 void signal_loaded(pid_t pid);
 
 /* Defined in servers/roottask/proc/exit.c. */
