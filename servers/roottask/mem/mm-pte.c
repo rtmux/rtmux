@@ -17,6 +17,17 @@
  */
 #define MSTATE_SPLIT_START 0
 
+#ifdef CONFIG_DEBUG_INJECT
+/* Manipulations the kernel failed by a test's injection (mm_pte_manipulate's
+ * injected), so that as_mmap leaves such a failure failed.
+ */
+static unsigned long injected_failures;
+
+unsigned long pte_injected_failures(void)
+{
+    return __atomic_load_n(&injected_failures, __ATOMIC_RELAXED);
+}
+#endif
 
 /* Drive a PTE manipulation through the kernel.
  *
@@ -70,6 +81,10 @@ static int pte_manipulate(struct pte_manip *manip)
         do {
             r = (int) syscall_priv(__KSYS_PRIV_MANIPULATE, manip);
         } while (r == EINTR);
+#ifdef CONFIG_DEBUG_INJECT
+        if (r != EOK && manip->data.injected)
+            __atomic_fetch_add(&injected_failures, 1, __ATOMIC_RELAXED);
+#endif
         deferred |= manip->data.tlb_flush_pending & TLB_FLUSH_LOAD_DEFERRED;
 
         /* An UNMAP that cannot split a mark keeps it and goes on: the other

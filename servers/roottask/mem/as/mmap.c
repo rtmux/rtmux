@@ -479,6 +479,15 @@ static int maps_phys_direct(const path_object_t *obp, unsigned flags)
     }
 }
 
+/* Why as_mmap_map failed with ENOMEM, which says what as_mmap may give back
+ * before it tries once more.
+ */
+enum mmap_short {
+    MMAP_SHORT_MEMORY, /* physical memory or address space ran out */
+    MMAP_SHORT_LIMIT,  /* the process's RLIMIT_AS or RLIMIT_DATA refused it */
+    MMAP_SHORT_FINAL   /* no memory given back would change the answer */
+};
+
 /* Create a memory mapping in a process (or the system) address space.
  *
  * The as implementation of mmap. Handles system-memory mappings (!prp:
@@ -500,6 +509,7 @@ static int maps_phys_direct(const path_object_t *obp, unsigned flags)
  *   fd              : backing fd, or NOFD
  *   vaddrp          : OUT — receives the mapped virtual address
  *   sizep           : OUT — receives the mapped size
+ *   shortp          : OUT: on ENOMEM, why (left alone for MMAP_SHORT_MEMORY)
  * Return value: EOK on success, or an errno on failure.
  */
 static int as_mmap_map(pid_t pid,
@@ -515,7 +525,7 @@ static int as_mmap_map(pid_t pid,
                        int fd,
                        void **vaddrp,
                        size_t *sizep,
-                       bool *limitedp)
+                       enum mmap_short *shortp)
 {
     uintptr_t vaddr;
     size_t size;
@@ -534,8 +544,10 @@ static int as_mmap_map(pid_t pid,
      * against unknown rlimits and loading state. Roottask is exempt, as in
      * rlimit_blown, so its own mappings never depend on the query.
      */
-    if (prp && pid != 0 && pid != ROOTTASK_PID && !prp_info_valid)
+    if (prp && pid != 0 && pid != ROOTTASK_PID && !prp_info_valid) {
+        *shortp = MMAP_SHORT_FINAL;
         return ENOMEM;
+    }
     root_trace(
         "as_mmap ENTER: pid=%d va=%p sz=%lx prot=%x flags=%x fd=%d obp=%p "
         "boff=%lx\n",
@@ -714,8 +726,11 @@ static int as_mmap_map(pid_t pid,
                             prot & PROT_MASK,
                             MAP_PRIVATE | MAP_ANON | MAP_FIXED, NULL, 0, 0, 0,
                             NOFD, &tail_vaddr, &tail_size);
-                if (r != EOK)
+                if (r != EOK) {
+                    /* That as_mmap gave back what it could and tried again. */
+                    *shortp = MMAP_SHORT_FINAL;
                     return r;
+                }
                 size_requested = vaddr - vaddr_requested;
             }
             break;
@@ -786,6 +801,7 @@ static int as_mmap_map(pid_t pid,
     size = ROUNDUP(size_requested + pg_offset, __PAGESIZE);
     if (size < size_requested) {
         r = ENOMEM;
+        *shortp = MMAP_SHORT_FINAL;
         goto fail1;
     }
 
@@ -813,6 +829,7 @@ static int as_mmap_map(pid_t pid,
          * (as_mdestroy_pid). Every path below uses it, so refuse here.
          */
         r = ENOMEM;
+        *shortp = MMAP_SHORT_FINAL;
         goto fail1;
     }
 
@@ -877,7 +894,7 @@ static int as_mmap_map(pid_t pid,
             if (ms_repl.first)
                 map_coalese(&ms_repl);
             r = ENOMEM;
-            *limitedp = true;
+            *shortp = MMAP_SHORT_LIMIT;
             goto fail1;
         }
     }
@@ -1048,7 +1065,9 @@ static int as_mmap_map(pid_t pid,
         obp->shmem.write_end) {
         proc_pgrp_window(PGRP_WINDOW_WRITE_DEST);
         if (mem_write_fails(PGRP_WRITE_FAIL_DEST)) {
+            /* A failure made on purpose stays one, whatever is kept. */
             r = ENOMEM;
+            *shortp = MMAP_SHORT_FINAL;
             goto fail7;
         }
     }
@@ -1152,11 +1171,16 @@ fail0:
     return r;
 }
 
-/* as_mmap_map, and when it is refused by RLIMIT_AS or RLIMIT_DATA in a process
- * that keeps thread stacks for reuse (stkcache.c), give those back and try once
- * more: they are the only memory roottask holds for a process that the process
- * is not using. Other failures are not retried. The caller holds the
- * address-space write lock, as for any mapping.
+/* as_mmap_map, and when it fails for memory, give back thread stacks kept for
+ * reuse (stkcache.c) and try once more: they are the only memory roottask holds
+ * for a process that the process is not using. A refusal by the process's
+ * RLIMIT_AS or RLIMIT_DATA gives back only its own, the ones those limits
+ * count; any other ENOMEM, physical memory or address space run out, gives back
+ * every process's that can be had (as_stack_cache_reclaim). Other failures, and
+ * an ENOMEM no memory would answer otherwise (a size that overflows, an address
+ * space being torn down, a failure injected for a test here or in the kernel's
+ * page tables, a tail mapping that has had its own retry), are not retried. The
+ * caller holds the address-space write lock, as for any mapping.
  */
 int as_mmap(pid_t pid,
             process_t *prp,
@@ -1172,16 +1196,31 @@ int as_mmap(pid_t pid,
             void **vaddrp,
             size_t *sizep)
 {
-    bool limited = false;
-    int r =
-        as_mmap_map(pid, prp, vaddr_requested, size_requested, prot, flags, obp,
-                    boff, alignval, preload, fd, vaddrp, sizep, &limited);
+    enum mmap_short why = MMAP_SHORT_MEMORY;
+    bool retry;
+#ifdef CONFIG_DEBUG_INJECT
+    unsigned long injected = pte_injected_failures();
+#endif
+    int r = as_mmap_map(pid, prp, vaddr_requested, size_requested, prot, flags,
+                        obp, boff, alignval, preload, fd, vaddrp, sizep, &why);
 
-    if (limited && pid != 0 && as_stack_cache_held(pid)) {
-        as_stack_cache_purge(pid, prp);
+    if (r != ENOMEM || why == MMAP_SHORT_FINAL)
+        return r;
+#ifdef CONFIG_DEBUG_INJECT
+    /* A page-table failure injected meanwhile is taken for this one's cause: it
+     * stays failed, whatever is kept. One injected into another process at the
+     * same time only costs this mapping its retry.
+     */
+    if (pte_injected_failures() != injected)
+        return r;
+#endif
+    if (why == MMAP_SHORT_LIMIT)
+        retry = pid != 0 && as_stack_cache_purge(pid) != 0;
+    else
+        retry = as_stack_cache_reclaim(pid);
+    if (retry) {
         r = as_mmap_map(pid, prp, vaddr_requested, size_requested, prot, flags,
-                        obp, boff, alignval, preload, fd, vaddrp, sizep,
-                        &limited);
+                        obp, boff, alignval, preload, fd, vaddrp, sizep, &why);
     }
     return r;
 }

@@ -300,6 +300,9 @@ void ksys_manipulate(void *data)
     int r;
 
     manip->data.tlb_flush_pending = 0;
+#ifdef CONFIG_DEBUG_INJECT
+    manip->data.injected = 0; /* only an injection sets it */
+#endif
 
     /* At most one 2 MiB region per call (PTE_OP_PREEMPT) bounds the
      * interrupts-off span under as_slock and the table reserve.
@@ -327,9 +330,12 @@ void ksys_manipulate(void *data)
         pte_range_note(adp, start, manip->data.end, manip->data.op, began, t0,
                        true, false);
         kspinlock_unlock(&as_slock);
-        if (inject_pte_table_fail(adp, manip->data.op) ||
-            !cpu_pte_reserve_fill(&rs, need)) {
+        bool injected = inject_pte_table_fail(adp, manip->data.op);
+
+        if (injected || !cpu_pte_reserve_fill(&rs, need)) {
             cpu_pte_reserve_drain(&rs);
+            if (injected)
+                manip->data.injected = 1;
 #if defined(CONFIG_INSTRUMENTATION)
             /* A failure breaks contiguous coverage (untimed hold). */
             kspinlock_lock(&as_slock);

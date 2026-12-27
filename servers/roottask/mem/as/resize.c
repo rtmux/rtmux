@@ -403,7 +403,9 @@ static int zero_tail(path_object_t *obp, size_t size)
 
 
 /* Prepare backing without publishing EOF or queuing work for existing maps. The
- * caller holds the object lock. Both sizes are page aligned.
+ * caller holds the object lock. Both sizes are page aligned. Backing that finds
+ * no memory is tried once more after the thread stacks processes keep for reuse
+ * are given back (as_stack_cache_reclaim), as for a mapping.
  */
 static int reserve_pages(path_object_t *obp, uint64_t oldsize, uint64_t newsize)
 {
@@ -459,8 +461,11 @@ static int reserve_pages(path_object_t *obp, uint64_t oldsize, uint64_t newsize)
     r = memobj_offset_check(obp, 0, newsize);
     if (r != EOK)
         return r;
-    return memobj_pmem_add(obp, (off64_t) oldsize, newsize - oldsize,
-                           (int) flags);
+    r = memobj_pmem_add(obp, (off64_t) oldsize, newsize - oldsize, (int) flags);
+    if (r == ENOMEM && as_stack_cache_reclaim(0))
+        r = memobj_pmem_add(obp, (off64_t) oldsize, newsize - oldsize,
+                            (int) flags);
+    return r;
 }
 
 int vm_write_reserve(path_object_t *obp, size_t end)

@@ -23,7 +23,16 @@ That single design choice removes the whole reclaim problem:
 
 - There is no page-out or swap path. Once a process owns physical pages, no
   kernel or roottask code path takes them back while the process lives. Memory
-  is released only when the owner unmaps it or exits.
+  is released only when the owner unmaps it or exits. The one exception is
+  memory no thread uses: the default thread stacks roottask keeps mapped, once
+  their threads have exited, for a process's next thread. A stack a live thread
+  runs on is never taken. A mapping, or the backing of a shared-memory object,
+  that fails for want of physical memory or address space first has the kept
+  stacks unmapped and tries once more; one that the process's RLIMIT_AS or
+  RLIMIT_DATA refuses has only that process's own unmapped (docs/rt-budgets.md,
+  "Default stacks kept for reuse"). Any other allocation, and a failure no
+  memory would answer, fails as before. The process's next thread then gets a
+  new stack.
 - There is no OOM killer. Nothing scans for a process to terminate to free
   memory, so no victim-selection heuristic exists to get wrong.
 - Admission is the only pressure valve. When the physical quantum allocator is

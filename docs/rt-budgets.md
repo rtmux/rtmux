@@ -5813,7 +5813,9 @@ The rows below are the segments gated so far:
   process's capability table for caps naming the thread while no THREAD cap
   has been made (`rtmux_cap_type_minted`): that walk visited each process slot,
   so its share grew with the number of processes (about 4600 instructions a
-  reap with 13 slots, about 68000 with 73).
+  reap with 13 slots, about 68000 with 73). It rose by 56 when a kept stack's
+  map entries came to carry a mark, set when the exit keeps the stack and
+  cleared when the next create takes it (`EXTRA_FLAG_STACK_KEPT`).
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6148,9 +6150,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32577
-p99-count: 32577
-budget-count: 32577
+max-count: 32633
+p99-count: 32633
+budget-count: 32633
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7152,7 +7154,11 @@ What is kept, and for whom:
   only one that the address-space map still shows as it was made: a guard entry
   (flags exactly `MAP_STACK`, no backing) leading writable anonymous `MAP_STACK`
   entries. The same read-back runs when a stack is taken, so a range the process
-  unmapped or remapped since is dropped and a new stack is mapped. A reused
+  unmapped or remapped since is dropped and a new stack is mapped. A kept
+  stack's map entries also carry a mark (`EXTRA_FLAG_STACK_KEPT`) that a take
+  requires: a mapping the process makes over the range, with `MAP_FIXED` and
+  the very shape of the stack, has entries of its own without it, and is never
+  handed to a thread. A reused
   stack therefore has the guard it was made with, and the guard is never unmapped
   while the stack is kept.
 - At most `ROOT_STACK_CACHE_MAX` = 2 stacks per process, the first two to be
@@ -7183,13 +7189,46 @@ What is kept, and for whom:
 - Released under pressure. RTMux does not reclaim memory a process uses
   (`docs/oom-admission-policy.md`); a kept stack is memory it does not. A
   mapping that the process's `RLIMIT_AS` or `RLIMIT_DATA` limit refuses unmaps
-  the process's kept stacks and tries once more (`as_mmap`). A mapping that
-  fails for want of physical memory is not retried, so an allocation failure
-  is reported as before. The kernel's `kext_stack_purge`, which reclaims the roottask
-  pool's own stacks, has no caller and cannot reach roottask's per-process state
-  (it is not a global purger, see `thread_init`), so it is not used. Memory
-  that another process holds in its kept stacks is not taken back for this one:
-  that is at most 1032 KiB per process that has created threads.
+  the process's own kept stacks, the only ones those limits count, and tries
+  once more (`as_mmap`). Any other `ENOMEM` of a mapping (physical memory or
+  address space run out), and the backing of a shared-memory object that finds
+  no physical memory (`reserve_pages`, under `F_ALLOCSP`, a growing write to
+  `/dev/shmem`, `shm_ctl` and an anonymous shared mapping), unmaps the kept
+  stacks of every process and tries once more (`as_stack_cache_reclaim`). The
+  backing of an anonymous shared mapping is made under the address-space lock
+  of the process it maps into, which that reclaim only tries, so when the
+  backing finds no memory `vm_map` unmaps that process's own kept stacks
+  itself and creates the object once more. An
+  `ENOMEM` that
+  no memory would answer (a size that overflows, an address space being torn
+  down, a failure injected for a test, a tail mapping that had its own retry)
+  is not retried. The requester's
+  own are unmapped under the address-space lock it holds; another process's
+  under its address-space write lock, taken only if it is free
+  (`proc_trywlock_adp`). Waiting for it could deadlock: the requester holds a
+  lock of its own, and a request holding the other's lock may wait for it
+  (exec takes the image's lock, then the new address space's). A process found
+  busy keeps its stacks for that attempt. Under the other's lock the record is
+  read again and the slot must still carry its pid, and each range is read back
+  from that address space before it is unmapped, as on a take, so a record
+  never names a range of another owner. The private copy of a read-only private
+  mapping made at its first write (`EXTRA_FLAG_COW_LAZY`) runs in the fault
+  path with more locks held and is not retried. The kernel's
+  `kext_stack_purge`, which reclaims the roottask pool's own stacks, has no
+  caller and cannot reach roottask's per-process state (it is not a global
+  purger, see `thread_init`), so it is not used.
+- The bound is unchanged. With the release above, a kept stack is memory that
+  a mapping or a shared-memory growth which would fail for want of memory can
+  have, so a lower cap would buy those no memory, and would cost the map for a
+  pair of workers. Other allocations do not take it: the kernel heap, roottask's
+  own heap, and the first-write copy above. Kept stacks stay mapped, so they
+  already count against the holder's limits: the 1024 KiB of backed stack
+  against `RLIMIT_DATA`, that and the two unbacked guard pages, 1032 KiB,
+  against `RLIMIT_AS`. Only the backed part takes physical memory. The most the
+  system holds is still 64 x 1032 KiB = 64.5 MiB of address space, 64 MiB of
+  it backed; before this release all of it could make another process's
+  mapping fail, now none of it can but that of a process whose address space
+  is busy at that moment.
 
 `syscall_testing --create-phase`, one hart, instruction clock, mean of 200 and
 three passes agreeing to 0.2%. Before is the tree with the range ops above,
@@ -7225,9 +7264,35 @@ rollback-threshold: a create+join at or above 200000 instructions on the same ru
 The first create in a process, and each create beyond the two kept stacks,
 still pays the map: about 335000 instructions. The tests are `syscall_testing
 --stack-cache` (reuse, the bound, distinct live stacks, the guard of a reused
-stack, concurrent create and join, the `RLIMIT_AS` release, and the cache
-freed with its process) and the stack-overflow fault children, whose
-overflowing worker now runs on a reused stack.
+stack, concurrent create and join, the `RLIMIT_AS` release, the cache freed
+with its process, and the release to another process) and the stack-overflow
+fault children, whose overflowing worker now runs on a reused stack. For the
+release to another process a child keeps two stacks while the suite fills
+physical memory, then a 768 KiB mapping, and a 768 KiB growth of a
+shared-memory object, must succeed and leave the child with none kept and a
+next thread on a new stack; without the release both fail with `ENOMEM`. So
+must a 768 KiB anonymous shared mapping the child makes itself, whose backing
+only its own kept stacks can give; without `vm_map` unmapping them it fails.
+One past the 16 TiB an object can index must fail and leave the child's two
+kept stacks alone. A
+last case maps and unmaps with the memory nearly full while a child creates and
+joins threads from four workers, so that the release runs between a stack being
+kept and taken; a create refused meanwhile is tried again, and every one of
+the 600 must make its thread.
+
+The release adds nothing to a create or a join that finds a kept stack: it
+runs only after an allocation has failed. The mark of a kept stack's map
+entries is set by the put and cleared by the take, on the stack's two entries.
+`--create-phase` on the same harness, in QEMU 8.2.2 units (QEMU 11 reads half):
+
+| Default stack | `pthread_create` | `pthread_join` |
+| --- | --- | --- |
+| Before | 42320 | 41320 |
+| With the release | 42320 | 41320 |
+| With the release and the mark | 42380 | 41372 |
+
+The mark costs 112 instructions a create+join (56 in QEMU 11 units, 0.13%); the
+caller's-stack pair reads create 12885 and join 10070 in all three.
 
 ### Timer vector scan on thread exit
 

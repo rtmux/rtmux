@@ -59,6 +59,8 @@ void test_pipe_list_churn(void);
 int pipe_churn_child(void);
 int stack_cache_child(void);
 int stack_cache_exit_child(void);
+int stack_cache_hold_child(void);
+int stack_cache_churn_child(void);
 int rlimit_inherit_child(void);
 int rlimit_inherit_grandchild(void);
 void test_mutex_owner_death(void);
