@@ -56,6 +56,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -1060,6 +1061,39 @@ static int row_object(uint64_t *out)
                        out);
 }
 
+/* ---- message queue row: one message sent and received ---- */
+
+/* A non-blocking send and receive on one descriptor of an empty queue: the
+ * message goes in and comes back out, with no wait. The queue's mapping is the
+ * descriptor's, made at open, so neither call goes to a server.
+ */
+static int row_mqueue(uint64_t *out)
+{
+    static const char name[] = "/icount-gate-mq";
+    struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 8};
+    char buf[8] = "message";
+    mqd_t mq;
+    int rc;
+
+    (void) mq_unlink(name);
+    mq = mq_open(name, O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0600, &attr);
+    if (mq == (mqd_t) -1)
+        return -2;
+    (void) mq_unlink(name);
+    /* A row that measured failing calls would gate the wrong path. */
+    if (mq_send(mq, buf, sizeof buf, 0) != 0 ||
+        mq_receive(mq, buf, sizeof buf, NULL) != (ssize_t) sizeof buf) {
+        (void) mq_close(mq);
+        return -2;
+    }
+    rc = MEASURE_ROW("message queue send and receive",
+                     ((void) mq_send(mq, buf, sizeof buf, 0),
+                      (void) mq_receive(mq, buf, sizeof buf, NULL)),
+                     out);
+    (void) mq_close(mq);
+    return rc;
+}
+
 /* ---- connection row: a channel's connection from attach to destroy ---- */
 
 /* One channel per sample: the whole lifecycle, from its attach to its destroy.
@@ -1913,6 +1947,14 @@ int main(void)
     rc = row_object(&n);
     if (rc == 0)
         printf("icount-gate: row channel-create-destroy count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_mqueue(&n);
+    if (rc == 0)
+        printf("icount-gate: row mqueue-roundtrip count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else

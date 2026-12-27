@@ -35,6 +35,7 @@ the exact configuration of that run.
 | Notification send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Notification send and receive instruction count |
 | Semaphore wait and post between two threads instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Semaphore wait and post between two threads instruction count |
 | Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
+| Message queue send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Message queue send and receive instruction count |
 | Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
 | Connection attach and detach on one channel instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach and detach on one channel instruction count |
 | Thread create and join instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Thread create and join instruction count |
@@ -5875,6 +5876,12 @@ The rows below are the segments gated so far:
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
+- message queue send and receive: one non-blocking `mq_send` and `mq_receive` of
+  8 bytes on an empty queue, through the descriptor's own mapping and the
+  queue's uncontended process-shared mutex, with no server call. It was
+  132126 instructions when each call mapped the queue for itself (`fstat`,
+  `mmap` and `munmap` to the shm server, and the page-table work); keeping the
+  mapping from `mq_open` to `mq_close` brought it to 985.
 - connection lifecycle: a channel created, one connection attached and detached, the
   channel destroyed, one sample each. Its count above the channel row is the
   connection's share. It rose by 11 when each checkpoint of the detach came to
@@ -6243,6 +6250,25 @@ samples: 10
 max-count: 2674
 p99-count: 2674
 budget-count: 2674
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Message queue send and receive instruction count
+unit: count
+gate-row: mqueue-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 985
+p99-count: 985
+budget-count: 985
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
