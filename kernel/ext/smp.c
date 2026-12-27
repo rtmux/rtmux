@@ -80,6 +80,19 @@ void smp_inject_ap_crash(unsigned cpu)
 #endif
 
 #if CONFIG_PROCESSORS_MAX > 1
+void cpu_tlb_flush_poll(void); /* arch/riscv/cpu-pte.c */
+
+/* One spin of a bring-up wait. The waits keep interrupts off for up to half a
+ * second for each absent hart, and the harts already started may shoot down
+ * meanwhile (roottask maps memory while this runs), so answer their requests
+ * here rather than hold the shooter for the whole wait.
+ */
+static void smp_wait_spin(void)
+{
+    cpu_tlb_flush_poll();
+    MEM_BARRIER_RW();
+}
+
 /* Wait until cpu joins, at most ticks from its start request; true if it did.
  * On expiry abandon its slot, OPEN or ARRIVED; a hart that loses that race
  * parks.
@@ -98,7 +111,7 @@ static bool smp_wait_join(unsigned cpu, uint64_t ticks)
                                         SMP_SLOT_ABANDONED, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return false;
-        MEM_BARRIER_RW();
+        smp_wait_spin();
     }
 }
 
@@ -117,7 +130,7 @@ static void smp_inject_late_restart(unsigned cpu, uint64_t ticks)
     while (!(arrived = __atomic_load_n(&smp_slot[cpu], __ATOMIC_ACQUIRE) ==
                        SMP_SLOT_ARRIVED) &&
            cpu_clock_ticks() - t0 < ticks)
-        MEM_BARRIER_RW(); /* _smpstart swaps ARRIVED in, then parks */
+        smp_wait_spin(); /* _smpstart swaps ARRIVED in, then parks */
     kprintf("smp: hart %u (cpu %u) %s\n", hart_ids[cpu], cpu,
             arrived ? "arrived late, parked" : "still absent");
 }
@@ -171,7 +184,7 @@ void kext_smp_bringup(void *unused)
             if (cpu_clock_ticks() - t0 >= ticks)
                 crash("smp: hart %u (cpu %u) arrived but never came alive",
                       hart_ids[cpu], cpu);
-            MEM_BARRIER_RW();
+            smp_wait_spin();
         }
 #ifdef CONFIG_DEBUG_INJECT
         if (cpu == 2 && num_processors == 6 &&
