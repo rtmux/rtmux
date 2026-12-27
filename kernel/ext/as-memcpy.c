@@ -14,6 +14,7 @@
 #include <core/globals.h>
 
 #include <page-merge-cas.h>
+#include <page-zero.h>
 #include <private/priv-args.h>
 
 #define AS_MEMCPY_FROM_TARGET 0
@@ -101,7 +102,9 @@ void kext_as_memcpy(void *data)
  *
  * A page at a time, for XFER_BUDGET_US per call at most: the call stops early
  * when the budget is spent or a preemption is pending, leaving paddr and len at
- * the rest for the caller to call again.
+ * the rest for the caller to call again. Each chunk is cleared 64 bytes a pass
+ * (page_zero), and the span between two looks is still one chunk of at most
+ * KZERO_PIECE bytes, which crosses a page boundary when paddr is not on one.
  */
 #define KZERO_PIECE 4096u /* one page between looks at the clock */
 
@@ -138,7 +141,7 @@ void kext_kpage_zero(void *data)
 
         /* Per page, charged to the budget. */
         inject_kpage_zero_slow(act);
-        memset((void *) ((uintptr_t) a.paddr + KERNEL_VIRT_BASE), 0, n);
+        page_zero((void *) ((uintptr_t) a.paddr + KERNEL_VIRT_BASE), n);
         a.paddr += n;
         a.len -= n;
         if (!a.len || GIVE_WAY_DUE(act) || (int64_t) (r_time() - deadline) >= 0)
