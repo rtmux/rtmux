@@ -672,6 +672,16 @@ enum {
  * slot during the stall (an operation on the slot waited for the stall, or the
  * session changed under it) and fails with EALREADY if not; EBUSY otherwise.
  *
+ * EXIT_REAP: arg2 names a pid whose exit makes one more destroy pass, once: the
+ * pass takes the process lock when the process's destroy is about to start, and
+ * the destroy starts once it has. 0 disarms. -pid succeeds if the kernel still
+ * had the process at the end of the pass's hold of the lock, and fails with
+ * ESRCH if it did not, or EBUSY if no such pass was made.
+ *
+ * REAPED: succeeds once pid arg2 is wholly reaped, its kernel process freed and
+ * its roottask slot released, which is some time after waitpid has returned it;
+ * EAGAIN until then.
+ *
  * MSYNC_DISCARD: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
  * sends 0, unmaps every mapping of its range and drops the clean cached pages
  * there, so that the next access has to initialize them again.
@@ -705,7 +715,9 @@ enum {
     S(PGRP_DEBUG_MSYNC_FAIL, 17)      \
     S(PGRP_DEBUG_MSYNC_DISCARD, 18)   \
     S(PGRP_DEBUG_SPAWN_NO_LOADER, 19) \
-    S(PGRP_DEBUG_QUERY_STALL, 20)
+    S(PGRP_DEBUG_QUERY_STALL, 20)     \
+    S(PGRP_DEBUG_EXIT_REAP, 21)       \
+    S(PGRP_DEBUG_REAPED, 22)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

@@ -148,6 +148,8 @@ int vm_fd_relocked_query(int arg);          /* PGRP_DEBUG_FDMEM_RELOCKED */
 int vm_map_hold_arm(pid_t pid, bool early); /* PGRP_DEBUG_MAP_HOLD(_EARLY) */
 int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
+int proc_exit_reap_arm(pid_t pid); /* PGRP_DEBUG_EXIT_REAP */
+void proc_exit_reap_meet(pid_t pid);
 int proc_spawn_no_loader_arm(pid_t pid); /* PGRP_DEBUG_SPAWN_NO_LOADER */
 int root_process_query_stall_arm(int arg, pid_t caller); /* QUERY_STALL */
 void root_process_query_stall_claim(pid_t pid, pid_t client);
@@ -189,7 +191,7 @@ int ProcessDestroyChancons(pid_t pid, int type_filter);
 int ProcessDestroyFdcons(pid_t pid);
 int ProcessClearPls(pid_t pid);
 int process_clear_lcp(pid_t pid);
-pid_t ProcessIndexToPid(unsigned index);
+pid_t ProcessIndexToPid(unsigned *index);
 int process_set_ocb_list(pid_t pid, void *head);
 int ProcessExitFinalize(pid_t pid);
 int ProcessFlagsOp(pid_t pid, uint32_t set, uint32_t clear);

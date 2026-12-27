@@ -22,6 +22,26 @@ static int thread_reserve_destroy(thread_t *thp)
                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
+/* A pass of a join or a detach of a dead thread whose destroy claim another
+ * holds: the thread's own exit, not yet done with it. That exit can wait a
+ * grace period with the claim held (a sporadic thread's sched_ss_cleanup), and
+ * the grace period for this hart, so report a quiescent state: the caller holds
+ * no lock and looks the thread up again. There is no cap, as the grace period
+ * also waits for harts in other kernel calls. True if the hart has a thread to
+ * switch to: the call is set to run again, and has changed nothing yet.
+ */
+static bool thread_claim_wait(thread_t *act)
+{
+    interrupt_enable_unnested();
+    rcu_sched_quiescent();
+    if (GIVE_WAY_DUE(act)) {
+        KCALL_RESTART(act);
+        return true;
+    }
+    cpu_relax();
+    return false;
+}
+
 /* __thread_create kcall: a thread in the caller's or (with authority) another
  * process.
  */
@@ -215,7 +235,6 @@ int kdecl ksys_thread_detach(thread_t *act,
     thread_t *joiner = NULL;
     int wake_joiner = 0;
     process_t *prp = act->process;
-    unsigned claim_spins = 0;
     int target_dead;
 
     /* vec_slock covers the lookup, DETACHED and the joiner handoff; the wakeup
@@ -236,12 +255,8 @@ retry:
     target_dead = thp->state == STATE_DEAD;
     if (target_dead && !thread_reserve_destroy(thp)) {
         kspinlock_unlock(&prp->vec_slock);
-        if (++claim_spins > 1000000) {
-            kprintf("FATAL: thread_detach destroy claim stuck tid=%d\n",
-                    kap->tid);
-            crash();
-        }
-        cpu_relax();
+        if (thread_claim_wait(act))
+            return ENOERROR;
         goto retry;
     }
     joiner = thp->join;
@@ -283,7 +298,6 @@ int kdecl ksys_thread_join(thread_t *act, struct kcall_args_thread_join *kap)
 {
     thread_t *thp;
     process_t *prp = act->process;
-    unsigned claim_spins = 0;
     void *status = NULL;
     int target_dead, r = 0;
     struct user_slice status_slice;
@@ -322,12 +336,8 @@ retry:
     }
     if (target_dead && !thread_reserve_destroy(thp)) {
         kspinlock_unlock(&prp->vec_slock);
-        if (++claim_spins > 1000000) {
-            kprintf("FATAL: thread_join destroy claim stuck tid=%d\n",
-                    kap->tid);
-            crash();
-        }
-        cpu_relax();
+        if (thread_claim_wait(act))
+            return ENOERROR;
         goto retry;
     }
     if (target_dead) {

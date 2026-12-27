@@ -246,19 +246,20 @@ void *query_object(unsigned type,
     return (void *) ret;
 }
 
-/* query_object_done — clear process_t.querying for "pid" so a pending
+/* query_object_done — end one query_object of "pid", so that a pending
  * process_destroy_call() can proceed. Wraps __KSYS_PRIV_QUERY_OBJECT_DONE.
  * Parameters:
- *   pid : process whose querying flag is cleared
+ *   pid : process whose query ends: the pid the query was made by, since ending
+ *         one of a process never queried leaves its count wrong for good
  */
 void query_object_done(pid_t pid)
 {
     /* Whoever called query_object on a process is done looking at the fields —
-     * clear process_t.querying so a process_destroy_call() can proceed. The
-     * kernel-half process_t lives in the heap (PTE_U=0) and faults if
-     * dereferenced from U-mode roottask, so the clear is a tiny PRIV kernel
-     * extension that resolves the pid to a process_t in kernel VA and writes
-     * the field there.
+     * take it off the count in process_t.querying, so that a
+     * process_destroy_call() can proceed after the last. The kernel-half
+     * process_t lives in the heap (PTE_U=0) and faults if dereferenced from
+     * U-mode roottask, so a tiny PRIV kernel extension resolves the pid to a
+     * process_t in kernel VA and writes the field there.
      */
     syscall_priv(__KSYS_PRIV_QUERY_OBJECT_DONE, (void *) (uintptr_t) pid);
 }
@@ -743,24 +744,24 @@ int process_clear_lcp(pid_t pid)
                               (void *) (uintptr_t) pid);
 }
 
-/* ProcessIndexToPid — process_vector[index] -> prp->pid (full pid).
- * Returns 0 if the slot is empty. Used by /proc directory readers iterating via
- * query_object which yields kernel-VA prp pointers.
+/* ProcessIndexToPid — find the first process at or after a process_vector slot
+ * index, passing over one still being created, which has no pid yet. Wraps
+ * __KSYS_PRIV_PROC_INDEX_TO_PID, for a walk of every process (the /proc
+ * directory). The process may be gone by the time this returns. Parameters:
+ *   index : in/out slot index, moved to that of the process found
+ * Return value: the full pid, or 0 past the last process.
  */
-
-/* ProcessIndexToPid — translate a process_vector slot index to a full pid.
- * Wraps __KSYS_PRIV_PROC_INDEX_TO_PID; see the struct comment above.
- * Parameters:
- *   index : process_vector slot index
- * Return value: the full pid, or 0 if the slot is empty.
- */
-pid_t ProcessIndexToPid(unsigned index)
+pid_t ProcessIndexToPid(unsigned *index)
 {
     struct kcall_args_proc_index_to_pid data;
 
-    data.index = index;
-    data.pid_out = 0;
-    (void) syscall_priv(__KSYS_PRIV_PROC_INDEX_TO_PID, &data);
+    for (data.index = *index;; data.index++) {
+        if (syscall_priv(__KSYS_PRIV_PROC_INDEX_TO_PID, &data) != EOK)
+            return 0;
+        if (data.pid_out)
+            break;
+    }
+    *index = data.index;
     return data.pid_out;
 }
 

@@ -101,22 +101,42 @@ static char cpu_tag(unsigned cpu)
     return '?';
 }
 
-/* Caller holds kprintf_slock (emit_prefix and update_bol). */
-static void emit_prefix(void)
+/* The "[cpu] " prefix, and the most text written in one piece with it: a whole
+ * kprintf() line.
+ */
+#define KPRINTF_PREFIX 4
+#define KPRINTF_LINE 256
+
+/* Write text, after the prefix at the start of a line. The two go out in one
+ * con_write: a user-mode serial driver takes no lock of the kernel's, and a
+ * line of its own landing between them would take the prefix for itself. Caller
+ * holds kprintf_slock (also for update_bol), which guards line.
+ */
+static void emit_line(const char *text, size_t len)
 {
-    if (at_bol) {
-        if (cpunum_ready && num_processors > 1) {
-            unsigned cpu = get_cpunum();
-            const char pfx[] = {
-                [0] = '[',
-                [1] = cpu_tag(cpu),
-                [2] = ']',
-                [3] = ' ',
-            };
-            con_write(pfx, 4);
-        }
-        at_bol = 0;
+    static char line[KPRINTF_PREFIX + KPRINTF_LINE];
+
+    if (at_bol && cpunum_ready && num_processors > 1) {
+        size_t n = len;
+
+        /* Of a longer text, a parked row, its first line: the rest follows in
+         * one write.
+         */
+        if (len > KPRINTF_LINE)
+            for (n = 0; n < KPRINTF_LINE && (n == 0 || text[n - 1] != '\n');)
+                n++;
+
+        line[0] = '[';
+        line[1] = cpu_tag(get_cpunum());
+        line[2] = ']';
+        line[3] = ' ';
+        memcpy(line + KPRINTF_PREFIX, text, n);
+        con_write(line, KPRINTF_PREFIX + n);
+        text += n;
+        len -= n;
     }
+    at_bol = 0;
+    con_write(text, len);
 }
 
 static void update_bol(const char *buf, size_t len)
@@ -352,8 +372,7 @@ static void kprintf_flush_deferred(unsigned cpu)
 
     if (!used)
         return;
-    emit_prefix();
-    con_write(crash_buf[cpu], used);
+    emit_line(crash_buf[cpu], used);
     update_bol(crash_buf[cpu], used);
     crash_buf_used[cpu] = 0;
 }
@@ -365,8 +384,9 @@ static void kprintf_emit_locked(const char *buffer, size_t len, bool raw)
 {
     kprintf_flush_deferred(get_cpunum());
     if (raw || buffer[0] != '\n')
-        emit_prefix();
-    con_write(buffer, len);
+        emit_line(buffer, len);
+    else
+        con_write(buffer, len);
     update_bol(buffer, len);
 #ifdef CONFIG_STALL_DETECTOR
     kprintf_seq++;
@@ -388,7 +408,7 @@ static void kprintf_emit(const char *buffer, size_t len, bool raw)
 
 int kprintf(const char *fmt, ...)
 {
-    char buffer[256];
+    char buffer[KPRINTF_LINE];
     va_list ap;
     size_t len;
 
@@ -456,7 +476,7 @@ void kprintf_rl_print(unsigned long seen,
 {
     /* Fits the note even with both counts at 20 digits. */
     enum { NOTE_ROOM = 64 };
-    char buffer[256]; /* kprintf's size: no deeper trap-stack use */
+    char buffer[KPRINTF_LINE]; /* kprintf's size: no deeper trap-stack use */
     va_list ap;
     size_t len;
 
@@ -538,7 +558,7 @@ void kprintf_flush_parked(unsigned spins)
  */
 int kprintf_bounded(unsigned spins, const char *fmt, ...)
 {
-    char buffer[256];
+    char buffer[KPRINTF_LINE];
     va_list ap;
     size_t len;
     unsigned cpu = get_cpunum();
@@ -560,7 +580,7 @@ int kprintf_bounded(unsigned spins, const char *fmt, ...)
  */
 int kprintf_emergency(unsigned spins, const char *fmt, ...)
 {
-    char buffer[256];
+    char buffer[KPRINTF_LINE];
     char out[sizeof buffer + 8];
     va_list ap;
     size_t len, n = 0;
@@ -859,7 +879,7 @@ void crash_halt(const char *fmt, ...)
     kprintf_crash_mode_on();
 
     if (fmt) {
-        char buffer[256];
+        char buffer[KPRINTF_LINE];
         size_t len;
         va_list ap;
         va_start(ap, fmt);

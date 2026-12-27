@@ -24,10 +24,10 @@ extern int cpu_pte_manipulate(struct mm_pte_manipulate *data);
 #define MAX_RESTARTS 10
 
 /* Run nano_query for a query_object call. A process_t from a process vector
- * query is marked "querying" so process_destroy_call won't free it while a
- * reader inspects it; process_rcu spans nano_query and that write so obj stays
- * live across the mutation. A buffer too small for an interrupt snapshot fails
- * with ERANGE.
+ * query is counted in "querying" so process_destroy_call won't free it while a
+ * reader inspects it (a destroy already past that check does not look again);
+ * process_rcu spans nano_query and that write so obj stays live across the
+ * mutation. A buffer too small for an interrupt snapshot fails with ERANGE.
  */
 void kext_query_object(void *data)
 {
@@ -44,7 +44,9 @@ void kext_query_object(void *data)
                      (unsigned *) kap->next, kap->objbuf, kap->objsize, &err);
     if (obj && (kap->type == _QUERY_PROCESS) &&
         (kap->subtype == _QUERY_PROCESS_VECTOR)) {
-        ((process_t *) obj)->querying = true;
+        process_t *prp = obj;
+
+        (void) __atomic_fetch_add(&prp->querying, 1, __ATOMIC_RELAXED);
     }
     rcu_read_unlock(&process_rcu);
 
@@ -55,14 +57,16 @@ void kext_query_object(void *data)
     SETKSTATUS(act, obj);
 }
 
-/* Clear process_t.querying set by kext_query_object; data is the pid. */
+/* End one query kext_query_object counted in process_t.querying; data is the
+ * pid.
+ */
 void kext_query_object_done(void *data)
 {
     pid_t pid = (pid_t) (uintptr_t) data;
     process_t *prp = lookup_pid_rcu(pid);
 
     if (prp)
-        prp->querying = false;
+        (void) __atomic_fetch_sub(&prp->querying, 1, __ATOMIC_RELEASE);
     rcu_read_unlock(&process_rcu); /* no KSTATUS: the caller is void */
 }
 
@@ -634,7 +638,12 @@ void kext_proc_clear_lcp(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* Return the full pid (with generation) at process_vector[index]. */
+/* Return the full pid (with generation) of the first process at or after index,
+ * and its index; ESRCH past the last. The pid is 0 for a process still being
+ * created. Read in one call, so that both are of the same process, and not
+ * counted in "querying": a walk has no pid to end its query by until it is
+ * done.
+ */
 void kext_proc_index_to_pid(void *data)
 {
     struct kcall_args_proc_index_to_pid *kap = data;
@@ -642,9 +651,13 @@ void kext_proc_index_to_pid(void *data)
     process_t *prp;
 
     rcu_read_lock(&process_rcu);
-    prp = vector_lookup(&process_vector, kap->index);
+    prp = vector_search(&process_vector, kap->index, &kap->index);
     kap->pid_out = prp ? prp->pid : 0;
     rcu_read_unlock(&process_rcu);
+    if (!prp) {
+        kcall_err(act, ESRCH);
+        return;
+    }
     SETKSTATUS(act, EOK);
 }
 

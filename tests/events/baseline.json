@@ -74,12 +74,6 @@
           "thp",
           "tid"
         ],
-        "FATAL: thread_detach destroy claim stuck": [
-          "tid"
-        ],
-        "FATAL: thread_join destroy claim stuck": [
-          "tid"
-        ],
         "FATAL: unready_release non-active": [
           "active",
           "thp"

@@ -55,7 +55,6 @@
 #include "test-util.h"
 
 #define SLOW_REAP_HOLD_MS 500
-#define SLOW_REAP_HOLD_ARG "500"
 #define SLOW_REAP_PROBE_LIMIT_MS 125 /* a quarter of the hold */
 #define SLOW_REAP_WAIT_MS 5000
 
@@ -112,8 +111,9 @@ int test_kill_slow_reap(void)
 {
     static const char name[] = "kill_slow_reap";
     char *argv[] = {"syscall_testing", "--slow-reap-child", NULL};
-    char victim[16], detail[192];
+    char detail[192];
     struct sr_call killer = {0};
+    struct inject_serve srv;
     pthread_t tk;
     uint64_t t_arm, t0, probe_ms;
     int status = 0, reaped = 0;
@@ -122,18 +122,25 @@ int test_kill_slow_reap(void)
 
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
+    if (inject_serve_start(&srv) != 0) {
+        test_fail(name, "injection helper failed");
+        return 0;
+    }
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
         0) {
         test_fail(name, "spawn of the victim failed");
+        inject_serve_stop(&srv);
         return 0;
     }
-    snprintf(victim, sizeof victim, "%d", (int) pid);
 
     /* The victim's threads are destroyed at once; the hold makes roottask
-     * take it that one is not, and pass again, until the hold ends.
+     * take it that one is not, and pass again, until the hold ends. A helper
+     * that is running arms it: on a slow host the start and the end of a new
+     * one can take as long as the hold.
      */
     t_arm = sr_now_ms(); /* the hold ends SLOW_REAP_HOLD_MS after it, or later */
-    if (inject_run("hold-exit-destroy", victim, SLOW_REAP_HOLD_ARG) != 0) {
+    if (inject_serve_cmd(&srv, "hold-exit-destroy %d %d", (int) pid,
+                         SLOW_REAP_HOLD_MS) != 0) {
         test_fail(name, "arm failed");
         goto out;
     }
@@ -179,10 +186,12 @@ int test_kill_slow_reap(void)
     check(in_hold && probe_ms < SLOW_REAP_PROBE_LIMIT_MS && killer.rc == 0 && reaped &&
               WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
           name, detail);
+    inject_serve_stop(&srv);
     return 0;
 out:
     (void) kill(pid, SIGKILL);
     (void) waitpid(pid, &status, 0);
+    inject_serve_stop(&srv);
     return 0;
 }
 

@@ -1036,7 +1036,7 @@ fi
 if ! awk '
     /void kext_query_object_done\(void \*data\)/ { in_done = 1 }
     in_done && /lookup_pid_rcu\(pid\)/ { saw_rcu = NR }
-    in_done && /prp->querying = false;/ { saw_store = NR }
+    in_done && /__atomic_fetch_sub\(&prp->querying, 1, __ATOMIC_RELEASE\);/ { saw_store = NR }
     in_done && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_done && /lookup_pid\(pid\)/ { saw_plain = NR }
     in_done && /^}/ { in_done = 0 }
@@ -1170,7 +1170,7 @@ fi
 if ! awk '
     /void kext_proc_index_to_pid\(void \*data\)/ { in_index = 1 }
     in_index && /rcu_read_lock\(&process_rcu\);/ { saw_lock = NR }
-    in_index && /vector_lookup\(&process_vector, kap->index\)/ { saw_vec = NR }
+    in_index && /vector_search\(&process_vector, kap->index, &kap->index\)/ { saw_vec = NR }
     in_index && /kap->pid_out = prp \? prp->pid : 0;/ { saw_snapshot = NR }
     in_index && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_index && /SETKSTATUS\(act, EOK\);/ { saw_status = NR }

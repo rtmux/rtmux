@@ -506,8 +506,10 @@ void root_process_boot_session(pid_t pid)
  * Idempotent: only clears the slot if it still claims this pid, so a double
  * destroy (or a slot already reused) is harmless. Parameters:
  *   pid : the process id whose slot to release
+ * Return value: the session the slot named, whose link the caller drops with
+ * proc_session_unref once it holds no process lock, or NULL.
  */
-void root_process_fini(pid_t pid)
+session_t *root_process_fini(pid_t pid)
 {
     root_process_t *tmp = root_proc(pid);
     session_t *sep = NULL;
@@ -520,6 +522,5 @@ void root_process_fini(pid_t pid)
     if (tmp->pid == pid)
         sep = root_process_release(tmp);
     pthread_mutex_unlock(&slot_lock);
-    if (sep)
-        proc_session_unref(sep);
+    return sep;
 }

@@ -4856,6 +4856,7 @@ struct capsweep {
     atomic_int result;   /* the child's errno for its send then, plus one */
     atomic_int go, done; /* the destroying thread */
     int rcvids[CAPSWEEP_CHILDREN];
+    int chosen;      /* the child told to send */
     uint64_t during; /* the handle a send during the walk delivered */
     int destroy_rc, destroy_err;
 };
@@ -4892,8 +4893,13 @@ static void *capsweep_server(void *arg)
             }
             break;
         case CAPSWEEP_REQ_RESULT:
+            /* Answered with the parked children, once the hold is over: a child
+             * that exited now would have its teardown wait for the held hart,
+             * and on the boot hart that stops the clock this test sleeps by.
+             */
+            cs->rcvids[cs->chosen] = rcvid;
             atomic_store(&cs->result, (int) req.zero + 1);
-            break;
+            continue;
         case CAPSWEEP_REQ_STOP:
             (void) msg_reply(rcvid, 0, NULL, 0);
             return NULL;
@@ -5053,9 +5059,13 @@ int test_cap_sweep(void)
     atomic_store(&cs.go, 1);
     held = inject_serve_cmd(&srv, "site-wait cap-sweep") == 0;
     if (held) {
+        int rcvid = cs.rcvids[chosen];
+
+        /* Before the reply, after which the slot takes the child's result. */
+        cs.chosen = chosen;
+        cs.rcvids[chosen] = 0;
         atomic_store(&cs.sweeping, 1);
-        if (msg_reply(cs.rcvids[chosen], 1, NULL, 0) == 0) {
-            cs.rcvids[chosen] = 0;
+        if (msg_reply(rcvid, 1, NULL, 0) == 0) {
             for (int ms = 0; ms < 5000 && !(result = atomic_load(&cs.result));
                  ms++)
                 sleep_ms(1);

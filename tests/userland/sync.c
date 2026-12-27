@@ -7675,17 +7675,11 @@ enum {
 static int dw_inject(const char *op, pthread_t tid, int ms)
 {
     char pid[16], t[16], m[16];
-    char *argv[] = {"inject", (char *) op, pid, t, m, NULL};
-    pid_t child;
-    int st;
 
     snprintf(pid, sizeof pid, "%d", (int) getpid());
     snprintf(t, sizeof t, "%d", (int) tid);
     snprintf(m, sizeof m, "%d", ms);
-    if (posix_spawn(&child, "/bin/inject", NULL, NULL, argv, NULL) != 0 ||
-        waitpid(child, &st, 0) != child || !WIFEXITED(st))
-        return -1;
-    return WEXITSTATUS(st);
+    return inject_run4(op, pid, t, m);
 }
 
 /* ss-watch on tid, without an argument for a duration. */

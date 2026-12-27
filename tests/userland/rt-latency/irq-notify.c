@@ -63,6 +63,7 @@
 
 #include <arch/plic-vector.h>
 
+#include "../inject-reap.h"
 #include "rtc-probe.h"
 
 #define IRQ_CODE 42        /* user notification code for the RTC IRQ */
@@ -118,7 +119,9 @@ struct path_result {
 static int hold_dispatch;
 static unsigned holds, holds_released;
 
-/* Run /bin/inject with up to three arguments; its exit status, or -1. */
+/* Run /bin/inject with up to three arguments, its teardown included; its exit
+ * status, or -1.
+ */
 static int inject_run(char *a1, char *a2, char *a3)
 {
     char *argv[] = {"inject", a1, a2, a3, NULL};
@@ -130,6 +133,8 @@ static int inject_run(char *a1, char *a2, char *a3)
     while (waitpid(pid, &st, 0) == -1)
         if (errno != EINTR)
             return -1;
+    if (!inject_wait_reaped(pid))
+        return -1;
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
