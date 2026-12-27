@@ -149,6 +149,16 @@ process/thread teardown that reuses it. Only the back-index (a total-work reduct
 remains conditional on a measurement, and no measurement has shown total work to be a
 problem, so it stays unbuilt.
 
+Thread teardown is the exception that measurement found. The walk ran on every thread
+reap although no THREAD cap is minted yet: about 4600 instructions a reap with 13
+process slots and about 68000 with 73, most of a thread create and join at that size.
+Thread reap now skips it while rtmux_cap_type_minted reports that no THREAD cap
+alloc has ever been attempted. The mark is conservative: it is set on the first
+attempt, before the slot is filled and even if the alloc then fails with ENOSPC,
+and never cleared, so it may be set with no THREAD cap ever made, which costs only
+walks. Once thread caps are minted the mark is set and the walk is back, at the
+cost this section weighs.
+
 ## D. The obj_type ABI change (structural prerequisite)
 
 Problem (review item 2): obj_type is free in sizeof (the slot has pad[2] at

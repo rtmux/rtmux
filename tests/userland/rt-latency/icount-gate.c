@@ -20,8 +20,9 @@
  * (priority donation), a notification sent and taken off again, a contended
  * mutex handed over between two threads, a message long enough to be copied in
  * steps, messages of three sizes, a server that reads and writes its blocked
- * client, and a timed semaphore wait satisfied before its timeout with 1 and
- * with 256 far-future timers armed (which must cost the same). Each is measured
+ * client, a timed semaphore wait satisfied before its timeout with 1 and with
+ * 256 far-future timers armed (which must cost the same), and a thread created
+ * and joined, from its creation to its reap. Each is measured
  * up to forty times, and a row is reported only when at least ten samples give
  * its lowest count. A timer interrupt that lands in a bracket only adds
  * instructions, so such a sample is higher and is discarded; extra work on the
@@ -1342,6 +1343,41 @@ static int forced_failures(void)
     return fails;
 }
 
+/* ---- thread row: a thread created, run, exited and joined ---- */
+
+static void *thread_row_body(void *arg)
+{
+    return arg;
+}
+
+/* pthread_create with default attributes, then pthread_join: the create, the
+ * new thread's start and return, its exit and reap (thread_destroy), and the
+ * join's wake. The thread runs at the probe's priority, so it first runs when
+ * the join blocks.
+ */
+static int thread_create_join(void)
+{
+    pthread_t t;
+
+    if (pthread_create(&t, NULL, thread_row_body, NULL) != 0)
+        return -1;
+    return pthread_join(t, NULL) != 0 ? -1 : 0;
+}
+
+static int row_thread(uint64_t *out)
+{
+    int failed = 0, rc;
+
+    rc = MEASURE_ROW("thread create and join",
+                     (void) (failed |= thread_create_join()), out);
+    if (failed) {
+        printf("icount-gate: FAIL thread-create-join: a create or join "
+               "failed\n");
+        return -3;
+    }
+    return rc;
+}
+
 int main(void)
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
@@ -1466,6 +1502,14 @@ int main(void)
     rc = row_connect_reuse(&n);
     if (rc == 0)
         printf("icount-gate: row connection-reuse count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_thread(&n);
+    if (rc == 0)
+        printf("icount-gate: row thread-create-join count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else

@@ -293,6 +293,22 @@ static bool cap_group_retire(rtmux_cap_table_t *table, uint64_t group)
     return unpinned;
 }
 
+/* One bit per enum rtmux_cap_obj_type, set by the first alloc attempt for a cap
+ * of the type, before the slot is filled and even if the alloc then fails, and
+ * never cleared (rtmux_cap_type_minted), so a set bit may name no cap. The
+ * release does not order the slot fill after the mark; a reader that must see
+ * the mark relies on the minter's hold on the object (an RCU read section or a
+ * pin), which the reader waits out before its acquire load.
+ */
+static _Atomic unsigned cap_types_minted;
+
+bool rtmux_cap_type_minted(uint8_t obj_type)
+{
+    return obj_type <= RTMUX_CAP_TYPE_THREAD &&
+           (atomic_load_explicit(&cap_types_minted, memory_order_acquire) &
+            (1u << obj_type)) != 0;
+}
+
 static int cap_alloc_new_locked(rtmux_cap_table_t *table,
                                 void *object,
                                 uint64_t context,
@@ -302,6 +318,11 @@ static int cap_alloc_new_locked(rtmux_cap_table_t *table,
 {
     uint32_t i = cap_slot_take(table, 1);
     uint64_t group;
+    unsigned bit = 1u << obj_type;
+
+    /* Marked even when the alloc then fails: a stray mark only costs walks. */
+    if (!(atomic_load_explicit(&cap_types_minted, memory_order_relaxed) & bit))
+        atomic_fetch_or_explicit(&cap_types_minted, bit, memory_order_release);
 
     if (!i || cap_next_group(table, &group) != EOK) {
         cap_last_denied(table, ENOSPC);

@@ -159,6 +159,15 @@ int rtmux_cap_alloc_typed(rtmux_cap_table_t *table,
                           uint32_t rights,
                           uint8_t obj_type,
                           rtmux_cap_t *out);
+
+/* Whether an alloc of a cap of obj_type has ever been made, in any table (one
+ * that then failed for want of a slot counts too). Delegation and transfer copy
+ * a cap's type, so while this is false no cap of the type exists anywhere: an
+ * object only such caps could name, read once no alloc can be making one over
+ * it, needs no revoke walk.
+ */
+bool rtmux_cap_type_minted(uint8_t obj_type);
+
 int rtmux_cap_get_or_alloc_context(rtmux_cap_table_t *table,
                                    void *object,
                                    uint64_t context,

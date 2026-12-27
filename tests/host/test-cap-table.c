@@ -916,6 +916,54 @@ static void test_typed_object_discrimination(void)
     assert(rtmux_cap_lookup_pin(&table, ep, RIGHTS_READ, &out) == ESTALE);
 }
 
+/* A type is marked minted by its first alloc and stays so; delegation and
+ * transfer copy the type, so they mark nothing. Thread reap skips its revoke
+ * walk while THREAD is unmarked. Runs first, before any other test allocs.
+ */
+static void test_type_minted_mark(void)
+{
+    rtmux_cap_slot_t mslots[8], dslots[4];
+    rtmux_cap_table_t mtable, dtable;
+    rtmux_cap_transfer_t xfer = {.rights = RIGHTS_READ, .flags = 0};
+    rtmux_cap_t proc, deleg, moved, bad, thr;
+    int obj = 0;
+
+    for (uint8_t t = 0; t <= RTMUX_CAP_TYPE_THREAD; t++)
+        assert(!rtmux_cap_type_minted(t));
+
+    rtmux_cap_table_init(&mtable, mslots, 8);
+    rtmux_cap_table_init(&dtable, dslots, 4);
+    assert(rtmux_cap_alloc_typed(&mtable, &obj, 0, RIGHTS_READ,
+                                 RTMUX_CAP_TYPE_PROCESS, &proc) == EOK);
+    assert(rtmux_cap_type_minted(RTMUX_CAP_TYPE_PROCESS));
+    assert(!rtmux_cap_type_minted(RTMUX_CAP_TYPE_ENDPOINT));
+
+    assert(rtmux_cap_delegate(&mtable, proc, RIGHTS_READ, &deleg) == EOK);
+    xfer.cap = proc;
+    assert(rtmux_cap_transfer_to(&mtable, &dtable, &xfer, &moved, 1) == EOK);
+    assert(!rtmux_cap_type_minted(RTMUX_CAP_TYPE_THREAD));
+
+    /* An out-of-range type marks nothing and reads unmarked. */
+    assert(rtmux_cap_alloc_typed(&mtable, &obj, 0, RIGHTS_READ,
+                                 (uint8_t) (RTMUX_CAP_TYPE_THREAD + 1),
+                                 &bad) == EINVAL);
+    assert(!rtmux_cap_type_minted((uint8_t) (RTMUX_CAP_TYPE_THREAD + 1)));
+    assert(!rtmux_cap_type_minted(RTMUX_CAP_TYPE_THREAD));
+
+    assert(rtmux_cap_alloc(&mtable, &obj, RIGHTS_READ, &bad) == EOK);
+    assert(rtmux_cap_type_minted(RTMUX_CAP_TYPE_ENDPOINT));
+    assert(rtmux_cap_alloc_typed(&mtable, &obj, 0, RIGHTS_READ,
+                                 RTMUX_CAP_TYPE_THREAD, &thr) == EOK);
+
+    /* Each mark adds to the others, and revoking every cap leaves them all. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint8_t t = 0; t <= RTMUX_CAP_TYPE_THREAD; t++)
+            assert(rtmux_cap_type_minted(t));
+        assert(rtmux_cap_revoke_object(&mtable, &obj) == EOK);
+        assert(rtmux_cap_revoke_object(&dtable, &obj) == EOK);
+    }
+}
+
 /* While a walk over many tables revokes an object's caps, no transfer may copy
  * one of them: not from a table the walk has still to reach into one it has
  * done. Caps over other objects move as ever.
@@ -965,6 +1013,7 @@ static void test_sweep_refuses_transfer(void)
 
 int main(void)
 {
+    test_type_minted_mark();
     test_generation_and_stale();
     test_wrap_retires_slot();
     test_bounds_and_rights();
