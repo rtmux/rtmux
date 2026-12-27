@@ -39,14 +39,15 @@ static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Guards every root_process[].session pointer, and so the life of a session
  * reached through a slot: a leaf lock, so that a reader may hold any other
  * lock, and nothing is taken under it. Each store goes through
- * root_session_swap, and the link a slot held on the session it replaced is
- * dropped only after the store, so a session read under this lock is alive
- * until it is released. The session's own fields are kept consistent by
- * pgrp_mutex and the terminal claim, not by this lock. Process queries cannot
- * take slot_lock instead: teardown holds it while it frees memory objects,
- * whose locks a query's caller may hold. Every process query takes it, so it
- * inherits priority (root_process_init, for roottask's slot) like pgrp_mutex: a
- * real-time client's query must not wait out a preempted lower-priority holder.
+ * root_session_swap, or root_process_clear for a released slot, and the link a
+ * slot held on the session it replaced is dropped only after the store, so a
+ * session read under this lock is alive until it is released. The session's own
+ * fields are kept consistent by pgrp_mutex and the terminal claim, not by this
+ * lock. Process queries cannot take slot_lock instead: teardown holds it while
+ * it frees memory objects, whose locks a query's caller may hold. Every process
+ * query takes it, so it inherits priority (root_process_init, for roottask's
+ * slot) like pgrp_mutex: a real-time client's query must not wait out a
+ * preempted lower-priority holder.
  */
 static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -108,20 +109,6 @@ bool root_proc_name_copy(pid_t pid, char *buf, size_t size)
     return named;
 }
 
-/* Zero a slot whose tag the caller has already cleared (proc_slot_tag, the one
- * way the tag changes), from parent_pid on: what lies before it is the tag and
- * the members that belong to the slot.
- */
-static void root_process_clear(root_process_t *tmp)
-{
-    size_t head = offsetof(root_process_t, parent_pid);
-
-    /* The clear writes the session pointer too, so under its lock. */
-    root_mutex_lock(&session_lock);
-    memset((char *) tmp + head, 0, sizeof(*tmp) - head);
-    pthread_mutex_unlock(&session_lock);
-}
-
 #ifdef CONFIG_DEBUG_INJECT
 static void root_process_query_stall_reach(pid_t pid);
 
@@ -153,19 +140,40 @@ session_t *root_session_swap(root_process_t *p, session_t *sep)
     return old;
 }
 
+/* Zero the slot of pid, whose tag the caller has already cleared
+ * (proc_slot_tag, the one way the tag changes), from parent_pid on: what lies
+ * before it is the tag and the members that belong to the slot. The session
+ * pointer is taken in the same hold of session_lock, so it goes only after the
+ * tag: a query that still finds the tag finds the owner's session with its
+ * group.
+ *
+ * Returns that session, whose link passes to the caller.
+ */
+static session_t *root_process_clear(root_process_t *tmp, pid_t pid)
+{
+    size_t head = offsetof(root_process_t, parent_pid);
+    session_t *sep;
+
+    session_lock_for(pid);
+    sep = tmp->session;
+    memset((char *) tmp + head, 0, sizeof(*tmp) - head);
+    pthread_mutex_unlock(&session_lock);
+    return sep;
+}
+
 /* Transfer the old generation's session reference to the caller while slot_lock
  * still protects the tag. Terminal release may send IPC and runs after the
  * caller unlocks.
  */
 static session_t *root_process_release(root_process_t *tmp)
 {
-    session_t *sep = root_session_swap(tmp, NULL);
+    pid_t pid = tmp->pid;
+
     root_proc_name_set(tmp, NULL);
-    proc_pgrp_reap(tmp->pid);
+    proc_pgrp_reap(pid);
     memcap_process_fini(tmp);
     proc_slot_tag(tmp, 0);
-    root_process_clear(tmp);
-    return sep;
+    return root_process_clear(tmp, pid);
 }
 
 /* Claim and initialize the root_process[] slot for a pid.
