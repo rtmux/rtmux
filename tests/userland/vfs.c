@@ -15183,10 +15183,29 @@ static void test_asctime_ctime_r(void)
 /* POSIX message queues (shm-backed): the queue-lifecycle slice — mq_open
  * create/exclusive/open, mq_close, mq_unlink, and the name/oflag edges.
  */
+/* mq_open, closing a descriptor it returns. Returns whether it failed with err.
+ */
+static bool mq_open_fails(const char *name, int oflag, const struct mq_attr *attr, int err)
+{
+    mqd_t mq = mq_open(name, oflag, 0600, attr);
+    int e = errno;
+
+    if (mq != (mqd_t) -1) {
+        (void) mq_close(mq);
+        return false;
+    }
+    return e == err;
+}
+
 static void test_mqueue_lifecycle(void)
 {
+    static const struct {
+        struct mq_attr attr;
+        const char *field;
+    } zero[] = {{{.mq_maxmsg = 0, .mq_msgsize = 64}, "mq_maxmsg"},
+                {{.mq_maxmsg = 8, .mq_msgsize = 0}, "mq_msgsize"}};
     const char *name = "/rtmux-mqtest";
-    struct mq_attr attr = {.mq_maxmsg = 8, .mq_msgsize = 64};
+    struct mq_attr attr = {.mq_maxmsg = 8, .mq_msgsize = 64}, got = {0};
     mqd_t mq, mq2;
 
     (void) mq_unlink(name); /* clear any stale queue */
@@ -15205,6 +15224,11 @@ static void test_mqueue_lifecycle(void)
     mq2 = mq_open(name, O_RDWR);
     check(mq2 != (mqd_t) -1, "mq_open(existing)", "opening an existing queue must succeed");
 
+    /* An existing queue ignores attr: a zero field does not refuse the open. */
+    check(!mq_open_fails(name, O_CREAT | O_RDWR, &zero[0].attr, EINVAL),
+          "mq_open(O_CREAT existing, attr mq_maxmsg 0) opens it",
+          "the attr of an existing queue was checked");
+
     check(mq_open("/rtmux-mq-absent", O_RDWR) == (mqd_t) -1 && errno == ENOENT,
           "mq_open(absent, no O_CREAT)", "expected ENOENT");
 
@@ -15212,6 +15236,28 @@ static void test_mqueue_lifecycle(void)
     check(mq_unlink(name) == 0, "mq_unlink", "expected 0");
     check(mq_open(name, O_RDWR) == (mqd_t) -1 && errno == ENOENT,
           "mq_open after unlink", "an unlinked queue is gone");
+
+    /* A supplied attr with a zero field fails EINVAL and leaves no queue; only
+     * a NULL attr takes the defaults (10 messages of 8192 bytes).
+     */
+    for (unsigned f = 0; f < sizeof zero / sizeof zero[0]; f++) {
+        char what[64];
+
+        snprintf(what, sizeof what, "mq_open(attr %s 0) fails EINVAL", zero[f].field);
+        check(mq_open_fails(name, O_CREAT | O_RDWR, &zero[f].attr, EINVAL), what,
+              "a zero field took the default");
+        snprintf(what, sizeof what, "mq_open(attr %s 0) leaves no queue", zero[f].field);
+        check(mq_open_fails(name, O_RDWR, NULL, ENOENT), what, "the refused queue exists");
+        (void) mq_unlink(name);
+    }
+    /* A typed null: NULL is a plain 0 here, and mq_open reads a pointer. */
+    mq = mq_open(name, O_CREAT | O_RDWR, 0600, (struct mq_attr *) NULL);
+    check(mq != (mqd_t) -1 && mq_getattr(mq, &got) == 0 && got.mq_maxmsg == 10 &&
+              got.mq_msgsize == 8192,
+          "mq_open(NULL attr) creates a 10 x 8192 queue", "NULL attr did not take the defaults");
+    if (mq != (mqd_t) -1)
+        (void) mq_close(mq);
+    (void) mq_unlink(name);
 }
 
 /* mq_send / mq_receive priority ordering, mq_getattr/mq_setattr, and the

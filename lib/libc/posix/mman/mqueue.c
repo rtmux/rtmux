@@ -269,9 +269,12 @@ static int mq_shm_name(const char *name, char *buf, size_t buflen)
 static int mq_init(int fd, const struct mq_attr *attr)
 {
     struct mq_shm *hdr;
-    long maxmsg = attr && attr->mq_maxmsg ? attr->mq_maxmsg : MQ_DEFAULT_MAXMSG;
-    long msgsize =
-        attr && attr->mq_msgsize ? attr->mq_msgsize : MQ_DEFAULT_MSGSIZE;
+
+    /* The defaults stand in only for a NULL attr: a supplied field that is not
+     * positive fails EINVAL, as POSIX has it.
+     */
+    long maxmsg = attr ? attr->mq_maxmsg : MQ_DEFAULT_MAXMSG;
+    long msgsize = attr ? attr->mq_msgsize : MQ_DEFAULT_MSGSIZE;
     size_t hdrmap = mq_align(sizeof(struct mq_shm));
     int rc;
 
