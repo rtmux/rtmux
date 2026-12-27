@@ -216,6 +216,15 @@ void rdecl object_unreserve(soul_t *soulp)
     kspinlock_unlock_irqrestore(&soul_slock, iflags);
 }
 
+/* n object_unreserve calls in one critical section. */
+void rdecl object_unreserve_n(soul_t *soulp, unsigned n)
+{
+    unsigned long iflags = kspinlock_lock_irqsave(&soul_slock);
+
+    soulp->reserved = soulp->reserved > n ? soulp->reserved - n : 0;
+    kspinlock_unlock_irqrestore(&soul_slock, iflags);
+}
+
 
 /* soul_slock held */
 static void limits_uncharge_locked(process_t *prp, soul_t *soulp)

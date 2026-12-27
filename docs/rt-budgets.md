@@ -6232,9 +6232,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32617
-p99-count: 32617
-budget-count: 32617
+max-count: 32615
+p99-count: 32615
+budget-count: 32615
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6553,7 +6553,7 @@ slots, whatever the armed count:
 | Disarm of the earliest timer | 909 | 921 | 921 | 921 |
 | The walk alone | 77 | 89 | 89 | 89 |
 | Arm into the middle | 1028 | 1064 | 1316 | 3278 |
-| Clock interrupt that fires a timer (lowest of 40, not gated) | 1671 | 1683 | 1683 | 1683 |
+| Clock interrupt that fires a timer (lowest of 40, not gated) | 1730 | 1742 | 1742 | 1742 |
 
 The walk no longer grows with the armed count: 77 instructions with 1 other
 armed and 89 from 16 to 1024, the difference being the slots that hold a timer,
@@ -6567,6 +6567,10 @@ on a local build and the CI runner's), because the probe's deadlines took their
 place in the wheel's period from the boot time; they are gated since the probe
 fixed that place. The insert is linear, because the wheel does not grow
 (`timer_insert` keeps its four slots and "accepts longer slot walks").
+The clock interrupt that fires a timer ends its fire batch under the wheel
+lock (`timer_batch_done`, a lock round trip with interrupts already off, for
+the reservations of timers freed while the batch was pending), which took that
+row from 1671 and 1683 to 1730 and 1742.
 
 The lock hold of the walk is its instruction count plus the few dozen of the
 disarm that surround it, all with interrupts off. QEMU's instruction clock does

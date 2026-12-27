@@ -78,7 +78,7 @@
     "stall-ready-link PID TID MS | stall-sched-set PID TID MS | "              \
     "stall-sched-set-free PID TID MS | "                                       \
     "stall-prio-settle PID TID MS | "                                          \
-    "stall-timer-fire PID TID MS | "                                           \
+    "stall-timer-fire PID TID MS | timer-fire-hold FROM TO | "                 \
     "poke PID TID ready|stop|unblock|intr | sched-stats | "                    \
     "steal-stats [CPUS] | "                                                    \
     "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "    \
@@ -4700,6 +4700,21 @@ static int applet_inject(int argc, char **argv)
         if (rc >= 0)
             printf("%s[%s]=%d\n", argv[1], argv[2], rc);
         return rc < 0 ? 255 : (rc > 200 ? 200 : rc);
+    } else if (argc == 4 && !strcmp(argv[1], "timer-fire-hold")) {
+        /* The last stall-timer-fire hold against time counter values FROM and
+         * TO: 0 it began by FROM and ended after TO, 4 it ended by TO, 5 it
+         * began after FROM, 3 none has ended since the arm, 1 refused.
+         */
+        uint64_t from, to;
+
+        if (inject_parse_u64(argv[2], &from) || inject_parse_u64(argv[3], &to))
+            return 2;
+        rc = inject_call(INJECT_OP_TIMER_FIRE_HOLD, from, to);
+        if (rc == -EAGAIN)
+            return 3;
+        if (rc < 0)
+            return 1;
+        return !(rc & 1) ? 5 : !(rc & 2) ? 4 : 0;
     } else if (argc == 2 && !strcmp(argv[1], "copier-hold-info")) {
         static const char *const how[INJECT_COPIER_HOLD_HOWS] = {
             "still on", "cancelled", "time up", "released"};

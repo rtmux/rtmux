@@ -68,7 +68,8 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_SOUL_GROW_CHECK ||
            op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_WAKE_CLAIM ||
            op == INJECT_OP_TAKE_RACE || op == INJECT_OP_SS_STATS ||
-           op == INJECT_OP_DEFER_EXIT || op == INJECT_OP_EXIT_STATUS;
+           op == INJECT_OP_DEFER_EXIT || op == INJECT_OP_EXIT_STATUS ||
+           op == INJECT_OP_TIMER_FIRE_HOLD;
 }
 
 atomic_ullong inject_spin_state;
@@ -435,6 +436,11 @@ static struct {
 } stall_site[STALL_SITES] = {
     [0 ... STALL_SITES - 1] = {.pid = -1},
 };
+
+/* The time counter as the last STALL_TIMER_FIRE hold since its arm began and as
+ * it ended; 0 until then (TIMER_FIRE_HOLD).
+ */
+static atomic_ullong timer_fire_hold_in, timer_fire_hold_out;
 
 /* Whether thp is the thread the tid-keyed site waits for. */
 static bool inject_tid_is(enum inject_site site, const thread_t *thp)
@@ -1133,6 +1139,10 @@ static void inject_arm_commit(enum inject_site site,
         atomic_store_explicit(tid_word, tid, memory_order_release);
     if (site == STALL_BLOCK_RELEASE)
         atomic_store_explicit(&block_release_cop, NULL, memory_order_relaxed);
+    if (site == STALL_TIMER_FIRE) {
+        atomic_store_explicit(&timer_fire_hold_in, 0, memory_order_relaxed);
+        atomic_store_explicit(&timer_fire_hold_out, 0, memory_order_relaxed);
+    }
     atomic_store_explicit(&stall_site[site].taken, false, memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].release, false,
                           memory_order_relaxed);
@@ -2884,6 +2894,7 @@ void inject_timer_fire_stall(thread_t *thp, const uint32_t *wait_seq)
     seq = wait_seq ? *wait_seq : thread_wake_seq(thp);
     atomic_fetch_or_explicit(&stall_harts, 1ULL << get_cpunum(),
                              memory_order_release);
+    atomic_store_explicit(&timer_fire_hold_in, r_time(), memory_order_relaxed);
     atomic_store_explicit(&stall_site[STALL_TIMER_FIRE].taken, true,
                           memory_order_release);
     inject_spin_begin();
@@ -2893,6 +2904,7 @@ void inject_timer_fire_stall(thread_t *thp, const uint32_t *wait_seq)
            (thread_wake_seq(thp) == seq ||
             __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_NANOSLEEP))
         ;
+    atomic_store_explicit(&timer_fire_hold_out, r_time(), memory_order_release);
     inject_spin_end();
     atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
                               memory_order_release);
@@ -3704,6 +3716,16 @@ void kext_debug_inject(void *data)
     case INJECT_OP_COPIER_HOLD_INFO:
         ret = inject_copier_hold_info();
         break;
+    case INJECT_OP_TIMER_FIRE_HOLD: {
+        uint64_t out =
+            atomic_load_explicit(&timer_fire_hold_out, memory_order_acquire);
+        uint64_t in =
+            atomic_load_explicit(&timer_fire_hold_in, memory_order_relaxed);
+
+        ret = !in || !out ? -EAGAIN
+                          : (int) (in <= arg0) | (int) (out > arg1) << 1;
+        break;
+    }
     case INJECT_OP_BLOCK_RELEASE_SENDER:
         ret = inject_block_release_sender(arg0, arg1);
         break;

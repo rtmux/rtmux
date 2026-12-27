@@ -846,6 +846,12 @@ enum {
  */
 #define INJECT_OP_STALL_PI_CYCLE_CONFIRM 266
 
+/* TIMER_FIRE_HOLD(from, to): the last STALL_TIMER_FIRE hold since its arm,
+ * against two time counter values: -EAGAIN until one has ended, else bit 0 set
+ * if it began at or before from and bit 1 if it ended after to.
+ */
+#define INJECT_OP_TIMER_FIRE_HOLD 267
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,

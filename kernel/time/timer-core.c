@@ -259,36 +259,41 @@ static struct timer_fire_defer timer_fire_deferred[CONFIG_PROCESSORS_MAX]
                                                   [TIMER_FIRE_DEFER_MAX];
 static unsigned timer_fire_deferred_n[CONFIG_PROCESSORS_MAX];
 
-/* Wait until no CPU has an undrained timer_fire_deferred[] batch.
+/* Reservations of destroyed timers owed back once the boot hart's pending batch
+ * has been delivered. Wheel lock.
  *
- * A reserved fire of a timer being destroyed can still sit in another hart's
- * buffer after timer_free's wheel-lock barrier. Releasing the timer's
- * notification-soul reservation before it drains would let non-RT allocation
- * and the pending reserved pop together starve a live source's reserved
- * delivery, so timer_free calls this before object_unreserve (the timer analog
- * of intrevent_flush). A destroyed timer is off the wheel and cannot be
- * re-recorded, so the wait is bounded by in-progress drains. Single-hart builds
- * drain within the same trap.
+ * A reserved fire of a destroyed timer can still sit in the batch after
+ * timer_free's wheel-lock barrier: the walk records fires under the lock and
+ * delivers them after it. Giving the reservation back before that delivery
+ * would let non-RT allocation and the pending reserved pop together starve a
+ * live source's reserved delivery (the timer analog of intrevent_flush). Every
+ * batch is the boot hart's: timer_expiry runs only there (the tick checks the
+ * hart, and kernel_exit calls clock_catch_up only where clock_catch_up_due
+ * names the boot hart), with interrupts off and not nested, so one pending
+ * batch at most. timer_free reads its count under the wheel lock: 0 means no
+ * fire of the timer is recorded or undelivered, so the reservation goes back at
+ * once; otherwise the reservation is added here, and the end of the batch
+ * (timer_batch_done) clears the count and takes what is owed in one critical
+ * section, and gives it back after the unlock. A batch begun later holds no
+ * fire of the destroyed timer, which is off the wheel, and its count cannot be
+ * read before its walk ends, since the walk holds the lock.
  */
-static void timer_fire_deferred_flush(void)
-{
-#if CONFIG_PROCESSORS_MAX > 1
-    for (;;) {
-        uint64_t online = cpu_online_snapshot();
-        bool pending = false;
-        unsigned i;
+static unsigned timer_unreserve_owed;
 
-        MEM_BARRIER_RW();
-        for (i = 0; i < num_processors; i++) {
-            if (cpu_in_mask(online, i) && timer_fire_deferred_n[i]) {
-                pending = true;
-                break;
-            }
-        }
-        if (!pending)
-            break;
-    }
-#endif
+/* The end of the batch on the boot hart, cpu, its fires delivered: clear the
+ * count and give back what timer_free left owed. Out of line, so the expiry
+ * carries only the call.
+ */
+static __attribute__((noinline)) void timer_batch_done(unsigned cpu)
+{
+    unsigned long sie = kspinlock_lock_irqsave(&timer_wheel_slock);
+    unsigned owed = timer_unreserve_owed;
+
+    timer_fire_deferred_n[cpu] = 0;
+    timer_unreserve_owed = 0;
+    kspinlock_unlock_irqrestore(&timer_wheel_slock, sie);
+    if (owed != 0)
+        object_unreserve_n(&notification_souls, owed);
 }
 
 /* Per-CPU deferred timeout fire. timer_activate(..., defer=1) captures a
@@ -539,7 +544,6 @@ void rdecl timer_expiry(systime_t *qtp)
     struct timer_queue *queue;
     struct timer_queue **owner;
 
-    timer_fire_deferred_n[get_cpunum()] = 0;
     ktimer_t *tip;
     ktimer_t *first;
     unsigned nfires;
@@ -553,7 +557,8 @@ void rdecl timer_expiry(systime_t *qtp)
 
     /* timer_expiry runs in the clock trap with SIE off. The irqsave pair keeps
      * it off across the unlock: a nested clock IRQ re-entering timer_expiry
-     * would wipe this frame's timer_fire_deferred_n[] before the drain.
+     * would record a batch on top of this frame's before the drain. The batch
+     * count is 0 here: the previous expiry's timer_batch_done cleared it.
      */
     unsigned long sie = kspinlock_lock_irqsave(&timer_wheel_slock);
     owner = &queue_head;
@@ -646,7 +651,8 @@ capped_out:
                                     f->wait_bound ? &f->wait_seq : NULL);
             timer_fire_deliver(f);
         }
-        timer_fire_deferred_n[cpu] = 0;
+        if (n != 0)
+            timer_batch_done(cpu);
     }
 
     if (!timer_ops_delayed && (queue_dead)) {
@@ -1056,7 +1062,13 @@ void rdecl timer_free(process_t *prp, ktimer_t *tip)
      * the lock across the walk), and a new one cannot see this deactivated
      * timer. Its post-unlock drain holds fires by value, never tip.
      */
+    bool owed = false;
+
     WHEEL_LOCK();
+    if (tip->nresv && timer_fire_deferred_n[boot_cpunum] != 0) {
+        timer_unreserve_owed++; /* the batch's end gives it back */
+        owed = true;
+    }
     WHEEL_UNLOCK();
 
     CRASHCHECK(tip->queue);
@@ -1069,13 +1081,11 @@ void rdecl timer_free(process_t *prp, ktimer_t *tip)
                    (void *) tip, (unsigned) tip->lock.owner_hart);
 #endif
 
-    /* Release the create-time reservation only after this timer's deferred
-     * fires drain (see timer_fire_deferred_flush).
+    /* The create-time reservation goes back now, unless a batch was pending
+     * (timer_unreserve_owed).
      */
-    if (tip->nresv) {
-        timer_fire_deferred_flush();
+    if (tip->nresv && !owed)
         object_unreserve(&notification_souls);
-    }
     object_free(prp, &timer_souls, tip);
 }
 
