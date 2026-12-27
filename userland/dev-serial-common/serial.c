@@ -36,39 +36,32 @@
 #include <devctl/common.h>
 #include <devctl/tty.h>
 #include <sys/ioserv-devctl.h>
+#include <sys/byte-fifo.h>
 #include "serial.h"
 
 /* Notification code used by the IST to notify the dispatch thread. */
 #define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
 
 #define RTMUX_SERIAL_RXBUF_SIZE 256
+_Static_assert(BYTE_FIFO_SIZE_OK(RTMUX_SERIAL_RXBUF_SIZE),
+               "the raw RX ring size must be a power of two");
 
 /* The raw RX ring: the IST writes bytes with rxbuf_put(); the dispatch thread
  * consumes them through rxbuf_get() before the line discipline cooks them.
  */
 static uint8_t rxbuf[RTMUX_SERIAL_RXBUF_SIZE];
-static volatile unsigned rx_head;
-static volatile unsigned rx_tail;
+static struct byte_fifo rx_fifo = BYTE_FIFO_INIT(rxbuf);
 
 static int rxbuf_get(void)
 {
     uint8_t c;
 
-    if (rx_head == rx_tail)
-        return -1;
-    c = rxbuf[rx_tail % RTMUX_SERIAL_RXBUF_SIZE];
-    rx_tail++;
-    return c;
+    return byte_fifo_get(&rx_fifo, &c, 1) ? c : -1;
 }
 
 void rxbuf_put(uint8_t c)
 {
-    unsigned next = rx_head + 1;
-
-    if ((next - rx_tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
-        rxbuf[rx_head % RTMUX_SERIAL_RXBUF_SIZE] = c;
-        rx_head = next;
-    }
+    (void) byte_fifo_put(&rx_fifo, &c, 1);
 }
 
 static const char *serial_name; /* the driver's, for its messages */

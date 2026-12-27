@@ -121,6 +121,10 @@ tty-ldisc-test_DEPS = ../../internal/include/sys/ioserv-ldisc.h ../../include/te
 tty-ldisc-test_FLAGS = -I../../include -I../../internal/include $(HOST_CFLAGS) \
                        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 
+HOST_TESTS += byte-fifo-test
+byte-fifo-test_DEPS = ../../internal/include/sys/byte-fifo.h
+byte-fifo-test_FLAGS = $(HOST_CFLAGS) -std=c11
+
 HOST_TESTS += spawn-search-test
 spawn-search-test_DEPS = ../../lib/libc/spawn/posix-spawnp.c ../../internal/include/exec-path.h \
                          ../../lib/libc/internal/exec-path-default.h
