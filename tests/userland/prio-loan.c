@@ -20,9 +20,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
+#include <devctl/proc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -35,6 +39,7 @@
 #include <sys/states.h>
 #include <sys/syspage.h>
 
+#include "test-util.h"
 #include "test.h"
 
 #define OBSERVER_PRIO 62
@@ -2286,6 +2291,403 @@ static void test_pending_loan_after_refused_receive(void)
     chan_close(-1, coid);
 }
 
+/* A named semaphore's post that wakes a waiter answers two clients from one
+ * roottask worker. The worker runs on the poster's loan until it answers the
+ * poster, then on its own base, RTMUX_PRIO_SERVER for a worker of the pool's
+ * initial set, below SG_PRIO. In each case the waiter's one blocking read
+ * (sem_wait sends no trywait first) is queued in the service before the post,
+ * and time serves only as a watchdog.
+ *
+ * Unstranded: the poster spins once its post returns, sharing hart 0 with the
+ * waiter, the other harts held at SG_PRIO by spinners until the poster is done
+ * so that nothing below runs there either. The waiter's request must be
+ * answered (the waiter leaves STATE_REPLY) while the poster still spins, for a
+ * waiter at the poster's priority and one below it; the poster spins until the
+ * observer has seen that. Whether the waiter then runs is a matter of the two
+ * priorities.
+ *
+ * Order: on one hart, at equal SCHED_FIFO priority, sem_post must return to the
+ * poster before the waiter wakes, as a running FIFO thread keeps its hart when
+ * it makes an equal one ready.
+ */
+#define SG_PRIO 20
+#define SG_WATCHDOG_MS 10000 /* the poster's longest spin, above any host stall */
+
+static struct sem_gap {
+    sem_t *sem;
+    atomic_int stop, observed, poster_done, waiter_done, released, seq;
+    int wait_rc, post_rc, post_seq, wake_seq;
+} sg;
+
+/* A thread whose semaphore call never returned: left detached, it still touches
+ * sg once its call returns, so no later case reuses sg.
+ */
+static bool sg_abandoned;
+
+static void *sg_spinner(void *raw)
+{
+    uint64_t end = test_mono_ns() + 2 * SG_WATCHDOG_MS * 1000000ULL;
+
+    (void) raw;
+    while (!atomic_load_explicit(&sg.stop, memory_order_acquire) &&
+           !atomic_load_explicit(&sg.poster_done, memory_order_acquire) &&
+           test_mono_ns() < end)
+        ;
+    return NULL;
+}
+
+static void *sg_waiter(void *raw)
+{
+    (void) raw;
+    sg.wait_rc = sem_wait(sg.sem) == 0 ? 0 : errno;
+    sg.wake_seq = atomic_fetch_add_explicit(&sg.seq, 1, memory_order_acq_rel) + 1;
+    set_flag(&sg.waiter_done);
+    return NULL;
+}
+
+/* Post; with raw set, then spin without blocking until the observer has seen
+ * the waiter answered, the case stops, or SG_WATCHDOG_MS passes.
+ */
+static void *sg_poster(void *raw)
+{
+    uint64_t end;
+
+    sg.post_rc = sem_post(sg.sem) == 0 ? 0 : errno;
+    sg.post_seq = atomic_fetch_add_explicit(&sg.seq, 1, memory_order_acq_rel) + 1;
+    end = test_mono_ns() + SG_WATCHDOG_MS * 1000000ULL;
+    while (raw && !atomic_load_explicit(&sg.stop, memory_order_acquire) &&
+           !atomic_load_explicit(&sg.observed, memory_order_acquire) &&
+           test_mono_ns() < end)
+        ;
+    set_flag(&sg.poster_done);
+    return NULL;
+}
+
+/* The post that releases a waiter the case left blocked. */
+static void *sg_release(void *raw)
+{
+    (void) raw;
+    (void) sem_post(sg.sem);
+    set_flag(&sg.released);
+    return NULL;
+}
+
+static bool sg_open(const char *name, const char *what)
+{
+    if (sg_abandoned) {
+        test_fail(what, "an earlier case left a semaphore call unanswered");
+        return false;
+    }
+    memset(&sg, 0, sizeof sg);
+    sg.wait_rc = sg.post_rc = -1;
+    (void) sem_unlink(name);
+    sg.sem = sem_open(name, O_CREAT | O_EXCL, 0600, 0);
+    if (sg.sem == SEM_FAILED) {
+        test_fail(what, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+/* Join t once it has set done, waiting POLL_MS at most; otherwise leave it
+ * detached, as nothing can end the call it is blocked in.
+ */
+static bool sg_join(pthread_t t, atomic_int *done)
+{
+    if (wait_flag(done)) {
+        (void) pthread_join(t, NULL);
+        return true;
+    }
+    (void) pthread_detach(t);
+    sg_abandoned = true;
+    return false;
+}
+
+/* Stop the case and reap its poster and waiter, naming any that does not
+ * return. A waiter still blocked is released by one more post, made from a
+ * helper thread so that a post that is never answered cannot hold the observer.
+ *
+ * Returns whether every thread was joined, after which, and only after which,
+ * sg's results may be read.
+ */
+static bool sg_reap(pthread_t *waiter, pthread_t *poster, const char *what)
+{
+    bool ok = true;
+    pthread_t rel;
+
+    set_flag(&sg.stop);
+    if (poster && !sg_join(*poster, &sg.poster_done)) {
+        test_fail(what, "sem_post never returned to the poster");
+        ok = false;
+    }
+    if (waiter) {
+        if (!atomic_load_explicit(&sg.waiter_done, memory_order_acquire)) {
+            if (pthread_create(&rel, NULL, sg_release, NULL) != 0) {
+                test_fail(what, "cannot start the releasing post");
+                ok = false;
+            } else if (!sg_join(rel, &sg.released)) {
+                test_fail(what, "the releasing sem_post never returned");
+                ok = false;
+            }
+        }
+        if (!sg_join(*waiter, &sg.waiter_done)) {
+            test_fail(what, "the waiter never returned");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static void sg_close(const char *name)
+{
+    if (!sg_abandoned)
+        (void) sem_close(sg.sem);
+    (void) sem_unlink(name);
+}
+
+#define SG_TIDS 1024 /* roottask thread ids the readiness check tracks */
+
+/* Scan roottask's threads, marking in busy each that is busy (ready, running or
+ * on a mutex) at prio or above but below OBSERVER_PRIO, at or above which run
+ * the workers serving this observer's lookups.
+ *
+ * Returns the number of busy threads not marked in ignore, naming the first in
+ * why, or -1 on a lookup error.
+ */
+static int sg_root_scan(int fd, int prio, bool *busy, const bool *ignore, char *why,
+                        size_t len)
+{
+    procfs_status st;
+    int n = 0;
+
+    for (int tid = 1;; tid = st.tid + 1) {
+        int rc;
+
+        st = (procfs_status) {.tid = tid};
+        rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
+        if (rc == ESRCH)
+            return n;
+        if (rc != EOK || st.tid < tid || st.tid >= SG_TIDS) {
+            snprintf(why, len, "roottask thread lookup failed (%d, tid %d)", rc, st.tid);
+            return -1;
+        }
+        busy[st.tid] = (st.state == STATE_READY || st.state == STATE_RUNNING ||
+                        st.state == STATE_MUTEX) &&
+                       st.priority >= prio && st.priority < OBSERVER_PRIO;
+        if (busy[st.tid] && !(ignore && ignore[st.tid]) && n++ == 0)
+            snprintf(why, len, "roottask tid %d state %d at %d (base %d)", st.tid,
+                     st.state, st.priority, st.real_priority);
+    }
+}
+
+/* Snapshot of the roottask threads already busy at the waiter's priority before
+ * it sends, which sg_waiter_queued then ignores.
+ */
+static bool sg_root_before[SG_TIDS];
+
+static bool sg_snapshot(int wprio, const char *what)
+{
+    char why[80] = "cannot open roottask in /proc";
+    int fd = test_proc_open(ROOTTASK_PID), n = -1;
+
+    memset(sg_root_before, 0, sizeof sg_root_before);
+    if (fd >= 0) {
+        n = sg_root_scan(fd, wprio, sg_root_before, NULL, why, sizeof why);
+        (void) close(fd);
+    }
+    if (n < 0) {
+        char detail[112];
+
+        snprintf(detail, sizeof detail, "fixture: %s", why);
+        test_fail(what, detail);
+        return false;
+    }
+    return true;
+}
+
+/* Wait until the waiter's read is queued in the semaphore service. The kernel
+ * shows the waiter in STATE_REPLY once a roottask worker has received the read,
+ * and that worker, idle in receive at the snapshot, runs at the waiter's
+ * priority or above until it has queued the read and gone back to wait for the
+ * next request: so once the waiter is in STATE_REPLY, no roottask thread busy
+ * at that priority but idle at the snapshot means it is queued. A worker based
+ * at OBSERVER_PRIO or above is not seen, and if one received the read the post
+ * may find it not yet queued.
+ */
+static bool sg_waiter_queued(pthread_t waiter, int wprio, const char *what)
+{
+    static bool now[SG_TIDS];
+    char why[80] = "the waiter did not block";
+    bool queued = false;
+    int fd;
+
+    if (test_thread_blocked(waiter, STATE_REPLY)) {
+        snprintf(why, sizeof why, "cannot open roottask in /proc");
+        if ((fd = test_proc_open(ROOTTASK_PID)) >= 0) {
+            for (int i = 0; i < POLL_MS && !queued; i++) {
+                int busy = sg_root_scan(fd, wprio, now, sg_root_before, why, sizeof why);
+
+                if (busy < 0)
+                    break;
+                if (busy == 0)
+                    queued = true;
+                else
+                    sleep_ms(1);
+            }
+            (void) close(fd);
+        }
+    }
+    if (!queued) {
+        char detail[112];
+
+        snprintf(detail, sizeof detail, "fixture: the waiter's read was not seen queued: %s",
+                 why);
+        test_fail(what, detail);
+    }
+    return queued;
+}
+
+/* Watch the waiter while the poster spins: 1 when its request was answered (it
+ * left STATE_REPLY) before the poster stopped, after which the poster is told
+ * to stop; 0 when the poster stopped first or never posted in time; -1 on a
+ * lookup error. The waiter's state is read before the poster's flag, so an
+ * answer seen with the poster not yet done came while it spun.
+ */
+static int sg_watch(pthread_t waiter)
+{
+    uint64_t end = test_mono_ns() + (SG_WATCHDOG_MS + POLL_MS) * 1000000ULL;
+    int fd = test_proc_open(getpid()), seen = 0;
+
+    if (fd < 0)
+        return -1;
+    while (test_mono_ns() < end) {
+        bool done = atomic_load_explicit(&sg.waiter_done, memory_order_acquire);
+        int state = done ? -1 : test_tid_state(fd, (int) waiter);
+
+        if (!done && state == -1) {
+            if (!atomic_load_explicit(&sg.waiter_done, memory_order_acquire)) {
+                seen = -1;
+                break;
+            }
+            done = true;
+        }
+        if (atomic_load_explicit(&sg.poster_done, memory_order_acquire))
+            break;
+        if (done || state != STATE_REPLY) {
+            set_flag(&sg.observed);
+            seen = 1;
+            break;
+        }
+        sleep_ms(1);
+    }
+    (void) close(fd);
+    return seen;
+}
+
+static void test_sem_post_unstranded(int wprio, const char *name)
+{
+    static const char sem_name[] = "/prio-loan-sem-gap";
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    pthread_t spinner[31], waiter, poster;
+    int nspin = 0, seen = 0;
+    bool have_waiter = false, have_poster = false;
+    char detail[96];
+
+    if (harts < 1 || harts > 32) {
+        test_skip(name, "unexpected hart count");
+        return;
+    }
+    if (!sg_open(sem_name, name))
+        return;
+    if (!sg_snapshot(wprio, name))
+        goto out;
+    if (test_pin_mask(1U) == -1 ||
+        !condloan_create(&waiter, wprio, sg_waiter, NULL)) {
+        test_fail(name, "fixture: waiter");
+        goto out;
+    }
+    have_waiter = true;
+    if (!sg_waiter_queued(waiter, wprio, name)) {
+        goto out;
+    }
+    for (long h = 1; h < harts; h++) {
+        if (test_pin_mask(1U << h) == -1 ||
+            !condloan_create(&spinner[nspin], SG_PRIO, sg_spinner, NULL)) {
+            test_fail(name, "fixture: spinner");
+            goto out;
+        }
+        nspin++;
+    }
+    if (test_pin_mask(1U) == -1 ||
+        !condloan_create(&poster, SG_PRIO, sg_poster, &sg)) {
+        test_fail(name, "fixture: poster");
+        goto out;
+    }
+    have_poster = true;
+    seen = sg_watch(waiter);
+    have_waiter = have_poster = false;
+    if (!sg_reap(&waiter, &poster, name))
+        goto out;
+    if (seen < 0) {
+        test_fail(name, "the waiter's state could not be read");
+        goto out;
+    }
+    snprintf(detail, sizeof detail,
+             "post rc %d, wait rc %d, answered while the poster spun %d",
+             sg.post_rc, sg.wait_rc, seen);
+    check(sg.post_rc == 0 && sg.wait_rc == 0 && seen == 1, name, detail);
+out:
+    if (have_waiter || have_poster)
+        (void) sg_reap(have_waiter ? &waiter : NULL,
+                       have_poster ? &poster : NULL, name);
+    set_flag(&sg.stop);
+    for (int i = 0; i < nspin; i++)
+        (void) pthread_join(spinner[i], NULL);
+    (void) test_pin_mask(~0U);
+    sg_close(sem_name);
+}
+
+static void test_sem_post_keeps_poster_first(void)
+{
+    static const char name[] = "prio loan: at equal FIFO priority on one hart, sem_post "
+                               "returns before the waiter wakes";
+    static const char sem_name[] = "/prio-loan-sem-order";
+    pthread_t waiter, poster;
+    bool have_waiter = false, have_poster = false;
+    char detail[96];
+
+    if (!sg_open(sem_name, name))
+        return;
+    if (!sg_snapshot(SG_PRIO, name))
+        goto out;
+    if (test_pin_mask(1U) == -1 ||
+        !condloan_create(&waiter, SG_PRIO, sg_waiter, NULL)) {
+        test_fail(name, "fixture: waiter");
+        goto out;
+    }
+    have_waiter = true;
+    if (!sg_waiter_queued(waiter, SG_PRIO, name)) {
+        goto out;
+    }
+    if (!condloan_create(&poster, SG_PRIO, sg_poster, NULL)) {
+        test_fail(name, "fixture: poster");
+        goto out;
+    }
+    have_waiter = false;
+    if (!sg_reap(&waiter, &poster, name))
+        goto out;
+    snprintf(detail, sizeof detail, "post rc %d (step %d), wait rc %d (step %d)", sg.post_rc,
+             sg.post_seq, sg.wait_rc, sg.wake_seq);
+    check(sg.post_rc == 0 && sg.wait_rc == 0 && sg.post_seq == 1 && sg.wake_seq == 2, name,
+          detail);
+out:
+    if (have_waiter || have_poster)
+        (void) sg_reap(have_waiter ? &waiter : NULL,
+                       have_poster ? &poster : NULL, name);
+    (void) test_pin_mask(~0U);
+    sg_close(sem_name);
+}
+
 void test_prio_loan(void)
 {
     struct sched_param saved;
@@ -2312,6 +2714,11 @@ void test_prio_loan(void)
     test_create_starts_at_creator_prio(CS_EXPLICIT);
     test_create_starts_at_creator_prio(CS_LOAN);
     test_create_starts_at_creator_prio(CS_ABOVE);
+    test_sem_post_unstranded(SG_PRIO, "prio loan: a semaphore post answers an "
+                                      "equal-priority waiter while the poster spins");
+    test_sem_post_unstranded(SG_PRIO - 1, "prio loan: a semaphore post answers a "
+                                          "lower-priority waiter while the poster spins");
+    test_sem_post_keeps_poster_first();
     (void) __sched_set(0, 0, policy, &saved);
 }
 
