@@ -298,6 +298,12 @@ struct _notification {
 #define RTMUX_TCTL_PTE_SPAN 16
 /* Root-only. Arm or read the calling address space's range probe. */
 #define RTMUX_TCTL_PTE_RANGE 17
+/* data = struct _shootdown_span_stats *. Root only. Snapshot, per hart that
+ * sent them, how long its remote TLB shootdowns waited, zeroing the figures
+ * when reset is nonzero. ENOTSUP on a kernel built without
+ * CONFIG_INSTRUMENTATION.
+ */
+#define RTMUX_TCTL_SHOOTDOWN_SPAN 18
 #define RTMUX_TCTL_RESERVED 0x80000000
 
 /* What a peer hart was doing when an RCU grace-period wait found it busy
@@ -448,6 +454,24 @@ struct _pte_range_stats {
     uint64_t reserve_holds, reserve_max_ns, reserve_max_len;
     uint64_t longest_len;
     uint64_t arm_tick; /* set by arm: calls that began at or before it are ignored */
+};
+
+/* RTMUX_TCTL_SHOOTDOWN_SPAN: for each hart below harts (at most
+ * _SHOOTDOWN_SPAN_HARTS), calls counts the shootdowns it sent to at least one
+ * other hart; ack_max_ns is the longest wait, from the end of the first round
+ * of IPIs to the last acknowledgement, re-sent IPIs included, as elapsed time
+ * seen by the sender (its own interrupts and scheduling count); hold_max_ns is
+ * the longest interrupts-off as_slock span of a page-table call whose shootdown
+ * followed it, timed as RTMUX_TCTL_PTE_SPAN says, from before the lock (its
+ * spin included) to just before the unlock.
+ */
+#define _SHOOTDOWN_SPAN_HARTS 16
+struct _shootdown_span_stats {
+    uint32_t reset;
+    uint32_t harts;
+    uint64_t calls[_SHOOTDOWN_SPAN_HARTS];
+    uint64_t hold_max_ns[_SHOOTDOWN_SPAN_HARTS];
+    uint64_t ack_max_ns[_SHOOTDOWN_SPAN_HARTS];
 };
 
 /* Limit on the maximum number of characters for a thread name */

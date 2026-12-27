@@ -5623,6 +5623,64 @@ rollback-threshold: any load with more remote shootdowns than half its windows, 
 The same counts on hardware (FU740) are not measured yet, nor the time a
 spawn saves there; both are open.
 
+### TLB shootdown waits
+
+A remote shootdown costs its sender two waits: the interrupts-off `as_slock`
+span of the page-table call before it, timed as `RTMUX_TCTL_PTE_SPAN` times it
+(from before the lock, so the spin for the lock is included, to just before the
+unlock), and, with the lock dropped, the wait from the end of its first round
+of IPIs to the last acknowledgement, the IPIs re-sent every 1024 spins included.
+The wait is elapsed time as the sender sees it: its own interrupts taken in
+the wait, and any time its vCPU spends descheduled, count, so a figure bounds
+the targets' answer from above and does not attribute the delay to them.
+An instrumented kernel keeps the longest of each per sending hart
+(`RTMUX_TCTL_SHOOTDOWN_SPAN`), and `rt-check-instr` prints them since boot from
+`/bin/pte-span` as `tlb-shootdown:` lines, one per hart; the mode fails without
+them. The span is counted only for calls through `ksys_manipulate` that sent a
+remote shootdown; the wait for every remote shootdown, page-table call or not.
+
+Five four-hart runs of `rt-check-instr` (QEMU 8.2.2 virt, TCG, 1280 MiB) on a
+64-core host loaded by other QEMU guests and builds (load average about 50).
+Run 1 ran `CPUS=4 RTMUX_TIMEOUT_SCALE=3 scripts/qemu-regress.sh --mode
+rt-check-instr --keep-logs`, without `--timeout`: it ran out of its 540 s in
+mem-pressure after the figures were printed. Runs 2 to 5 ran with `--timeout
+900` added. Runs 2 and 3
+each failed one latency probe unrelated to shootdowns (teardown-span's gate
+revoke ratio, then ipc-roundtrip's iov steps), which pass and fail from run to
+run on that host; runs 4 and 5 passed. Runs 1 to 4 sampled the span's end a few
+instructions later, after the range probe's note; run 5 samples it where
+`RTMUX_TCTL_PTE_SPAN` does.
+
+| Run | Hart | Shootdowns | Longest `as_slock` span | Longest acknowledgement wait |
+| --- | --- | --- | --- | --- |
+| 1 | 0 | 433 | 25.8 us | 6.06 ms |
+| 1 | 1 | 422 | 31.6 us | 38.90 ms |
+| 1 | 2 | 195 | 36.8 us | 12.44 ms |
+| 1 | 3 | 160 | 49.2 us | 10.06 ms |
+| 2 | 0 | 469 | 22.4 us | 1.95 ms |
+| 2 | 1 | 364 | 24.7 us | 5.34 ms |
+| 2 | 2 | 175 | 24.2 us | 2.11 ms |
+| 2 | 3 | 197 | 33.1 us | 2.10 ms |
+| 3 | 0 | 461 | 36.9 us | 3.07 ms |
+| 3 | 1 | 406 | 110.0 us | 3.74 ms |
+| 3 | 2 | 144 | 56.2 us | 42.12 ms |
+| 3 | 3 | 197 | 25.9 us | 1.07 ms |
+| 4 | 0 | 467 | 12.4 us | 2.59 ms |
+| 4 | 1 | 381 | 32.2 us | 1.03 ms |
+| 4 | 2 | 163 | 16.4 us | 2.54 ms |
+| 4 | 3 | 210 | 68.2 us | 0.16 ms |
+| 5 | 0 | 421 | 19.9 us | 1.70 ms |
+| 5 | 1 | 406 | 32.3 us | 2.05 ms |
+| 5 | 2 | 190 | 22.1 us | 3.12 ms |
+| 5 | 3 | 207 | 39.8 us | 1.54 ms |
+
+The span stays within about a tenth of a millisecond. The acknowledgement wait
+is, on a loaded TCG host, mostly a matter of whether the targets' vCPU threads
+run, though the sender's own can count too: the first run's longest
+interrupts-off spans were 6.9 to 14.1 ms per hart. These are loaded-host TCG
+figures from five boots and no budget is asserted on them; a board's figures
+are open.
+
 ### Image text per process
 
 Every process running `/bin/syscall_testing` runs three images: the

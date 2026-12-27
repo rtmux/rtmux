@@ -3270,6 +3270,23 @@ report_pte_span()
         --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
         --kernel-git-sha "$git_sha" >"${log}.pte-span.rt-budget.md" || return 1
     echo "  $summary"
+    report_shootdown_wait "$log"
+}
+
+# report_shootdown_wait LOG: pte-span's per-hart longest TLB shootdown waits
+# (the as_slock hold before one, and the wait for its acknowledgements), one
+# line for each of the CPUS harts.
+report_shootdown_wait()
+{
+    local log="$1" lines n
+
+    lines=$(tr -d '\r' <"$log" | grep -a '^tlb-shootdown: hart=' | tail -n "${CPUS:-1}")
+    n=$(printf '%s' "$lines" | grep -c '^tlb-shootdown: hart=' || true)
+    if [ "$n" -ne "${CPUS:-1}" ]; then
+        echo "  FAIL     ${MODE}: want ${CPUS:-1} tlb-shootdown lines, got $n"
+        return 1
+    fi
+    printf '%s\n' "$lines" | sed 's/^/  /'
 }
 
 # check_hartwatch_reports LOG: neighbour-watchdog verdict. hart-watchdog needs

@@ -72,6 +72,25 @@ _Atomic uint64_t tlb_remote_shootdowns;
 /* kstat tlb.remote_extra_targets: harts beyond the first of each. */
 _Atomic uint64_t tlb_remote_extra_targets;
 
+#if defined(CONFIG_INSTRUMENTATION)
+/* Per sending hart, for RTMUX_TCTL_SHOOTDOWN_SPAN: the remote shootdowns it
+ * sent, and the longest wait it saw out for their answers, in time-CSR ticks.
+ */
+uint64_t tlb_ack_calls[PROCESSORS_MAX], tlb_ack_max[PROCESSORS_MAX];
+#endif
+
+#if defined(CONFIG_INSTRUMENTATION) && CONFIG_PROCESSORS_MAX > 1
+static void tlb_ack_note(unsigned self, uint64_t ticks)
+{
+    uint64_t cur = __atomic_load_n(&tlb_ack_max[self], __ATOMIC_RELAXED);
+
+    while (ticks > cur &&
+           !__atomic_compare_exchange_n(&tlb_ack_max[self], &cur, ticks, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+#endif
+
 /* Flush this hart's TLB and the other online harts' (all, or those on process
  * only or address space only_adp), wait, and return how many were sent it. With
  * deadline (r_time) not 0 the wait ends there, with *late set: the harts not
@@ -150,7 +169,13 @@ static unsigned tlb_flush_harts(const process_t *only,
                                   memory_order_relaxed);
         atomic_fetch_add_explicit(&tlb_remote_extra_targets, sent - 1,
                                   memory_order_relaxed);
+#if defined(CONFIG_INSTRUMENTATION)
+        __atomic_fetch_add(&tlb_ack_calls[self], 1, __ATOMIC_RELAXED);
+#endif
     }
+#if defined(CONFIG_INSTRUMENTATION)
+    uint64_t sent_at = r_time();
+#endif
 
     for (int hi = 0; hi < num_processors; hi++) {
         unsigned cpu = (unsigned) hi;
@@ -175,6 +200,10 @@ static unsigned tlb_flush_harts(const process_t *only,
             }
         }
     }
+#if defined(CONFIG_INSTRUMENTATION)
+    if (sent)
+        tlb_ack_note(self, r_time() - sent_at);
+#endif
 #endif
     (void) only;
     (void) only_adp;

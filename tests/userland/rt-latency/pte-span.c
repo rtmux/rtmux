@@ -290,6 +290,26 @@ done:
     return 0;
 }
 
+/* The longest remote TLB shootdown wait of each hart since boot, as its two
+ * parts: the as_slock hold before it and the wait for the acknowledgements.
+ */
+static int shootdown_report(void)
+{
+    struct _shootdown_span_stats sd = {.reset = 0};
+
+    if (thread_ctl(RTMUX_TCTL_SHOOTDOWN_SPAN, &sd) == -1) {
+        perror("tlb-shootdown: FAIL snapshot");
+        return 1;
+    }
+    for (unsigned c = 0; c < sd.harts; c++)
+        printf("tlb-shootdown: hart=%u calls=%llu hold_max_ns=%llu "
+               "ack_max_ns=%llu\n",
+               c, (unsigned long long) sd.calls[c],
+               (unsigned long long) sd.hold_max_ns[c],
+               (unsigned long long) sd.ack_max_ns[c]);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     int rounds = argc > 1 ? atoi(argv[1]) : DEFAULT_ROUNDS;
@@ -355,6 +375,8 @@ int main(int argc, char *argv[])
         (unsigned long long) system.max_len, (unsigned long long) system.max_ns,
         (unsigned long long) system.op_count[_PTE_SPAN_PREALLOC],
         (unsigned long long) system.op_max_ns[_PTE_SPAN_PREALLOC]);
+    if (shootdown_report())
+        return 1;
     if (system.longest_len > CHUNK_LEN) {
         puts("pte-span: FAIL system-wide call exceeded 2 MiB");
         return 1;

@@ -911,6 +911,15 @@ int kcall_op_thread_ctl(thread_t *act,
         return user_slice_copyout(&in_slice, &pss) ? EFAULT : EOK;
     }
 
+    case RTMUX_TCTL_SHOOTDOWN_SPAN: {
+        struct _shootdown_span_stats sss;
+
+        if ((r = stats_copyin(act, kap->data, &sss, sizeof sss, &in_slice)) ||
+            (r = shootdown_span_snapshot(&sss, sss.reset != 0)))
+            return r;
+        return user_slice_copyout(&in_slice, &sss) ? EFAULT : EOK;
+    }
+
     case RTMUX_TCTL_PTE_RANGE: {
         struct _pte_range_stats prs;
 
