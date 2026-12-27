@@ -633,6 +633,7 @@ bool inject_copier_held(void);
 bool inject_copier_yield(pid_t pid);
 void inject_copier_cancelled(const thread_t *rcv);
 bool inject_note_rcu_wait(unsigned cpu);
+void inject_spin_stalls(bool on);
 void inject_intr_before_switch(thread_t *thp);
 void inject_intr_after_select(thread_t *thp, const thread_t *chosen);
 void inject_block_stall(thread_t *thp);

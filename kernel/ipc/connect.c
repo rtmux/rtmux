@@ -102,13 +102,25 @@ void connect_soul_free(process_t *prp, connect_t *cop)
  * no drop is lost. A slot is taken only while it names a connection with no
  * client reference; connect_reap_claim settles races with destroy and detach.
  *
- * Souls are freed after a deferred grace period, or one this attach waits for
- * once CONNECT_RECLAIM_SYNC are pending. A reaped scoid is reused at once, so a
- * server that tracks connections by scoid must ask for the notice.
+ * Souls are freed after a deferred grace period. Once CONNECT_RECLAIM_SYNC are
+ * pending this pass starts one and waits for it up to CONNECT_RECLAIM_WAIT_NS
+ * (an attach that restarts makes another pass, with a budget of its own): a
+ * hart held in a long kernel call would otherwise hold the attach of every
+ * client of every server. Past that the souls wait for any later grace-period
+ * wait, which on an idle system may be long in coming, unless
+ * CONNECT_RECLAIM_BACKLOG are waiting, when the attach waits out the grace
+ * period it started. That threshold is advisory, not a bound: it is checked
+ * after the claim, so attaches on several harts at once each add their batch
+ * past it, and the wait frees only what its take found on the list, which
+ * another hart's wait may have taken first and then given back. A reaped scoid
+ * is reused at once, so a server that tracks connections by scoid must ask for
+ * the notice.
  */
 #define CONNECT_RECLAIM_MAX 8
 #define CONNECT_RECLAIM_SCAN 64
 #define CONNECT_RECLAIM_SYNC 4
+#define CONNECT_RECLAIM_BACKLOG 64
+#define CONNECT_RECLAIM_WAIT_NS 50000ULL
 
 static unsigned connect_reclaim_waiting; /* deferred, not yet freed */
 
@@ -119,6 +131,24 @@ static void connect_reclaim_free(struct rcu_head *head)
 
     connect_soul_finish(NULL, cop);
     __atomic_sub_fetch(&connect_reclaim_waiting, 1, __ATOMIC_RELEASE);
+}
+
+/* Free the souls waiting for a grace period if one ends within
+ * CONNECT_RECLAIM_WAIT_NS; else they go back to wait for a later one. With
+ * CONNECT_RECLAIM_BACKLOG waiting this attach waits out the grace period it
+ * started, and frees the records its take found on the list.
+ */
+static void __attribute__((noinline, cold)) connect_reclaim_flush(void)
+{
+    struct rcu_sched_grace gp;
+
+    if (rcu_sched_try_synchronize(CONNECT_RECLAIM_WAIT_NS, &gp))
+        return;
+    if (__atomic_load_n(&connect_reclaim_waiting, __ATOMIC_ACQUIRE) >=
+        CONNECT_RECLAIM_BACKLOG)
+        rcu_sched_finish(&gp);
+    else
+        rcu_sched_abandon(&gp);
 }
 
 static void connect_reclaim_dead(process_t *prps)
@@ -169,7 +199,7 @@ static void connect_reclaim_dead(process_t *prps)
         }
     if (n && __atomic_load_n(&connect_reclaim_waiting, __ATOMIC_ACQUIRE) >=
                  CONNECT_RECLAIM_SYNC)
-        rcu_sched_synchronize();
+        connect_reclaim_flush();
 }
 
 static void endpoint_cap_revoke_coid(connect_t *cop, uint64_t coid)

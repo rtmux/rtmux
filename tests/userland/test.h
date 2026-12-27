@@ -280,6 +280,7 @@ int remote_pin_window(void);
 int attach_races(void);
 int remote_pin_service_child(const char *pid_arg, const char *chid_arg);
 int attach_souls(void);
+int attach_held_grace(void);
 int cred_alloc_failure(void);
 void timer_exit_scan(void);
 void test_thread_exit(void);

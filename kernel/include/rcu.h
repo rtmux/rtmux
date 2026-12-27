@@ -67,6 +67,22 @@ bool rcu_sched_try_synchronize(uint64_t budget_ns, struct rcu_sched_grace *gp);
 
 /* Without waiting: true once the grace period gp records has passed. */
 bool rcu_sched_poll(struct rcu_sched_grace *gp);
+
+/* Stop waiting for gp: the deferred callbacks it took go back to wait for a
+ * later grace period, which any grace-period wait on any hart then runs. Safe
+ * as the later one also begins after the records were unpublished.
+ */
+void rcu_sched_abandon(struct rcu_sched_grace *gp);
+
+/* Run at most max of the deferred callbacks on *list, whose grace period has
+ * passed, and leave the rest there; returns how many ran.
+ */
+unsigned rcu_sched_run(struct rcu_head **list, unsigned max);
+
+/* Wait for the grace period gp records to end, as rcu_sched_synchronize waits
+ * for its own, then run the deferred callbacks it took.
+ */
+void rcu_sched_finish(struct rcu_sched_grace *gp);
 int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy);
 int rcu_sched_synchronize(void);
 

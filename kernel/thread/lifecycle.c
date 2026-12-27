@@ -1287,7 +1287,9 @@ static void thread_reap_push(thread_t *first, thread_t *last)
 
 /* Queue the rest of thp's reap. Its grace period also waits for this hart,
  * which the wait left out: a self-reap reads thp on its way out of the kernel
- * after thread_destroy returns, and the poll may run on another hart.
+ * after thread_destroy returns, and the poll may run on another hart. The
+ * deferred records the wait took ride with thp and run once that grace period
+ * ends, a few per poll (THREAD_REAP_RECORDS).
  */
 static void thread_reap_queue(thread_t *thp, const struct rcu_sched_grace *gp)
 {
@@ -1322,33 +1324,39 @@ static bool thread_reap_ready(thread_t *thp)
     return !active;
 }
 
-/* Reaps one poll finishes at most, as the idle loop polls with interrupts
- * masked; the rest wait for the next poll, here or at a hart's kernel_exit.
+/* Reaps one poll finishes at most, and deferred records it runs at most, as the
+ * idle loop polls with interrupts masked; the rest wait for the next poll, here
+ * or at a hart's kernel_exit. A record's free can sweep every process's
+ * capability table, and a reap may carry dozens (reaped connections), so the
+ * records are counted on their own; a reap whose records are not all run stays
+ * queued.
  */
 #define THREAD_REAP_BATCH 8
+#define THREAD_REAP_RECORDS 8
 
 void thread_reap_poll(void)
 {
     thread_t *thp, *next, *keep = NULL, *keep_last = NULL;
-    unsigned finished = 0;
+    unsigned finished = 0, ran = 0;
 
     if (!__atomic_load_n(&thread_reap_list, __ATOMIC_RELAXED))
         return;
     thp = __atomic_exchange_n(&thread_reap_list, NULL, __ATOMIC_ACQUIRE);
     for (; thp; thp = next) {
         struct rcu_sched_grace gp = {.goal = thp->reap_goal,
-                                     .pending = thp->reap_harts,
-                                     .deferred = thp->reap_deferred};
+                                     .pending = thp->reap_harts};
 
         next = thp->reap_next;
-        if (finished < THREAD_REAP_BATCH && rcu_sched_poll(&gp) &&
-            thread_reap_ready(thp)) {
-            thread_reap_finish(thp->process, thp);
-            finished++;
-            continue;
+        if (finished < THREAD_REAP_BATCH && rcu_sched_poll(&gp)) {
+            ran +=
+                rcu_sched_run(&thp->reap_deferred, THREAD_REAP_RECORDS - ran);
+            if (!thp->reap_deferred && thread_reap_ready(thp)) {
+                thread_reap_finish(thp->process, thp);
+                finished++;
+                continue;
+            }
         }
         thp->reap_harts = gp.pending;
-        thp->reap_deferred = gp.deferred;
         thp->reap_next = keep;
         if (!keep)
             keep_last = thp;

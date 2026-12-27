@@ -16,9 +16,11 @@ rcu_t process_rcu = RCU_INITIALIZER("process_rcu");
 rcu_t tthread_rcu = RCU_INITIALIZER("tthread_rcu");
 rcu_t connobj_rcu = RCU_INITIALIZER("connobj_rcu");
 
-/* Records rcu_sched_defer queued, newest first. A push races only another push
- * or the take of rcu_sched_synchronize, which takes the list whole, so no lock
- * is needed.
+/* Records rcu_sched_defer queued, mostly newest first: a chain that
+ * rcu_sched_abandon gives back goes in front of records queued meanwhile, and
+ * nothing relies on the order. A push (of one record or of such a chain) races
+ * only another push or the take of a grace-period wait, which takes the list
+ * whole, so no lock is needed.
  */
 static struct rcu_head *rcu_sched_deferred;
 
@@ -52,6 +54,20 @@ static void rcu_sched_deferred_run(struct rcu_head *head)
         head->free(head);
         head = next;
     }
+}
+
+unsigned rcu_sched_run(struct rcu_head **list, unsigned max)
+{
+    unsigned n = 0;
+
+    while (n < max && *list) {
+        struct rcu_head *head = *list;
+
+        *list = head->next;
+        head->free(head);
+        n++;
+    }
+    return n;
 }
 
 void rcu_sched_quiescent(void)
@@ -351,6 +367,48 @@ bool rcu_sched_try_synchronize(uint64_t budget_ns, struct rcu_sched_grace *gp)
     if (gp->pending)
         return false;
     return rcu_sched_poll(gp);
+}
+
+void rcu_sched_abandon(struct rcu_sched_grace *gp)
+{
+    struct rcu_head *first = gp->deferred, *last = first, *head;
+
+    if (!first)
+        return;
+    gp->deferred = NULL;
+    while (last->next)
+        last = last->next;
+
+    /* Pushed back whole, as rcu_sched_defer pushes one record. */
+    head = __atomic_load_n(&rcu_sched_deferred, __ATOMIC_RELAXED);
+    do {
+        last->next = head;
+    } while (!__atomic_compare_exchange_n(&rcu_sched_deferred, &head, first, 1,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+void rcu_sched_finish(struct rcu_sched_grace *gp)
+{
+    uint64_t noted = 0;
+
+#ifdef CONFIG_LOCK_DEBUG
+    if (lock_debug_held_depth() != 0) {
+        kprintf("RCU-sched: rcu_sched_finish while holding a kspinlock\n");
+        crash();
+    }
+#endif
+
+    /* Enrolled while it waits, as in rcu_sched_synchronize, so that a hart
+     * waiting for this one meanwhile does not wait for it in turn.
+     */
+    __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 1,
+                     __ATOMIC_RELEASE);
+    cpu_smp_mb();
+    while ((gp->pending = rcu_sched_scan(gp->goal, gp->pending, &noted)))
+        cpu_relax();
+    __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 0,
+                     __ATOMIC_RELEASE);
+    (void) rcu_sched_poll(gp);
 }
 
 bool rcu_sched_poll(struct rcu_sched_grace *gp)
