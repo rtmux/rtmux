@@ -267,6 +267,11 @@ HOST_TESTS += page-merge-test
 page-merge-test_DEPS = ../../kernel/include/page-merge.h
 page-merge-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread
 
+# The page clear of kext_kpage_zero, at every alignment and length.
+HOST_TESTS += page-zero-test
+page-zero-test_DEPS = ../../kernel/include/page-zero.h
+page-zero-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
+
 # libc strftime against the host headers, renamed so the host copy is never
 # called. When the host compiler supports AddressSanitizer a second build runs
 # with it, so a byte touched outside the arguments fails host-tests.
