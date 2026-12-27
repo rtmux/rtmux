@@ -296,14 +296,15 @@ static inline bool root_proc_exit_begun(pid_t pid)
     return __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED);
 }
 
-/* The one rule for a process with no session: it belongs to the system session,
- * which roottask leads. Boot gives roottask that session and every process
- * inherits one (root_process_boot_session), so no process is without one after
- * startup; every reader of a session id still goes through this, or through
- * root_proc_info_t.sess_leader, which process_query_info fills by it, so that
- * getsid, setpgid, kill and the job-control checks cannot disagree.
+/* Make sep the session of p and return the one it replaced, whose link passes
+ * to the caller: every store of the pointer goes through this. Under the same
+ * lock as the swap: whether p's session holds a terminal (its leader in *sid),
+ * and the record of its foreground group.
  */
-pid_t root_session_leader(const root_process_t *p);
+bool root_session_tty(const root_process_t *p, pid_t *sid);
+void root_session_set_fg(const root_process_t *p, pid_t pgrp, bool bound);
+struct session_entry *root_session_swap(root_process_t *p,
+                                        struct session_entry *sep);
 
 /* The one rule for a process group: a process that joined none is in its own.
  */
@@ -348,6 +349,7 @@ bool root_proc_name_copy(pid_t pid, char *buf, size_t size);
  * process_t.
  */
 int process_query_info(pid_t pid, root_proc_info_t *info);
+void root_process_query_policy(pid_t pid, root_proc_info_t *info);
 
 /* Kernel object-pool gauges for /sys/kstats; see
  * kernel/include/private/kstats.h.

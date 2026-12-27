@@ -448,14 +448,14 @@ int proc_jobctl_setpgrp(pid_t server, pid_t pid, pid_t pgrp)
     }
     {
         root_process_t *tmp = root_proc(pid);
+        pid_t sid;
 
-        if (!tmp->session || tmp->session->fd < 0 ||
-            root_session_leader(tmp) != q.sid)
+        if (!root_session_tty(tmp, &sid) || sid != q.sid)
             rc = ENOTTY;
         else if (proc_pgrp_session(pgrp, &gsid) != EOK || gsid != q.sid)
             rc = EPERM;
         else
-            tmp->session->pgrp = pgrp;
+            root_session_set_fg(tmp, pgrp, false);
     }
     root_proc_unlock(pid);
     proc_pgrp_unlock();
@@ -617,6 +617,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
             return proc_spawn_no_loader_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_QUERY_STALL)
+            return root_process_query_stall_arm(arg2, caller);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
             return mem_write_fail_arm(arg2);
         if ((unsigned) arg == PGRP_DEBUG_MSYNC_FAIL)

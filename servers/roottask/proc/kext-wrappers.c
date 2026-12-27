@@ -272,7 +272,7 @@ void query_object_done(pid_t pid)
  * extension (the kernel heap is PTE_U=0, so U-mode roottask cannot read the
  * process_t directly). The POSIX-policy fields (pgrp, siginfo, session) live in
  * the roottask-side root_process_t and are filled in here from a direct
- * root_proc(pid) array index.
+ * root_proc(pid) slot (root_process_query_policy).
  *
  * Parameters:
  *   pid  : target process pid
@@ -289,27 +289,15 @@ int process_query_info(pid_t pid, root_proc_info_t *info)
     data.ret = -1;
     (void) syscall_priv(__KSYS_PRIV_PROC_QUERY, &data);
     r = data.ret;
-    if (r == EOK) {
-        /* pgrp / siginfo / session live in root_process_t now (POSIX policy
-         * isn't kernel business — see kernel/include/objects.h). Fill them in
-         * here so the caller still gets a single combined snapshot;
-         * root_proc(pid)->X is a direct array index in roottask BSS, no kernel
-         * extension needed.
-         */
-        root_process_t *tmp = root_proc(pid);
-        info->pgrp = root_process_pgrp(tmp);
-        if (tmp->siginfo.si_signo != 0)
-            info->siginfo = tmp->siginfo;
-        info->session = tmp->session;
-        info->sess_leader = root_session_leader(tmp);
-        if (tmp->session) {
-            info->sess_pgrp = tmp->session->pgrp;
-            info->sess_fd = tmp->session->fd;
-        } else {
-            info->sess_pgrp = 0;
-            info->sess_fd = -1;
-        }
-    }
+
+    /* pgrp / siginfo / session live in root_process_t (POSIX policy isn't
+     * kernel business — see kernel/include/objects.h), filled in so the caller
+     * still gets one combined snapshot. The session is read under its own lock:
+     * a caller that holds no process lock can race the slot's teardown or a
+     * setsid, which clear or replace it between two unlocked reads of it.
+     */
+    if (r == EOK)
+        root_process_query_policy(pid, info);
     return r;
 }
 

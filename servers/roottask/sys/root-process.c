@@ -19,6 +19,7 @@
 #include <stdlib.h> /* free() — for tmp->debug_name */
 #include "externs.h"
 #include "root-process.h"
+#include "root-mutex.h"
 
 /* BSS-resident: 4096 * sizeof(root_process_t) ≈ 192 KiB of zeros at the end of
  * roottask's data segment. Cheap and avoids any allocator dependency for the
@@ -34,6 +35,21 @@ root_process_t root_process[ROOT_PROCESS_MAX];
  * init and leaves a live process whose roottask tag is 0.
  */
 static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Guards every root_process[].session pointer, and so the life of a session
+ * reached through a slot: a leaf lock, so that a reader may hold any other
+ * lock, and nothing is taken under it. Each store goes through
+ * root_session_swap, or root_process_clear for a released slot, and the link a
+ * slot held on the session it replaced is dropped only after the store, so a
+ * session read under this lock is alive until it is released. The session's own
+ * fields are kept consistent by pgrp_mutex and the terminal claim, not by this
+ * lock. Process queries cannot take slot_lock instead: teardown holds it while
+ * it frees memory objects, whose locks a query's caller may hold. Every process
+ * query takes it, so it inherits priority (root_process_init, for roottask's
+ * slot) like pgrp_mutex: a real-time client's query must not wait out a
+ * preempted lower-priority holder.
+ */
+static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Guards every root_process[].debug_name pointer; a leaf lock (nothing else is
  * taken while it is held).
@@ -93,15 +109,56 @@ bool root_proc_name_copy(pid_t pid, char *buf, size_t size)
     return named;
 }
 
-/* Zero a slot whose tag the caller has already cleared (proc_slot_tag, the one
- * way the tag changes), from parent_pid on: what lies before it is the tag and
- * the members that belong to the slot.
+#ifdef CONFIG_DEBUG_INJECT
+static void root_process_query_stall_reach(pid_t pid);
+
+/* Take session_lock for an operation on pid's slot. A debug image first tries
+ * it, so that one which finds a stalled query of pid holding it is noted.
  */
-static void root_process_clear(root_process_t *tmp)
+static void session_lock_for(pid_t pid)
+{
+    if (pthread_mutex_trylock(&session_lock) == EOK)
+        return;
+    root_process_query_stall_reach(pid);
+    root_mutex_lock(&session_lock);
+}
+#else
+#define session_lock_for(pid) root_mutex_lock(&session_lock)
+#endif
+
+/* Make sep the session of p, and return the one it had, whose link passes to
+ * the caller.
+ */
+session_t *root_session_swap(root_process_t *p, session_t *sep)
+{
+    session_t *old;
+
+    session_lock_for(p->pid);
+    old = p->session;
+    p->session = sep;
+    pthread_mutex_unlock(&session_lock);
+    return old;
+}
+
+/* Zero the slot of pid, whose tag the caller has already cleared
+ * (proc_slot_tag, the one way the tag changes), from parent_pid on: what lies
+ * before it is the tag and the members that belong to the slot. The session
+ * pointer is taken in the same hold of session_lock, so it goes only after the
+ * tag: a query that still finds the tag finds the owner's session with its
+ * group.
+ *
+ * Returns that session, whose link passes to the caller.
+ */
+static session_t *root_process_clear(root_process_t *tmp, pid_t pid)
 {
     size_t head = offsetof(root_process_t, parent_pid);
+    session_t *sep;
 
+    session_lock_for(pid);
+    sep = tmp->session;
     memset((char *) tmp + head, 0, sizeof(*tmp) - head);
+    pthread_mutex_unlock(&session_lock);
+    return sep;
 }
 
 /* Transfer the old generation's session reference to the caller while slot_lock
@@ -110,13 +167,13 @@ static void root_process_clear(root_process_t *tmp)
  */
 static session_t *root_process_release(root_process_t *tmp)
 {
-    session_t *sep = tmp->session;
+    pid_t pid = tmp->pid;
+
     root_proc_name_set(tmp, NULL);
-    proc_pgrp_reap(tmp->pid);
+    proc_pgrp_reap(pid);
     memcap_process_fini(tmp);
     proc_slot_tag(tmp, 0);
-    root_process_clear(tmp);
-    return sep;
+    return root_process_clear(tmp, pid);
 }
 
 /* Claim and initialize the root_process[] slot for a pid.
@@ -129,6 +186,12 @@ static session_t *root_process_release(root_process_t *tmp)
 void root_process_init(pid_t pid, pid_t parent_pid)
 {
     root_process_t *tmp = root_proc(pid);
+
+    /* Boot claims roottask's slot first, before anything has taken
+     * session_lock: make it inherit priority then, not over a lock in use.
+     */
+    if (pid == ROOTTASK_PID)
+        root_mutex_init_pi(&session_lock);
 
     session_t *sep = NULL;
 
@@ -155,10 +218,45 @@ pid_t root_process_pgrp(const root_process_t *p)
     return p->pgrp ? p->pgrp : p->pid;
 }
 
-/* The session id of p: its session's leader, or the system session's. */
-pid_t root_session_leader(const root_process_t *p)
+/* The session id of p: its session's leader, or the system session's, which
+ * roottask leads, for a process with no session (none has one after startup:
+ * boot gives roottask that session and every process inherits one,
+ * root_process_boot_session). root_process_query_policy applies the same rule
+ * to root_proc_info_t.sess_leader, so getsid, setpgid, kill and the job-control
+ * checks cannot disagree.
+ */
+static pid_t root_session_leader(const root_process_t *p)
 {
-    return p->session ? p->session->leader : ROOTTASK_PID;
+    pid_t sid;
+
+    root_mutex_lock(&session_lock);
+    sid = p->session ? p->session->leader : ROOTTASK_PID;
+    pthread_mutex_unlock(&session_lock);
+    return sid;
+}
+
+/* Whether p's session holds a terminal; its leader in *sid when it does. */
+bool root_session_tty(const root_process_t *p, pid_t *sid)
+{
+    bool bound;
+
+    root_mutex_lock(&session_lock);
+    bound = p->session && p->session->fd >= 0;
+    if (bound)
+        *sid = p->session->leader;
+    pthread_mutex_unlock(&session_lock);
+    return bound;
+}
+
+/* Record pgrp as the foreground group of p's session; with bound, only if the
+ * session still holds a terminal.
+ */
+void root_session_set_fg(const root_process_t *p, pid_t pgrp, bool bound)
+{
+    root_mutex_lock(&session_lock);
+    if (p->session && (!bound || p->session->fd >= 0))
+        p->session->pgrp = pgrp;
+    pthread_mutex_unlock(&session_lock);
 }
 
 /* Report the session and process group ids of process pid, read together under
@@ -195,13 +293,167 @@ pid_t root_process_parent(pid_t pid)
     return ppid;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <time.h>
+
+/* PGRP_DEBUG_QUERY_STALL state, under query_stall_mutex: the armed pid, or 0,
+ * and the process that armed it; the pid and thread of the query that claimed
+ * the arm; and the pid of the last query that stalled, whether it still does,
+ * whether it holds session_lock while it does, and whether the reap reached the
+ * slot meanwhile: an operation on the slot found session_lock taken while the
+ * stall held it, or the stall saw the session change. A claim names one thread,
+ * of a request from the arming process, so no other query of the pid, such as
+ * the exit cleanup's, takes the stall.
+ */
+static pthread_mutex_t query_stall_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pid_t query_stall_armed, query_stall_armer;
+static pid_t query_stall_claimed;
+static pthread_t query_stall_claimer;
+static pid_t query_stall_taken;
+static bool query_stall_active, query_stall_locked, query_stall_reached;
+
+int root_process_query_stall_arm(int arg, pid_t caller)
+{
+    int rc = EOK;
+
+    if (arg == INT_MIN)
+        return EINVAL;
+    pthread_mutex_lock(&query_stall_mutex);
+    if (arg < 0) {
+        if (query_stall_taken != -arg)
+            rc = EBUSY;
+        else if (query_stall_active)
+            rc = EINPROGRESS;
+        else if (!query_stall_reached)
+            rc = EALREADY;
+    } else {
+        query_stall_claimed = 0;
+        query_stall_taken = 0;
+        query_stall_reached = false;
+        query_stall_armed = (pid_t) arg;
+        query_stall_armer = caller;
+    }
+    pthread_mutex_unlock(&query_stall_mutex);
+    return rc;
+}
+
+/* Claim an arm for pid for the calling thread, which is about to query pid for
+ * a request from process client.
+ */
+void root_process_query_stall_claim(pid_t pid, pid_t client)
+{
+    pthread_mutex_lock(&query_stall_mutex);
+    if (pid && query_stall_armed == pid && query_stall_armer == client) {
+        query_stall_armed = 0;
+        query_stall_claimed = pid;
+        query_stall_claimer = pthread_self();
+    }
+    pthread_mutex_unlock(&query_stall_mutex);
+}
+
+/* Note that an operation on pid's slot found session_lock taken: during a stall
+ * of a query of pid that holds the lock, the stall is what holds it.
+ */
+static void root_process_query_stall_reach(pid_t pid)
+{
+    pthread_mutex_lock(&query_stall_mutex);
+    if (query_stall_active && query_stall_locked && query_stall_taken == pid)
+        query_stall_reached = true;
+    pthread_mutex_unlock(&query_stall_mutex);
+}
+
+/* Stall the claiming thread's query of pid between its read of the session and
+ * its reads through it, until p's session changes or two seconds pass: a slot
+ * teardown in that window is what clearing the session under a reader would
+ * show, and ending on the change makes the reads that follow land after it. The
+ * stall holds session_lock, so a teardown that takes it waits out the bound, as
+ * does every other query and session change.
+ */
+static void root_process_query_stall(pid_t pid,
+                                     const root_process_t *p,
+                                     bool locked)
+{
+    session_t *seen = __atomic_load_n(&p->session, __ATOMIC_RELAXED);
+    struct timespec now, end;
+    bool mine;
+
+    pthread_mutex_lock(&query_stall_mutex);
+    mine = pid && query_stall_claimed == pid &&
+           query_stall_claimer == pthread_self();
+    if (mine) {
+        query_stall_claimed = 0;
+        query_stall_taken = pid;
+        query_stall_active = true;
+        query_stall_locked = locked;
+    }
+    pthread_mutex_unlock(&query_stall_mutex);
+    if (!mine)
+        return;
+
+    /* Nap on the raw timer, not nanosleep, which registers an interruptible
+     * wait that may take libc's signal lock under this leaf lock.
+     */
+    (void) clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += 2;
+    do {
+        uint64_t ns = 10000000ULL;
+
+        (void) __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_NANOSLEEP, NULL,
+                                 &ns, NULL);
+        (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (__atomic_load_n(&p->session, __ATOMIC_RELAXED) == seen &&
+             (now.tv_sec < end.tv_sec ||
+              (now.tv_sec == end.tv_sec && now.tv_nsec < end.tv_nsec)));
+    pthread_mutex_lock(&query_stall_mutex);
+    if (__atomic_load_n(&p->session, __ATOMIC_RELAXED) != seen)
+        query_stall_reached = true;
+    query_stall_active = false;
+    pthread_mutex_unlock(&query_stall_mutex);
+}
+#else
+#define root_process_query_stall(pid, p, locked) ((void) 0)
+#endif
+
+/* Fill info's process-group, siginfo and session fields for process pid from
+ * its slot. The session is read, and read through, under session_lock, so it
+ * cannot be swapped out and freed in between, by the slot's teardown or by
+ * setsid. A process that no longer owns its slot is reported in its own group
+ * of the system session, as by root_session_link_of.
+ */
+void root_process_query_policy(pid_t pid, root_proc_info_t *info)
+{
+    const root_process_t *p = root_proc(pid);
+    session_t *sep = NULL;
+
+    info->pgrp = pid;
+    info->sess_leader = ROOTTASK_PID;
+    info->sess_pgrp = 0;
+    info->sess_fd = -1;
+    session_lock_for(pid);
+    if (__atomic_load_n(&p->pid, __ATOMIC_RELAXED) == pid) {
+        info->pgrp = root_process_pgrp(p);
+        if (p->siginfo.si_signo != 0)
+            info->siginfo = p->siginfo;
+        sep = p->session;
+    }
+    root_process_query_stall(pid, p, true);
+    if (sep) {
+        info->sess_leader = sep->leader;
+        info->sess_pgrp = sep->pgrp;
+        info->sess_fd = sep->fd;
+    }
+    pthread_mutex_unlock(&session_lock);
+}
+
 /* Take one link on the session of process pid, and report its session id, in
- * one hold of slot_lock: root_process_fini clears the slot and takes its
- * session away under the same lock, so a parent that is being torn down cannot
- * have its session freed between the read and the link. A process that no
- * longer owns its slot, or has no session, is in the system session: NULL, and
- * *sid is roottask's; its group is then its own pid. The caller drops the link
- * with proc_session_unref.
+ * one hold of slot_lock, which keeps the group and the session of one owner of
+ * the slot together; session_lock keeps the session from being freed between
+ * the read and the link. A process that no longer owns its slot, or has no
+ * session, is in the system session: NULL, and *sid is roottask's; its group is
+ * then its own pid. The caller drops the link with proc_session_unref.
  */
 session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid)
 {
@@ -214,11 +466,12 @@ session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid)
     if (p->pid == pid) {
         /* The group and the session of one owner of the slot, read together. */
         *pgid = root_process_pgrp(p);
-        if (p->session) {
-            sep = p->session;
+        root_mutex_lock(&session_lock);
+        if ((sep = p->session)) {
             *sid = sep->leader;
             (void) atomic_add_value(&sep->links, 1);
         }
+        pthread_mutex_unlock(&session_lock);
     }
     pthread_mutex_unlock(&slot_lock);
     return sep;
@@ -243,9 +496,7 @@ void root_process_boot_session(pid_t pid)
     boot_session.links = 2; /* roottask's, and one that is never dropped */
     boot_session.leader = pid;
     boot_session.pgrp = boot_session.fd = -1;
-    pthread_mutex_lock(&slot_lock);
-    tmp->session = &boot_session;
-    pthread_mutex_unlock(&slot_lock);
+    (void) root_session_swap(tmp, &boot_session);
     if (proc_pgrp_boot(pid) != EOK)
         crash();
 }

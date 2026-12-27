@@ -235,6 +235,7 @@ int test_exit_thread_report(void);
 int test_exit_never_dying(void);
 int exit_hold_child(void);
 int test_exit_unmap_failure(void);
+int query_reap_race(void);
 int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);

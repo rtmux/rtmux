@@ -1028,6 +1028,8 @@ static int procfs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *vocb)
         msg->o.st_nlink = 2;
         {
             root_proc_info_t qinfo;
+
+            root_process_query_stall_claim(ocb->pid, ctp->info.pid);
             if (process_query_info(ocb->pid, &qinfo) == EOK) {
                 msg->o.st_gid = qinfo.cred.rgid;
                 msg->o.st_uid = qinfo.cred.ruid;

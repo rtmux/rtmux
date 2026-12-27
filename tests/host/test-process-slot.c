@@ -3,6 +3,7 @@
  */
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -31,7 +32,13 @@ typedef struct {
     char *debug_name;
     session_t *session;
     pid_t pgrp;
+    siginfo_t siginfo;
 } root_process_t;
+typedef struct {
+    pid_t pgrp, sess_leader, sess_pgrp;
+    int sess_fd;
+    siginfo_t siginfo;
+} root_proc_info_t;
 #define root_proc(pid) (&root_process[(pid) % ROOT_PROCESS_MAX])
 #define atomic_add_value(p, n) __atomic_fetch_add(p, n, __ATOMIC_RELAXED)
 static void proc_slot_tag(root_process_t *p, pid_t pid)
@@ -55,6 +62,10 @@ static int proc_pgrp_boot(pid_t pid)
 {
     (void) pid;
     return EOK;
+}
+static void root_mutex_init_pi(pthread_mutex_t *mutex)
+{
+    (void) mutex;
 }
 static void proc_session_unref(session_t *sep);
 #include "../../servers/roottask/sys/root-process.c"

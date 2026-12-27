@@ -91,7 +91,7 @@ static int tty_open(ioserv_context_t *ctp,
         return proc_error(ESRCH, ctp->info.pid);
     }
     sess_fd = qinfo.sess_fd;
-    if (!qinfo.session || sess_fd < 0) {
+    if (sess_fd < 0) {
         return proc_error(ENXIO, ctp->info.pid);
     }
     root_proc_unlock(ctp->info.pid);

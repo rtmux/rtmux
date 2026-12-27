@@ -149,6 +149,8 @@ int vm_map_hold_arm(pid_t pid, bool early); /* PGRP_DEBUG_MAP_HOLD(_EARLY) */
 int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
 int proc_spawn_no_loader_arm(pid_t pid); /* PGRP_DEBUG_SPAWN_NO_LOADER */
+int root_process_query_stall_arm(int arg, pid_t caller); /* QUERY_STALL */
+void root_process_query_stall_claim(pid_t pid, pid_t client);
 int mem_write_fail_arm(int stage);
 bool mem_write_fails(int stage);
 int mm_sync_fail_arm(int stage); /* PGRP_DEBUG_MSYNC_FAIL */
@@ -156,6 +158,7 @@ int mm_sync_fail_arm(int stage); /* PGRP_DEBUG_MSYNC_FAIL */
 #define mem_write_fails(stage) false
 #define proc_pgrp_window(where) ((void) 0)
 #define proc_pgrp_loader_window(where, parent) ((void) 0)
+#define root_process_query_stall_claim(pid, client) ((void) 0)
 #endif
 
 /* session.c: a process's link on its session ends, and with the last one the

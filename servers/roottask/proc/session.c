@@ -56,9 +56,12 @@ static int session_setsid(ioserv_context_t *ctp, session_t **old)
     sep->links = 1;
     sep->leader = ctp->info.pid;
     sep->pgrp = sep->fd = -1;
-    *old = tmp->session; /* the caller drops its link, outside pgrp_mutex */
     (void) ProcessFlagsOp(ctp->info.pid, RTMUX_FLG_PROC_SLEADER, 0);
-    tmp->session = sep;
+
+    /* The replaced session's link passes to the caller, which drops it outside
+     * pgrp_mutex.
+     */
+    *old = root_session_swap(tmp, sep);
     ctp->status = ctp->info.pid;
 
     root_proc_unlock(ctp->info.pid);
@@ -687,7 +690,6 @@ static int session_setpgrp(ioserv_context_t *ctp, proc_session_t *msg)
     pid_t sid_pid = (pid_t) msg->i.sid;
     pid_t id_pid = (pid_t) msg->i.id;
     root_proc_info_t qinfo;
-    session_t *sep;
     pid_t leader, gsid;
 
     if (!proc_isaccess(0, &ctp->info)) {
@@ -698,11 +700,10 @@ static int session_setpgrp(ioserv_context_t *ctp, proc_session_t *msg)
         return EINVAL;
     }
     if (process_query_info(sid_pid, &qinfo) != EOK ||
-        !(qinfo.flags & RTMUX_FLG_PROC_SLEADER) ||
-        !(sep = root_proc(sid_pid)->session) || sep->fd < 0) {
+        !(qinfo.flags & RTMUX_FLG_PROC_SLEADER) || qinfo.sess_fd < 0) {
         return proc_error(EINVAL, sid_pid);
     }
-    leader = root_session_leader(root_proc(sid_pid));
+    leader = qinfo.sess_leader;
     root_proc_unlock(sid_pid);
 
     /* The group, named by id_pid, is its members: the process it is named for
@@ -721,10 +722,10 @@ static int session_setpgrp(ioserv_context_t *ctp, proc_session_t *msg)
      */
     if (!root_proc_lock(sid_pid))
         return EINVAL;
-    sep = root_proc(sid_pid)->session;
-    if (sep && sep->fd >= 0)
-        sep->pgrp =
-            sid_pid == id_pid ? root_process_pgrp(root_proc(sid_pid)) : id_pid;
+    root_session_set_fg(
+        root_proc(sid_pid),
+        sid_pid == id_pid ? root_process_pgrp(root_proc(sid_pid)) : id_pid,
+        true);
     root_proc_unlock(sid_pid);
     return EOK;
 }
