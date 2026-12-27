@@ -25,6 +25,12 @@ void board_init(void);
 
 /* Board-specific routines (see cpu-startup.h for CPU-specific sections) */
 void init_raminfo(void);
+
+/* Provided by the architecture's startup code, like board_init(): crash if RAM
+ * that init_raminfo() found lies past CONFIG_RAM_PA_END, or below
+ * CONFIG_RAM_PA_START from the kernel image up.
+ */
+void check_ram_bounds(void);
 void init_intrinfo(void);
 void init_clocks(void);
 void init_qtime(void);
@@ -83,6 +89,7 @@ paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align);
 paddr_t calloc_ram(size_t size, unsigned align);
 void close_ram(void);
 void reserve_ram(size_t size, size_t align, unsigned pagesize);
+paddr_t ram_bottom(void);
 paddr_t ram_top(void);
 paddr_t ram_bytes(void);
 

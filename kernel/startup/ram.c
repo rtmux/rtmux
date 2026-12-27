@@ -504,6 +504,14 @@ paddr_t ram_bytes(void)
     return bytes;
 }
 
+/* The lowest address in the RAM list, which add_mem() keeps sorted, or 0 when
+ * it is empty.
+ */
+paddr_t ram_bottom(void)
+{
+    return ram_list->size != 0 ? ram_list->addr : 0;
+}
+
 paddr_t ram_top(void)
 {
     paddr_t top = 0;

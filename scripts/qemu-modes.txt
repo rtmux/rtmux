@@ -112,6 +112,8 @@ lkl-netd-poll-spent           run lkl-servers timeout=60 netd-archive poll-helpe
 lkl-netd-restart              run lkl-servers netd-archive
 lkl-netd-revoke               run lkl-servers timeout=60 netd-archive
 lkl-netd-stale                run lkl-servers timeout=60 netd-archive
+# The flat image of a K3 kernel, loaded at 0x80200000, must crash in startup.
+load-pa-mismatch
 loader-fd-baseline            run cpus=1
 loader-negative               run
 # pte-partial expects the held page refresh cases, whose held refresh and
@@ -141,6 +143,8 @@ posix-cap-boundary            run
 # than two harts.
 preempt-latency               run cpus=4 wake-probe
 pte-partial                   run debug-inject cpus=4 min-cpus=3
+# A kernel whose CONFIG_RAM_PA_END is below the RAM must crash in startup.
+ram-pa-end-low
 rcu-lookup-measure            run
 reply-claim                   run debug-inject cpus=4
 revoke-stress                 run

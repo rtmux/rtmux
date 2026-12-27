@@ -81,23 +81,31 @@ config RAM_PA_START
       Lower bound of the direct-mapped RAM range used by the kernel-stack
       sanity checks (chk_kernel_sp, the S-mode return path in entry.S and
       the trap-handler stack dump). It must be at or below the start of
-      every RAM bank in the device tree. The default follows the target
-      machine: 0x80000000 for QEMU virt and HiFive Unmatched, 0x100000000
-      for SpacemiT K3. It only applies while this option has no value; see
-      MACHINE_SPACEMIT_K3.
+      every RAM bank in the device tree, and startup crashes when a bank
+      starts below it, except for the firmware's RAM below the kernel
+      image in the first bank listed, which never reaches the allocator.
+      The default follows the target machine: 0x80000000 for QEMU virt
+      and HiFive Unmatched, 0x100000000 for SpacemiT K3. It only applies
+      while this option has no value; see MACHINE_SPACEMIT_K3.
 
 config RAM_PA_END
     hex "Upper bound of RAM (exclusive physical address)"
     default 0x500000000 if MACHINE_SPACEMIT_K3
+    default 0x480000000 if MACHINE_HIFIVE_UNMATCHED
     default 0x100000000
     range 0x500000000 0x3fffffffff if MACHINE_SPACEMIT_K3
+    range 0x480000000 0x3fffffffff if MACHINE_HIFIVE_UNMATCHED
     range 0x1000 0x3fffffffff
     help
       Upper bound of the direct-mapped RAM range used by the kernel-stack
       sanity checks, the counterpart of RAM_PA_START. It must be at or
-      above the real end of RAM. The default follows the target machine:
-      0x100000000, the bound these checks always used, covers QEMU virt
-      with up to 2 GiB, and SpacemiT K3 (16 GiB at 0x100000000) gets
-      0x500000000, where a lower value is raised to it.
+      above the real end of RAM, and startup crashes when a RAM bank of
+      the device tree lies past it; on a machine with more RAM,
+      --limit-ram on the kernel command line leaves the rest unused. The
+      default follows the target machine: 0x100000000, the bound these
+      checks always used, covers QEMU virt with up to 2 GiB, and more RAM
+      there needs a higher bound (0x280000000 for 8 GiB); HiFive Unmatched
+      (16 GiB at 0x80000000) gets 0x480000000 and SpacemiT K3 (16 GiB at
+      0x100000000) 0x500000000, where a lower value is raised to them.
 
 endif

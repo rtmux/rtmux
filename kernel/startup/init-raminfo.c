@@ -86,4 +86,9 @@ void init_raminfo(void)
     parse_fdt(NULL);
     fdt_handle_node_cb = NULL;
     fdt_handle_end_node_cb = NULL;
+
+    /* The banks the allocator will see, --limit-ram applied, before anything is
+     * carved out: RAM the limit leaves out never holds a kernel stack.
+     */
+    check_ram_bounds();
 }
