@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/poll.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
@@ -1810,6 +1811,26 @@ static int net_probe_stale_clone(const char *proto)
     return rc;
 }
 
+/* A read of a UDP data file that gives up after NET_UDP_WAIT_MS: lkl-netd parks
+ * a blocking read until a datagram comes, so a lost reply would otherwise wait
+ * for ever. A timeout fails with EAGAIN.
+ */
+#define NET_UDP_WAIT_MS 3000
+
+static ssize_t net_udp_read(int fd, void *buf, size_t len)
+{
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int rc = poll(&pfd, 1, NET_UDP_WAIT_MS);
+
+    if (rc < 0)
+        return -1;
+    if (rc == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return read(fd, buf, len);
+}
+
 static int net_udp_exchange(const char *host,
                             const char *port,
                             const void *tx,
@@ -1831,7 +1852,7 @@ static int net_udp_exchange(const char *host,
             close(fd);
             goto fail;
         }
-        n = read(fd, rx, rxsz);
+        n = net_udp_read(fd, rx, rxsz);
         if (n > 0) {
             close(fd);
             net_close_id("udp", id);
@@ -2318,7 +2339,7 @@ static int applet_nc(int argc, char **argv)
         goto done_fd;
     }
     if (udp) {
-        n = read(data_fd, rx, sizeof(rx));
+        n = net_udp_read(data_fd, rx, sizeof(rx));
         if (n <= 0) {
             if (n == 0)
                 errno = EIO;

@@ -107,7 +107,7 @@ lkl-netd-http                 run lkl-servers timeout=60 netd-archive net-helper
 lkl-netd-http-isolated        run lkl-servers timeout=60 cpus=2 min-cpus=2 netd-archive net-helpers
 lkl-netd-http-split           run lkl-servers timeout=60 cpus=2 min-cpus=2 netd-archive net-helpers
 lkl-netd-iommu-fail-closed    run lkl-servers timeout=60 netd-archive
-lkl-netd-poll                 run lkl-servers timeout=60 netd-archive poll-helper
+lkl-netd-poll                 run lkl-servers timeout=120 netd-archive poll-helper
 lkl-netd-poll-spent           run lkl-servers timeout=60 netd-archive poll-helper
 lkl-netd-restart              run lkl-servers netd-archive
 lkl-netd-revoke               run lkl-servers timeout=60 netd-archive
