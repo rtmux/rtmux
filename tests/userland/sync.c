@@ -10329,44 +10329,57 @@ static int kw_destroy_stats(int reset)
     return thread_ctl(RTMUX_TCTL_THREAD_DESTROY_STATS, &stats);
 }
 
+/* How long the stats try holds the change: the reap's own grace period must end
+ * and the reap must be seen waiting for the change's pin while it still holds,
+ * and the destroy's wait for the change (SCHED_SET_CLOSE_WAIT_NS, 1 ms) stays
+ * far shorter.
+ */
+#define KW_SS_STATS_HOLD_MS 3000
+
 /* A thread that exits while a change making it sporadic holds its claim past
- * the destroy's wait for it (stall-sched-set, KW_HOLD_MS): the destroy hands
- * the change its sporadic cleanup. The change returns, frees the sporadic data
- * it made once, and the thread is freed only after the change has let go of it.
+ * the destroy's wait for it (stall-sched-set): the destroy hands the change its
+ * sporadic cleanup. The change returns, frees the sporadic data it made once,
+ * and the thread is freed only after the change has let go of it.
+ *
  * With stats, the instrumented reap waits for that pin in place while the
  * cleanup waits a grace period, which needs that reap's hart too: the hold
- * passes quiescent states, so the reap's own grace period ends during it and
- * the reap is in that wait well before the cleanup starts. The kernel counts
- * that wait, and the case needs it seen.
+ * passes quiescent states, so the reap's own grace period ends during it, and
+ * only then does the reap start that wait, which the kernel counts as it
+ * starts. A release made as soon as the thread was seen unlisted could come
+ * before that, and the change then let go of the pin before the reap looked. So
+ * the stats try holds longer and releases only once the count has risen; a
+ * count that does not rise while the change is held fails the case, and a try
+ * whose hold ended before its release is made again.
+ *
+ * Returns 1 if the try passed, 0 if its hold ended before the release (stats
+ * only), or -1 on a failure, which detail describes.
  */
-static void kw_ss_handed(struct inject_serve *k, bool stats)
+static int kw_ss_handed_once(struct inject_serve *k, bool stats, char *detail, size_t n)
 {
     static struct kw_ss s;
-    const char *what = stats ? "a destroy hands a held change its cleanup (stats)"
-                             : "a destroy hands a held change its cleanup";
     long ss0 = -1, un0 = -1, ss = -1, un = -1, un_held = -1;
+    unsigned hold_ms = stats ? KW_SS_STATS_HOLD_MS : KW_HOLD_MS;
     int pin_waits = -1;
     bool armed = false, held = false, done = false, freed = false;
-    bool joined = false;
+    bool joined = false, ended = true, right;
     pthread_t in;
-    char detail[128];
 
     s = (struct kw_ss) {.rc_in = -1, .rc_out = -1, .witness_policy = -1};
     if (stats && (kw_destroy_stats(1) != 0 || kw_handed_pin_waits(k, true) < 0)) {
         (void) kw_destroy_stats(2);
-        test_skip(what, "destroy statistics or the pin-wait count unavailable");
-        return;
+        snprintf(detail, n, "fixture: destroy statistics or the pin-wait count");
+        return -1;
     }
     if (!kw_ss_souls(&ss0, &un0) ||
         test_start_thread(&s.t, SCHED_FIFO, KW_LOW, kw_ss_target, &s) != EOK) {
-        test_fail(what, "fixture: kstats or thread");
+        snprintf(detail, n, "fixture: kstats or thread");
         if (stats)
             (void) kw_destroy_stats(2);
-        return;
+        return -1;
     }
     armed = test_wait_flag(&s.pinned, 1, 2000) &&
-            inject_serve_cmd(k, "stall-sched-set %d %d %d", (int) getpid(),
-                             (int) s.t, KW_HOLD_MS) == 0 &&
+            inject_serve_cmd(k, "stall-sched-set %d %d %u", (int) getpid(),
+                             (int) s.t, hold_ms) == 0 &&
             pthread_create(&in, NULL, kw_ss_in, &s) == EOK;
     if (armed) {
         held = inject_serve_cmd(k, "site-wait sched-set") == 0 &&
@@ -10380,7 +10393,19 @@ static void kw_ss_handed(struct inject_serve *k, bool stats)
         joined = pthread_join(s.t, NULL) == EOK;
         if (held && joined && kw_ss_souls(&ss, &un_held))
             held = un_held > un0;
-        (void) inject_serve_cmd(k, "site-release sched-set");
+        if (stats) {
+            /* Bounded by the hold: the release below tells whether the change
+             * was still held when the count was read.
+             */
+            uint64_t until = test_mono_ns() + (uint64_t) (hold_ms / 2U) * 1000000ULL;
+
+            while (held && joined && (pin_waits = kw_handed_pin_waits(k, false)) < 1 &&
+                   test_mono_ns() < until)
+                sleep_ms(5);
+            ended = inject_serve_release_ended(k, "sched-set", hold_ms);
+        } else {
+            (void) inject_serve_cmd(k, "site-release sched-set");
+        }
 
         /* The change returns, which a reap waiting in place without reporting a
          * quiescent state would keep from happening.
@@ -10401,22 +10426,47 @@ static void kw_ss_handed(struct inject_serve *k, bool stats)
         if (!freed)
             sleep_ms(10);
     }
-    if (stats) {
+    if (stats)
         (void) kw_destroy_stats(2);
-        pin_waits = kw_handed_pin_waits(k, false);
-    }
-    snprintf(detail, sizeof detail,
+    snprintf(detail, n,
              "change rc %d %s; ssinfo %ld then %ld; unlisted %ld, %ld held, "
-             "%ld after; pin waits %d",
+             "%ld after; pin waits %d%s",
              s.rc_in, done ? "returned" : "did not return", ss0, ss, un0,
-             un_held, un, pin_waits);
-    check(armed && held && joined, what,
-          "fixture: the change was not held across the exit, or the thread "
-          "was freed while pinned");
-    if (armed && held && joined)
-        check(done && (s.rc_in == 0 || s.rc_in == ESRCH) && freed &&
-                  (!stats || pin_waits >= 1),
-              what, detail);
+             un_held, un, pin_waits, ended ? "" : "; hold ended first");
+    if (!armed || !held || !joined) {
+        snprintf(detail, n,
+                 "fixture: the change was not held across the exit, or the "
+                 "thread was freed while pinned");
+        return -1;
+    }
+    right = done && (s.rc_in == 0 || s.rc_in == ESRCH) && freed;
+    if (!ended && right)
+        return 0;
+    if (stats && pin_waits < 1)
+        snprintf(detail + strlen(detail), n - strlen(detail),
+                 "; the reap was not seen waiting for the held change's pin");
+    return right && (!stats || pin_waits >= 1) ? 1 : -1;
+}
+
+static void kw_ss_handed(struct inject_serve *k, bool stats)
+{
+    const char *what = stats ? "a destroy hands a held change its cleanup (stats)"
+                             : "a destroy hands a held change its cleanup";
+    char detail[192] = "";
+    int rc = 0;
+
+    if (stats && (kw_destroy_stats(1) != 0 || kw_handed_pin_waits(k, true) < 0)) {
+        (void) kw_destroy_stats(2);
+        test_skip(what, "destroy statistics or the pin-wait count unavailable");
+        return;
+    }
+    (void) kw_destroy_stats(2);
+    for (int i = 0; i < 3 && rc == 0; i++)
+        rc = kw_ss_handed_once(k, stats, detail, sizeof detail);
+    if (rc == 0)
+        snprintf(detail, sizeof detail,
+                 "fixture: the hold ended before the release every time");
+    check(rc == 1, what, detail);
     (void) fflush(stdout);
 }
 
