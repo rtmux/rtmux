@@ -29,6 +29,8 @@ struct pipe;
 #include <sys/poll.h>
 #include <devctl/tty.h>
 #include <devctl/common.h>
+#include <devctl/misc.h>
+#include <generated/autoconf.h>
 #include <sys/ioserv-devctl.h>
 #include <sys/ioserv.h>
 #include <sys/ftype.h>
@@ -426,6 +428,13 @@ static int pipe_stat(ioserv_context_t *ctp, pipe_attr_t *attr, struct stat *st)
     return EOK;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* Armed by DEVCTL_PIPE_DEBUG_FAIL_BLOCK: the next large blocking write that
+ * needs a waiting entry fails its allocation.
+ */
+static int block_fail_armed;
+#endif
+
 static int pipe_devctl(ioserv_context_t *ctp,
                        io_devctl_t *msg,
                        struct pipe_ocb *ocb)
@@ -449,6 +458,11 @@ static int pipe_devctl(ioserv_context_t *ctp,
     case (unsigned) DEVCTL_GET_MOUNT_FLAGS:
         val = 0;
         return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
+#ifdef CONFIG_DEBUG_INJECT
+    case DEVCTL_PIPE_DEBUG_FAIL_BLOCK:
+        __atomic_store_n(&block_fail_armed, 1, __ATOMIC_RELAXED);
+        return EOK;
+#endif
     default:
         return IOSERV_DEFAULT;
     }
@@ -907,11 +921,37 @@ static void check_writers(pipe_t *pipe)
         ioserv_notify_trigger(pipe->notify, (int) room, IOSERV_NOTIFY_OUTPUT);
 }
 
-/* block_client() - add a blocking entry for a client
+/* queue_client() - fill in and link a blocking entry for a client
  *
- * @blocked: pointer to list head @ctp: I/O service context @offset: byte offset
- * into the message @size: total transfer size requested @nbytes: bytes
- * remaining @tail: nonzero to append at end of list
+ * @blocked: pointer to list head @b: the entry @ctp: I/O service context
+ * @offset: byte offset into the message @size: total transfer size requested
+ * @nbytes: bytes remaining @tail: nonzero to append at end of list
+ */
+static void queue_client(blocked_t **blocked,
+                         blocked_t *b,
+                         ioserv_context_t *ctp,
+                         size_t offset,
+                         size_t size,
+                         size_t nbytes,
+                         int tail)
+{
+    b->rcvid = ctp->rcvid;
+    b->scoid = ctp->info.scoid;
+    b->coid = ctp->info.coid;
+    b->offset = offset;
+    b->size = size;
+    b->nbytes = nbytes;
+    if (tail) {
+        while (*blocked)
+            blocked = &(*blocked)->link;
+    }
+    b->link = *blocked;
+    *blocked = b;
+}
+
+/* block_client() - allocate and add a blocking entry for a client
+ *
+ * Arguments as queue_client(), less @b.
  *
  * Returns the new entry, or NULL on ENOMEM.
  */
@@ -924,20 +964,8 @@ static blocked_t *block_client(blocked_t **blocked,
 {
     blocked_t *b;
 
-    if ((b = malloc(sizeof(blocked_t)))) {
-        b->rcvid = ctp->rcvid;
-        b->scoid = ctp->info.scoid;
-        b->coid = ctp->info.coid;
-        b->offset = offset;
-        b->size = size;
-        b->nbytes = nbytes;
-        if (tail) {
-            while (*blocked)
-                blocked = &(*blocked)->link;
-        }
-        b->link = *blocked;
-        *blocked = b;
-    }
+    if ((b = malloc(sizeof(blocked_t))))
+        queue_client(blocked, b, ctp, offset, size, nbytes, tail);
     return b;
 }
 
@@ -1138,18 +1166,42 @@ static int pipe_service_write(ioserv_context_t *ctp,
     offset = (size_t) ctp->offset + sizeof(io_write_t);
     trans = !pipe->attr.nbytes;
     if (nbytes > AtomicSize) {
+        /* A blocking write above PIPE_BUF may move part of its data and wait
+         * for the rest. Its waiting entry is taken before any byte moves: one
+         * that could not be had after a partial move would leave the write
+         * nothing true to report, and a retry would write those bytes twice. A
+         * write the free room already holds whole never waits, so it takes no
+         * entry and cannot fail for want of one.
+         */
+        b = NULL;
+        if (!nonblock && BufferSize - (size_t) pipe->attr.nbytes < nbytes) {
+#ifdef CONFIG_DEBUG_INJECT
+            if (!__atomic_exchange_n(&block_fail_armed, 0, __ATOMIC_RELAXED))
+#endif
+                b = malloc(sizeof *b);
+            if (!b)
+                return ENOMEM;
+        }
         while (nbytes > count && (size_t) pipe->attr.nbytes != BufferSize) {
             chunk = write_to_pipe(pipe, ctp->rcvid, nbytes - count,
                                   offset + count, ctp);
             if (chunk > 0)
                 count += (size_t) chunk;
-            else if (!count)
-                return (int) -chunk;
             else
                 break;
             check_readers(pipe, trans);
             trans = 0;
         }
+        if (!count && chunk < 0) {
+            free(b);
+            return (int) -chunk;
+        }
+        if (b && count != nbytes && chunk >= 0) {
+            queue_client(&pipe->waiting[IOSERV_NOTIFY_OUTPUT], b, ctp,
+                         offset + count, nbytes, nbytes - count, !0);
+            return IOSERV_NOREPLY;
+        }
+        free(b);
     } else if (BufferSize - (size_t) pipe->attr.nbytes >= nbytes) {
         chunk = write_to_pipe(pipe, ctp->rcvid, nbytes, offset, ctp);
         if (chunk > 0)
@@ -1157,21 +1209,16 @@ static int pipe_service_write(ioserv_context_t *ctp,
         else
             return (int) -chunk;
         check_readers(pipe, trans);
+    } else if (!nonblock) {
+        if (!block_client(&pipe->waiting[IOSERV_NOTIFY_OUTPUT], ctp, offset,
+                          nbytes, nbytes, !0))
+            return ENOMEM;
+        return IOSERV_NOREPLY;
     }
-    if (!count && nonblock) {
-        error = EAGAIN;
-    } else if (count != nbytes && chunk >= 0 && !nonblock) {
-        b = block_client(&pipe->waiting[IOSERV_NOTIFY_OUTPUT], ctp,
-                         offset + count, nbytes, nbytes - count, !0);
-        if (!b)
-            error = ENOMEM;
-        else
-            error = IOSERV_NOREPLY;
-    } else {
-        _IO_SET_WRITE_NBYTES(ctp, count);
-        error = EOK;
-    }
-    return error;
+    if (!count && nonblock)
+        return EAGAIN;
+    _IO_SET_WRITE_NBYTES(ctp, count);
+    return EOK;
 }
 
 /* pipe_service_closeocb() - last-close handler for pipes and FIFOs

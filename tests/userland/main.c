@@ -2752,6 +2752,8 @@ static const struct mode modes[] = {
            thread_create_alloc_failure, FI_NONE),
     WINDOW("--disconnect-alloc-failure", "disconnect_under_alloc_failure",
            disconnect_under_alloc_failure, FI_NONE),
+    WINDOW("--pipe-write-alloc-failure", "pipe_write_alloc_failure",
+           pipe_write_alloc_failure, FI_NONE),
     CASE("--reply-fault", "[reply_fault]\n", test_reply_fault),
     CHILDV("--remote-ipc", 2, 2, mode_remote_ipc),
     CHILDV("--remote-ipc-ordinary", 2, 2, mode_remote_ipc),
