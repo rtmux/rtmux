@@ -123,21 +123,27 @@ void *rdecl vector_lookup2(vector_t *vec, unsigned id)
 }
 
 
+/* As vector_lookup2, but with found, the first object at or after id, whose
+ * index goes there. The size and the array are read once, in the order
+ * vector_slot needs: a walk that raced a grow sees the old array to its end.
+ */
 void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found)
 {
-    void *ptr;
+    unsigned nentries;
+    void **slots;
 
-    if (vec && (vec->nfree < vec->nentries)) {
-        while (id < vec->nentries) {
-            ptr = VECP2(ptr, vec, id);
-            if (found) {
-                if (ptr) {
-                    *found = id;
-                } else {
-                    id++;
-                    continue;
-                }
-            }
+    if (!vec)
+        return NULL;
+    nentries = __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE);
+    slots = rcu_dereference(vec->vector);
+    for (; id < nentries; id++) {
+        void *ptr = __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
+
+        ptr = ((uintptr_t) ptr & 1) ? NULL : VECAND(ptr, ~3UL);
+        if (!found)
+            return ptr;
+        if (ptr) {
+            *found = id;
             return ptr;
         }
     }
