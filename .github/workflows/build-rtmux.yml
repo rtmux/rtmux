@@ -325,10 +325,17 @@ jobs:
             run: make check-guest-misc
             packages: device-tree-compiler # boot-reserve's aligned case needs dtc
             experimental: true
-          # debug-inject's 1500 s and four modes of 600 s: 65 minutes.
+          # Four modes of 600 s: 40 minutes.
           - name: hart-watchdog
-            timeout: 80
+            timeout: 55
             run: make check-hart-watchdog
+            experimental: true
+          # Every fault-injection stage of the suite in one boot of up to
+          # 1500 s. Non-blocking until its intermittent cases stop failing on
+          # shared runners; promoting it makes every case added to the
+          # debug-inject mode block a merge.
+          - name: debug-inject
+            run: make check-debug-inject
             experimental: true
           - name: trace-modes
             run: make check-trace-modes QEMU_TRACE_TIMEOUT=300

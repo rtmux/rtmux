@@ -49,7 +49,7 @@ GUEST_DEPS = check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 .PHONY: check-boot-manifest check-loader-negative verify
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
-.PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-timer-modes check-hart-watchdog check-smp-bringup
+.PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-size-budget check-gap-anchors check-rt-extra check-irq-modes check-timer-modes check-hart-watchdog check-debug-inject check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline check-timer-overdue check-wait-many
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
@@ -901,8 +901,8 @@ IRQ_MODES = irq-notify irq-notify-suppress irq-notify-hold fdt-cpu-status \
             fdt-reserved-memory no-plic no-plic-seip no-plic-k3
 # Timer path modes, a leg of their own so the IRQ leg keeps its budget.
 TIMER_MODES = timebase-24mhz sstc-absent sstc-partial
-HART_WATCHDOG_MODES = debug-inject hart-watchdog hart-watchdog-console \
-                      hart-watchdog-idle roottask-wait-watch
+HART_WATCHDOG_MODES = hart-watchdog hart-watchdog-console hart-watchdog-idle \
+                      roottask-wait-watch
 # Bring-up: a crash during startup, a kernel run where it is not linked to run
 # or with RAM past its configured bounds, a guard page that splits a megapage
 # after startup, and for secondary harts a failed or late start, sparse hart
@@ -917,15 +917,10 @@ TRACE_MODES = tracelogger tracelogger-irq tracelogger-kcall tracelogger-pi
 
 # run-qemu-modes MODES TIMEOUT: boot every mode, then fail if any did, so one broken
 # mode does not hide how many of the group are broken.
-# debug-inject runs every stall and teardown stage of the suite in one boot:
-# 12 to 14 minutes on a quiet four-hart host, so it has a limit of its own.
-QEMU_DEBUG_INJECT_TIMEOUT ?= 1500
-
 define run-qemu-modes
 	$(Q)rc=0; for m in $(1); do \
 	    echo "  QEMU     $$m"; \
-	    t=$(2); [ "$$m" != debug-inject ] || t=$(QEMU_DEBUG_INJECT_TIMEOUT); \
-	    ./scripts/qemu-regress.sh --mode $$m --timeout $$t || { echo "  FAILED   $$m"; rc=1; }; \
+	    ./scripts/qemu-regress.sh --mode $$m --timeout $(2) || { echo "  FAILED   $$m"; rc=1; }; \
 	done; exit $$rc
 endef
 
@@ -949,6 +944,16 @@ check-reply-claim: check-qemu-deps
 check-hart-watchdog: $(GUEST_DEPS)
 	$(msg) CHECK "stall detector and hart watchdog modes"
 	$(call run-qemu-modes,$(HART_WATCHDOG_MODES),$(QEMU_BOOT_TIMEOUT))
+
+# Every fault-injection stage of the suite in one boot of a CONFIG_DEBUG_INJECT
+# kernel on four harts, among them a three-second interrupts-off stall of hart 1
+# the guest must survive. A case added to the mode runs here with no list to
+# update. The boot takes 10 to 14 minutes on a four-hart host, so it has a limit
+# of its own.
+QEMU_DEBUG_INJECT_TIMEOUT ?= 1500
+check-debug-inject: $(GUEST_DEPS)
+	$(msg) CHECK "fault-injection stages (debug-inject kernel, 4 harts)"
+	$(Q)./scripts/qemu-regress.sh --mode debug-inject --timeout $(QEMU_DEBUG_INJECT_TIMEOUT)
 
 check-smp-bringup: $(GUEST_DEPS)
 	$(msg) CHECK "secondary-hart bring-up modes"
