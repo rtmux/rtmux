@@ -289,28 +289,23 @@ int process_destroy_call(pid_t pid)
 
     /* The kernel refuses (EAGAIN) while a roottask thread is inside a
      * query_object() on this process, or while it is being moved to a new
-     * parent (kext_reparent); those windows are short, so yield and retry.
-     * Releasing the roottask slot before the kernel half is really gone would
-     * strand a live process (see root_proc_lock).
+     * parent (kext_reparent). A root_proc_lock caller stays inside the query
+     * while it waits for the process lock, so the refusal lasts as long as that
+     * lock's holder keeps it, and the holder may run at a lower priority than
+     * this thread. Retry until the kernel takes the destroy, sleeping between
+     * tries: a yield runs only equal priorities, and giving up would leave the
+     * process alive with nothing to destroy it later. Releasing the roottask
+     * slot before the kernel half is really gone would strand a live process
+     * (see root_proc_lock). No caller holds the lock of the process it
+     * destroys, so the wait cannot be on itself.
      */
-    for (unsigned tries = 0;; tries++) {
-        rc = (int) (syscall_priv(__KSYS_PRIV_PROCESS_DESTROY,
-                                 (void *) (uintptr_t) pid));
-        if ((rc != EAGAIN && rc != -EAGAIN) || tries >= 100000)
-            break;
-        (void) __sched_yield();
-    }
+    rc = teardown_call(__KSYS_PRIV_PROCESS_DESTROY, (void *) (uintptr_t) pid,
+                       "process destroy");
 
-    /* Retries exhausted: the kernel half is still alive, so keep the slot.
-     * ESRCH means the pid is stale or another destroy owns the teardown, which
+    /* ESRCH means the pid is stale or another destroy owns the teardown, which
      * may still be running; that destroy releases the slot when it succeeds.
      */
-    if (rc == EAGAIN || rc == -EAGAIN)
-        root_warn(
-            "process destroy: pid %d still refused (EAGAIN) after retries; "
-            "left alive\n",
-            (int) pid);
-    if (rc == EAGAIN || rc == -EAGAIN || rc == ESRCH || rc == -ESRCH)
+    if (rc == ESRCH || rc == -ESRCH)
         return rc;
 
     /* Release the roottask-side per-process slot once the kernel half is gone.
