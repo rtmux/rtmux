@@ -2847,6 +2847,8 @@ static const struct mode modes[] = {
     WINDOW("--remote-pin", "remote_pin", remote_pin_window, FI_THREE),
     WINDOW("--attach-races", "attach_races", attach_races, FI_THREE),
     WINDOW("--attach-souls", "attach_souls", attach_souls, "fault injection required"),
+    WINDOW("--attach-held-grace", "attach_held_grace", attach_held_grace,
+           "four harts and fault injection required"),
     WINDOW("--cred-alloc-failure", "cred_alloc_failure", cred_alloc_failure,
            "root and fault injection required"),
     CASE("--keydata-cap", "[keydata_cap]\n", test_keydata_cap_holder),

@@ -885,11 +885,24 @@ static bool inject_stall_claim(enum inject_site site,
     return prp && inject_stall_claim_pid(site, prp->pid, end);
 }
 
-/* Harts spinning in inject_stall_until, and per hart the grace-period waits
- * that found one (INJECT_OP_RCU_STALL_WAITS).
+/* Harts spinning in inject_stall_until or an IPI_DEBUG_SPIN, and per hart the
+ * grace-period waits that found one (INJECT_OP_RCU_STALL_WAITS).
  */
 static atomic_ullong stall_harts;
 static atomic_uint rcu_stall_waits[CONFIG_PROCESSORS_MAX];
+
+/* Mark this hart as held by an injected interrupts-off spin (IPI_DEBUG_SPIN),
+ * or no longer: a grace-period wait that this spin holds up is then counted.
+ */
+void inject_spin_stalls(bool on)
+{
+    if (on)
+        atomic_fetch_or_explicit(&stall_harts, 1ULL << get_cpunum(),
+                                 memory_order_release);
+    else
+        atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
+                                  memory_order_release);
+}
 
 /* From rcu_sched_wait() per pass on hart cpu: count the wait once cpu is seen
  * stalled.

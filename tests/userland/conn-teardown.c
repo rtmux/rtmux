@@ -1944,3 +1944,279 @@ int attach_souls(void)
     (void) channel_destroy(chid);
     return 0;
 }
+
+/* --attach-held-grace: an attach that reaps dead connections must not wait for
+ * a grace period a hart held with interrupts off keeps from ending.
+ *
+ * Detached connections of a plain channel stay in its server's slots until a
+ * later attach reaps them (connect_reclaim_dead), and their souls are freed
+ * after a grace period. This process attaches ATTACH_HELD_DROPS connections to
+ * a channel of its own and detaches them, which leaves more of them to reap
+ * than the kernel lets wait for a grace period, and has a helper hold
+ * ATTACH_HELD_HART with interrupts off for ATTACH_HELD_MS. A thread there makes
+ * kernel calls in a loop, so the hold mostly lands inside one, which no grace
+ * period can then end before (one that lands in user mode holds none). The next
+ * attach, from another hart, reaps them and is timed: an attach that waits for
+ * the grace period takes the rest of the hold, which ATTACH_HELD_LIMIT_NS lies
+ * far below. A trial counts when the loop on the held hart has stood still for
+ * ATTACH_HELD_STILL_NS before the attach, at least ATTACH_HELD_LEFT_NS of the
+ * hold is left when the attach starts (counted from the loop's last move, so a
+ * thread descheduled until late in the hold cannot pass an attach that waits
+ * out its end), and a grace-period wait on this thread's hart found the held
+ * hart pending during the hold (the kernel's count of such waits,
+ * INJECT_OP_RCU_STALL_WAITS): a hold that landed in user mode, or a loop that
+ * only stood still as it was descheduled, holds up no grace period, and the
+ * attach would be fast on any kernel. Once the hold is over, the reaped souls
+ * and the slots must be given back within ATTACH_HELD_RECOVER_MS, as further
+ * attaches reap. The helper is started beforehand and the hold asked of it
+ * without waiting: a process spawned or reaped during the hold would wait it
+ * out.
+ * Return value: TC_EXIT_SKIP without four harts and fault injection, else 0.
+ */
+#define ATTACH_HELD_DROPS 16
+#define ATTACH_HELD_HART 2
+#define ATTACH_HELD_MS 50
+#define ATTACH_HELD_TRIALS 6
+#define ATTACH_HELD_LIMIT_NS 10000000L /* the attach's bound */
+#define ATTACH_HELD_STILL_NS 2000000L /* a loop this still is held */
+#define ATTACH_HELD_LEFT_NS 20000000L  /* hold left at the attach, at least */
+#define ATTACH_HELD_RECOVER_MS 2000
+#define ATTACH_HELD_MAIN_HART 1 /* this thread's hart */
+#define ATTACH_HELD_HELPER_MASK 8U /* the inject helper's */
+
+struct attach_held_loop {
+    atomic_ulong count;
+    atomic_int stop, unpinned;
+};
+
+static void *attach_held_spin(void *arg)
+{
+    struct attach_held_loop *l = arg;
+
+    if (test_pin_mask(1U << ATTACH_HELD_HART) != 0)
+        atomic_store(&l->unpinned, 1);
+    while (!atomic_load_explicit(&l->stop, memory_order_relaxed)) {
+        (void) sched_yield();
+        atomic_fetch_add_explicit(&l->count, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static long attach_held_now_ns(void)
+{
+    struct timespec ts;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+
+/* Wait, up to limit_ns, until the loop's count stays put for
+ * ATTACH_HELD_STILL_NS (still) or moves (!still); true if it did. With still,
+ * *last is when the count last moved, at or before the hold began.
+ */
+static bool attach_held_wait(struct attach_held_loop *l, bool still,
+                             long limit_ns, long *last)
+{
+    long start = attach_held_now_ns(), since = start, now;
+    unsigned long seen = atomic_load(&l->count), c;
+
+    while ((now = attach_held_now_ns()) - start < limit_ns) {
+        c = atomic_load(&l->count);
+        if (!still && c != seen)
+            return true;
+        if (c != seen) {
+            seen = c;
+            since = now;
+        } else if (still && now - since >= ATTACH_HELD_STILL_NS) {
+            *last = since;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int attach_held_attach(int chid)
+{
+    return connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL,
+                          RTMUX_FLG_COF_NOSHARE);
+}
+
+/* One trial: the attach's time in ns, -1 when the hold could not be set up, was
+ * not seen before the attach, had less than ATTACH_HELD_LEFT_NS left at it or
+ * held up no grace period on this hart, -2 on a failed attach (one of the
+ * drops' included). moved says the held hart ran again before the attach
+ * returned.
+ */
+static long attach_held_trial(struct inject_serve *srv,
+                              struct attach_held_loop *l,
+                              int chid,
+                              bool *moved)
+{
+    char line[64], stat[48];
+    int coids[ATTACH_HELD_DROPS], coid, n = 0, waits;
+    unsigned long c0, c1;
+    long t0, t1, start = 0, left = 0, rc = -1;
+
+    *moved = false;
+    for (; n < ATTACH_HELD_DROPS; n++)
+        if ((coids[n] = attach_held_attach(chid)) == -1)
+            break;
+    for (int i = n; i > 0;)
+        (void) __connect_detach((uint64_t) coids[--i]);
+    /* Fewer drops may leave too few to reap for the grace period. */
+    if (n < ATTACH_HELD_DROPS)
+        return -2;
+    if (!attach_held_wait(l, false, 1000000000L, NULL))
+        return -1;
+    snprintf(stat, sizeof stat, "rcu-stall-waits %d reset",
+             ATTACH_HELD_MAIN_HART);
+    if (inject_serve_stat(srv, stat, "rcu-stall-waits=") < 0)
+        return -1;
+    snprintf(line, sizeof line, "spin-irqoff %d %d\n", ATTACH_HELD_HART,
+             ATTACH_HELD_MS);
+    inject_serve_send(srv, line);
+    if (attach_held_wait(l, true, ATTACH_HELD_MS * 1000000L / 2, &start)) {
+        c0 = atomic_load(&l->count);
+        t0 = attach_held_now_ns();
+        /* The hold began at start or later, so it ends no earlier than this. */
+        left = start + ATTACH_HELD_MS * 1000000L - t0;
+        coid = attach_held_attach(chid);
+        t1 = attach_held_now_ns();
+        c1 = atomic_load(&l->count);
+        if (coid == -1)
+            rc = -2;
+        else {
+            (void) __connect_detach((uint64_t) coid);
+            rc = left >= ATTACH_HELD_LEFT_NS ? t1 - t0 : -1;
+            *moved = c0 != c1;
+        }
+    }
+    /* The hold's status line, then the loop running again. */
+    if (!inject_serve_line(srv, line, sizeof line) || atoi(line) != 0)
+        rc = rc == -2 ? rc : -1;
+    (void) attach_held_wait(l, false, 4L * ATTACH_HELD_MS * 1000000L, NULL);
+    waits = inject_serve_stat(srv, stat, "rcu-stall-waits=");
+    if (rc >= 0 && waits <= 0)
+        rc = -1;
+    return rc;
+}
+
+int attach_held_grace(void)
+{
+    const char *name = "an attach that reaps does not wait for a held hart";
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    struct attach_held_loop l = {0};
+    char detail[256];
+    size_t len = 0;
+    long before = -1, after = -1, ns, worst = -1;
+    int chid = -1, coid = -1, kfd = -1, valid = 0, failed = 0, waited;
+    bool measured = false;
+    pthread_t spinner;
+    bool have_spinner = false;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if (inject_serve_start_on(&srv, ATTACH_HELD_HELPER_MASK) != 0) {
+        test_fail("attach held grace fixture",
+                  "the inject helper did not start");
+        return 0;
+    }
+    if (test_pin_mask(1U << ATTACH_HELD_MAIN_HART) != 0) {
+        test_fail("attach held grace fixture",
+                  "this thread could not be pinned");
+        goto out;
+    }
+    if ((chid = channel_create(0)) == -1) {
+        test_fail("attach held grace fixture", strerror(errno));
+        goto out;
+    }
+    /* Open once: each open would leave a connection of its own to reap. */
+    kfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+    if (kstats_quiet(kfd, &used_key, &before, 1) != 0) {
+        test_fail("attach held grace fixture", "no kstats sample");
+        goto out;
+    }
+    if (pthread_create(&spinner, NULL, attach_held_spin, &l) != 0) {
+        test_fail("attach held grace fixture", "pthread_create failed");
+        goto out;
+    }
+    have_spinner = true;
+    if (!attach_held_wait(&l, false, 1000000000L, NULL) ||
+        atomic_load(&l.unpinned)) {
+        test_fail("attach held grace fixture",
+                  "the loop on the held hart did not start there");
+        goto out;
+    }
+    /* A first trial, not counted: under QEMU it also pays for translating the
+     * paths it runs for the first time.
+     */
+    {
+        bool moved;
+
+        ns = attach_held_trial(&srv, &l, chid, &moved);
+        failed += ns == -2;
+        len = (size_t) snprintf(detail, sizeof detail, "(first %ld%s) ", ns,
+                                moved ? "+" : "");
+    }
+    for (int i = 0; i < ATTACH_HELD_TRIALS; i++) {
+        bool moved;
+
+        ns = attach_held_trial(&srv, &l, chid, &moved);
+        if (ns == -2)
+            failed++;
+        if (ns >= 0) {
+            valid++;
+            worst = ns > worst ? ns : worst;
+        }
+        if (len < sizeof detail)
+            len += (size_t) snprintf(detail + len, sizeof detail - len,
+                                     "%s%ld%s", i ? " " : "", ns,
+                                     moved ? "+" : "");
+    }
+    printf("  INFO  attach held grace: attach ns per trial (-1: hold not "
+           "seen or held up no grace period, +: the held hart ran again by "
+           "its end) %s; hold %d ms on hart %d\n",
+           detail, ATTACH_HELD_MS, ATTACH_HELD_HART);
+    if (!valid) {
+        test_fail(name, "no trial's hold held up a grace period");
+        goto out;
+    }
+    snprintf(detail, sizeof detail,
+             "%d of %d trials held up a grace period; slowest attach %ld ns (limit %ld), "
+             "%d attaches failed",
+             valid, ATTACH_HELD_TRIALS, worst, ATTACH_HELD_LIMIT_NS, failed);
+    check(failed == 0 && worst < ATTACH_HELD_LIMIT_NS, name, detail);
+
+    /* With the hold over, attaches reap the rest and the deferred souls are
+     * freed: one connection left, the last attached.
+     */
+    for (waited = 0; waited <= ATTACH_HELD_RECOVER_MS; waited += 10) {
+        if (coid != -1)
+            (void) __connect_detach((uint64_t) coid);
+        coid = attach_held_attach(chid);
+        measured = kstats_quiet(kfd, &used_key, &after, 1) == 0;
+        if (measured && after <= before + 1)
+            break;
+        sleep_ms(10);
+    }
+    snprintf(detail, sizeof detail,
+             "%s %ld before, %ld after %d ms (one attached, read %d)",
+             used_key, before, after, waited, measured);
+    check(coid != -1 && measured && after <= before + 1,
+          "the reaped connections are freed once the hold is over", detail);
+out:
+    if (have_spinner) {
+        atomic_store(&l.stop, 1);
+        (void) pthread_join(spinner, NULL);
+    }
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (kfd >= 0)
+        (void) close(kfd);
+    inject_serve_stop(&srv);
+    (void) test_pin_mask(~0U);
+    return 0;
+}

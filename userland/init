@@ -346,6 +346,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # gives up its master with its own last detach.
     stage suite --attach-races
     stage suite --attach-souls
+    # An attach that reaps dead connections must not wait for a grace period
+    # that a hart held with interrupts off keeps from ending.
+    stage suite --attach-held-grace
     stage suite --cred-alloc-failure
     # A wrong message key checked against a secret re-minted under it must not
     # spend the new secret's budget.
