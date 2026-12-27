@@ -2051,17 +2051,32 @@ priority cases check the spawner's, the loan on exit, and the priorities
 ThreadDestroy refuses to store.
 
 Open: a libc pool worker still keeps as its base the priority of the client
-whose request grew the pool. Until it exits it serves everyone at no less than
-that, in roottask and in the other pool servers, so a worker based above a
-periodic task delays it for as long as each request runs.
+whose request grew the pool. The worker that grows a pool has just received a
+request, and a thread created while its creator serves one inherits the
+client's priority (`kernel/thread/lifecycle.c`). Until it exits it serves
+everyone at no less than that, in roottask and in the other pool servers, so a
+worker based above a periodic task delays it for as long as each request runs.
+A pool started at SCHED_FIFO 10 and grown by a SCHED_FIFO 62 request gives the
+new worker base 62. Creating every worker with an explicit attribute holding
+the starter's base, fixed at `thread_pool_start`, gives it 10 and keeps
+syscall-testing passing on four harts, but on one hart it fails three of the
+capgate suite's object-count checks and the signals suite's `eintr_remote`, the
+same on two runs. Those suites run at SCHED_FIFO 20, where the sync suite leaves
+them, above roottask's round-robin 10. A request loan ends at the reply, so a
+worker based below its client goes back from its reply to its next receive only
+once the client blocks. The pool counts it as busy until then, so the client's
+next requests can grow the pool inside the checks' count windows: the failing
+timer check saw one more timer, which each new thread allocates. The workers that those suites now share roottask with,
+grown at 20 or 62, make that return at once. Removing the inversion therefore
+also needs a worker to keep the priority of the request it served until it is
+back in its receive, or servers based at or above their clients.
 
 Open: every thread exit, not only a process's last, overwrites the process's
 termination priority with what the exiting thread would pass to a new thread
-(its client's priority while it serves a request, else its base). A high-based
-pool worker that exits leaves that on the server's later disconnect notices
-until another thread exits. Giving new workers the pool
-starter's scheduling instead lowered roottask's below its usual clients and made
-the suite's thread-count checks fail.
+(its client's priority while it serves a request, else its base;
+`ksys_thread_destroy` in `kernel/sched/thread.c`). A high-based pool worker that
+exits leaves that on the server's later disconnect notices until another thread
+exits.
 
 The following inventory summarizes selected, previously recorded deadline
 observations. Clock modes and image identities are unrecorded where indicated.
