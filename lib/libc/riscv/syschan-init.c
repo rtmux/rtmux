@@ -13,7 +13,6 @@
  */
 
 #include <stdalign.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <string.h>
@@ -24,10 +23,40 @@
 #include <sys/_pthreadtypes.h>
 #include <pthread.h>
 #include <errno.h>
+#include <time.h>
 
 #include "signal-state.h"
 
 static int __rtmux_syschan_chid = -1;
+
+/* End an image whose system thread cannot start, before main: it could take no
+ * signal, and those carried over its exec (a stop among them) would be lost.
+ * Status 127 is what a caller already reads as an image that could not start.
+ * The diagnostic is one write, so it does not interleave with another writer,
+ * under a one-second timeout that a responsive server honors: standard error
+ * may be a full pipe whose reader waits for this exit. The timeout is disarmed
+ * after the write, or a write that never waited would leave it to the exit's
+ * own send.
+ */
+static _Noreturn void syschan_fail(const char *step)
+{
+    static const char head[] = "libc: no system thread: ";
+    char line[sizeof head + 32];
+    size_t n = strlen(step);
+    uint64_t ns = 1000000000ULL;
+
+    if (n > sizeof line - sizeof head)
+        n = sizeof line - sizeof head;
+    memcpy(line, head, sizeof head - 1);
+    memcpy(line + sizeof head - 1, step, n);
+    line[sizeof head - 1 + n] = '\n';
+    (void) __timer_timeout_r(CLOCK_MONOTONIC,
+                             RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
+                             &ns, NULL);
+    (void) write(STDERR_FILENO, line, sizeof head + n);
+    (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    _exit(127);
+}
 
 /* Start of the auxiliary vector, for __libc_auxv_get(). Any start file that
  * sets environ to the initial envp before calling __rtmux_syschan_init() gets
@@ -119,7 +148,7 @@ int cpuid(void)
 
 void __rtmux_syschan_init(void)
 {
-    int chid, coid, rc;
+    int chid, rc;
     struct _proc_syschan msg;
     struct _proc_syschan_reply reply;
     iov_t siov, riov;
@@ -161,17 +190,13 @@ void __rtmux_syschan_init(void)
      */
     chid = channel_create(RTMUX_FLG_CHF_FIXED_PRIORITY);
     if (chid == -1)
-        return;
+        syschan_fail("channel_create failed");
 
     __rtmux_syschan_chid = chid;
 
-    /* Connect to roottask to register the system channel */
-    coid =
-        connect_attach(0, ROOTTASK_PID, ROOTTASK_CHID, RTMUX_SIDE_CHANNEL, 0);
-    if (coid == -1)
-        return;
-
-    /* Tell roottask about our system channel */
+    /* Tell roottask about our system channel, over the connection every process
+     * has to it (an attach of its own would only share that one).
+     */
     msg.type = _PROC_SYSCHAN;
     msg.subtype = 0;
     msg.chid = chid;
@@ -179,18 +204,14 @@ void __rtmux_syschan_init(void)
     SETIOV(&siov, &msg, sizeof(msg));
     SETIOV(&riov, &reply, sizeof(reply));
 
-    memset(&reply, 0, sizeof reply); /* no signals if the send fails */
-    (void) msg_sendv(coid, &siov, 1, &riov, 1);
+    memset(&reply, 0, sizeof reply);
+    if (msg_sendv(ROOTTASK_COID, &siov, 1, &riov, 1) == -1)
+        syschan_fail("registration failed");
 
     /* The signals kept for this image until now, before the system thread can
      * receive anything newer.
      */
     __libc_signal_carried(reply.sigs, (pid_t) reply.sender);
-
-    /* Detach the temporary connection — roottask has stored the kernel channel
-     * pointer in prp->sys_chp
-     */
-    __connect_detach((uint64_t) coid);
 
     /* Spawn the system thread */
     memset(&attr, 0, sizeof(attr));
@@ -209,9 +230,11 @@ void __rtmux_syschan_init(void)
      * the process was started with, not at the kernel's notification priority.
      */
     rc = __thread_create(0, (void *) __systhrd_entry, NULL, &attr);
+    if (rc == -1)
+        syschan_fail("thread create failed");
 
     /* A stop the image started with stops it before main runs: the system
      * thread carries it out first thing, holding this thread.
      */
-    __libc_signal_carried_wait(rc != -1);
+    __libc_signal_carried_wait();
 }

@@ -68,7 +68,14 @@ status files; `/sys/log` (mode 0400, root only) is roottask's log ring.
 
 Handlers do not interrupt the target thread. libc runs them on a per-process
 system thread, so a handler runs concurrently with the main thread, at the
-process's starting scheduling priority. `SA_SIGINFO` handlers receive
+process's starting scheduling priority. A process whose system thread cannot
+start (its channel cannot be created or registered, or the thread cannot be
+created) exits with status 127 before `main`, as it could take no signal,
+after writing `libc: no system thread: ...` to standard error (the write is
+given a second; a stalled server for standard error can still hold it). The
+system thread counts against `RLIMIT_NTHR`, so a limit of 1, inherited by a
+child or kept across `exec`, stops every image from starting. `SA_SIGINFO`
+handlers receive
 `si_signo`, `si_code`, and `si_pid`, with no interrupted-context argument. A
 caught signal whose handler was installed without `SA_RESTART` ends an
 `open()` or a `read()` that a service is holding with `EINTR`. An `open()`

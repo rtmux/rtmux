@@ -27,7 +27,6 @@
 #define _RTMUX_LIBC_SIGNAL_STATE_H
 
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <sys/cdefs.h>
 #include <sys/types.h>
@@ -52,12 +51,12 @@ void __libc_signal_exec_inherit(uint64_t ignored, uint64_t blocked) __hidden;
 /* Act on the signals roottask kept for this image until it registered its
  * system channel (signal n at bit n of sigs, sent last by sender), before the
  * system thread is created and before main: no handler is installed yet. A stop
- * among them is left for the system thread; once the caller has tried to create
- * that thread, __libc_signal_carried_wait(created) waits for the stop to take
- * effect, or drops it.
+ * among them is left for the system thread; once the caller has created that
+ * thread, __libc_signal_carried_wait waits for the stop to take effect. An
+ * image whose system thread cannot start exits before main instead.
  */
 void __libc_signal_carried(uint64_t sigs, pid_t sender) __hidden;
-void __libc_signal_carried_wait(bool started) __hidden;
+void __libc_signal_carried_wait(void) __hidden;
 
 /* The system thread brackets each receive on the system channel with these, so
  * that an exec can stop it from taking a signal it would not live to deliver.
