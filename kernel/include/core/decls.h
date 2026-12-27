@@ -86,6 +86,16 @@ static inline uint64_t cycles_to_ns(uint64_t cyc, uint64_t cps)
     return cyc / cps * 1000000000ULL + cyc % cps * 1000000000ULL / cps;
 }
 
+/* At least ms milliseconds as clock cycles at cps cycles a second, counted from
+ * a sampled start: rounded up, plus the cycle the start may have been read at
+ * the end of, so even a 1 Hz clock waits out a whole cycle. ms * cps is split
+ * as above so that it does not wrap.
+ */
+static inline uint64_t ms_to_cycles_min(uint64_t ms, uint64_t cps)
+{
+    return cps / 1000U * ms + (cps % 1000U * ms + 999U) / 1000U + 1U;
+}
+
 void global_channel_gate_open(global_channel_t *gcp, process_t *creator);
 void global_channel_gate_transferred(process_t *prp,
                                      const void *object,

@@ -614,10 +614,11 @@ int kprintf_emergency(unsigned spins, const char *fmt, ...)
  */
 void kprintf_inject_hold(unsigned ms)
 {
-    uint64_t end = r_time() + (uint64_t) ms * (qtimeptr->cycles_per_sec / 1000);
+    uint64_t end;
 
     kprintf("inject: console lock held for %u ms\n", ms);
     kprintf_lock();
+    end = r_time() + ms_to_cycles_min(ms, qtimeptr->cycles_per_sec);
     while (r_time() < end)
         __asm__ volatile("" ::: "memory");
     kprintf_unlock();

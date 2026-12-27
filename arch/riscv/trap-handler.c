@@ -325,8 +325,8 @@ static void ipi_handler(void)
          * UINT32_MAX hangs for ever.
          */
         uint32_t ms = pcpu_array[cpu].pc_inject_spin_ms;
-        uint64_t per_ms = qtimeptr->cycles_per_sec / 1000;
-        uint64_t end = r_time() + (uint64_t) ms * per_ms;
+        uint64_t end =
+            r_time() + ms_to_cycles_min(ms, qtimeptr->cycles_per_sec);
 
         /* Tell intrevent_flush's debug watchdog this stall is deliberate. */
         inject_spin_begin();
