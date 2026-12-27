@@ -147,7 +147,12 @@ suites. Narrower entry points: `make check-rt`, `make check-formal`,
 `make check-lkl`, `make check-lkl-qemu`, `make check-lkl-differential`,
 `make posix-profile-boot-probe`, `make lkl-profile-smoke`. `make check-reply-claim`
 runs the focused debug-inject claim and rejected-arm cases on four harts by default;
-it requires every case to pass and fails on a skip. The testing entry
+it requires every case to pass and fails on a skip. `make check-debug-inject`
+boots `scripts/qemu-regress.sh --mode debug-inject` on a `CONFIG_DEBUG_INJECT`
+kernel with four harts and runs the suite's fault-injection stages in order. It
+stops at the first stage that fails and names it in the verdict. The
+`runtime (debug-inject)` CI leg runs it, and is non-blocking until its
+intermittent cases stop failing on shared runners. The testing entry
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
 
