@@ -183,6 +183,8 @@ INSTALL_BIN = syscall_testing \
               rt-latency/ist-drain-load \
               rt-latency/teardown-span \
               rt-latency/pte-span \
+              rt-latency/spawn-bss-0 \
+              rt-latency/spawn-bss-8m \
               lock-rank-stress/lock-rank-stress \
               namespace-roundtrip/namespace-roundtrip
 

@@ -20,13 +20,22 @@ PROBES = timer-jitter pi-inversion-xfail lkl-gate lkl-measure lkl-native-test \
          sporadic-budget logger-restart preempt-latency mutex-wake \
          mutex-uncontended icount-gate ipc-contention ist-drain-load \
          teardown-span pte-span irq-latency gpio-latency timer-coupling
-PROGS = $(BUILD_BASE)/rt-latency $(PROBES:%=$(BUILD_BASE)/%)
+# icount-gate's spawn fixtures: one source built with no bss pad and with 8
+# MiB of it, so the two programs differ in untouched bss alone.
+SPAWN_BSS = spawn-bss-0 spawn-bss-8m
+PROGS = $(BUILD_BASE)/rt-latency $(PROBES:%=$(BUILD_BASE)/%) \
+        $(SPAWN_BSS:%=$(BUILD_BASE)/%)
 SRCS = latency.c $(PROBES:%=%.c)
-OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
+OBJS = $(SRCS:%.c=$(OBJDIR)/%.o) $(SPAWN_BSS:%=$(OBJDIR)/%.o)
 
 all: $(PROGS)
 
 $(OBJDIR)/%.o: %.c
+	$(rtmux-cc)
+
+$(OBJDIR)/spawn-bss-0.o: CPPFLAGS += -DBSS_PAD_BYTES=0
+$(OBJDIR)/spawn-bss-8m.o: CPPFLAGS += -DBSS_PAD_BYTES=8388608
+$(SPAWN_BSS:%=$(OBJDIR)/%.o): $(OBJDIR)/%.o: spawn-bss.c
 	$(rtmux-cc)
 
 define probe-ld
@@ -39,6 +48,9 @@ $(BUILD_BASE)/rt-latency: $(OBJDIR)/latency.o $(CRT0_O) $(LIBC_SO)
 	$(probe-ld)
 
 $(PROBES:%=$(BUILD_BASE)/%): $(BUILD_BASE)/%: $(OBJDIR)/%.o $(CRT0_O) $(LIBC_SO)
+	$(probe-ld)
+
+$(SPAWN_BSS:%=$(BUILD_BASE)/%): $(BUILD_BASE)/%: $(OBJDIR)/%.o $(CRT0_O) $(LIBC_SO)
 	$(probe-ld)
 
 clean:

@@ -43,6 +43,11 @@
  * server made to fail, and each must end with the failure named, so a row that
  * would leave a thread blocked until the run's timeout is caught.
  *
+ * Before those it spawns and waits for two programs that differ only in 8 MiB
+ * of bss they never touch (spawn-bss-0 and spawn-bss-8m), and reports each
+ * spawn's lowest count, how many samples give it and the median as an info
+ * line: a spawn's count does not repeat closely enough to be gated.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -51,6 +56,7 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +64,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/rtmux-core.h>
+#include <sys/wait.h>
 #include <sys/syspage.h>
 
 #include "../outcome.h"
@@ -1378,6 +1385,69 @@ static int row_thread(uint64_t *out)
     return rc;
 }
 
+/* ---- spawn rows: a program spawned and waited for ---- */
+
+/* posix_spawn of path with no file actions or attributes, then waitpid for its
+ * exit: the load, the child's run to exit, and the teardown roottask does
+ * before it answers the wait, the unmap of the address space among it. The
+ * final reap comes after that answer, so it may fall outside the bracket. The
+ * two fixtures differ only in 8 MiB of bss the child never touches, so the
+ * difference between the rows is what that bss costs from spawn to wait return.
+ */
+static int spawn_wait(const char *path)
+{
+    char *argv[] = {(char *) path, NULL};
+    pid_t pid;
+    int status;
+
+    if (posix_spawn(&pid, path, NULL, NULL, argv, NULL) != 0)
+        return -1;
+    if (waitpid(pid, &status, 0) != pid)
+        return -1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *) a, y = *(const uint64_t *) b;
+
+    return (x > y) - (x < y);
+}
+
+/* The spawn rows are reported, not gated: a spawn crosses roottask's allocators
+ * and the process table, whose state moves from one spawn to the next, so its
+ * count moves by tens of thousands of instructions between samples and too few
+ * agree on the lowest for the gate's rule. The lowest, the number of samples at
+ * it and the median (the mean of the two middle samples, rounded down) are
+ * printed as an info line. A spawn or wait that fails is a failure.
+ */
+static int row_spawn(const char *path, const char *name)
+{
+    uint64_t v[ATTEMPTS], low;
+    int failed = 0, same = 0;
+
+    for (int s = -WARMUP; s < ATTEMPTS; s++) {
+        sync_to_tick();
+        uint64_t t0 = rd_instret();
+        failed |= spawn_wait(path);
+        uint64_t t1 = rd_instret();
+        if (s >= 0)
+            v[s] = net_count(t0, t1);
+    }
+    if (failed) {
+        printf("icount-gate: FAIL %s: a spawn or wait failed\n", name);
+        return -3;
+    }
+    (void) settled(v, ATTEMPTS, &low);
+    for (int i = 0; i < ATTEMPTS; i++)
+        same += v[i] == low;
+    qsort(v, ATTEMPTS, sizeof v[0], cmp_u64);
+    printf("icount-gate: info %s lowest %llu at %d of %d samples, median %llu\n",
+           name, (unsigned long long) low, same, ATTEMPTS,
+           (unsigned long long) ((v[ATTEMPTS / 2 - 1] + v[ATTEMPTS / 2]) / 2));
+    return scale_inexact ? -1 : 0;
+}
+
 int main(void)
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
@@ -1602,6 +1672,19 @@ int main(void)
             fails++;
     }
     timer_unload();
+
+    {
+        static const struct {
+            const char *path, *row;
+        } spawns[] = {
+            {"/bin/spawn-bss-0", "spawn-bss-0"},
+            {"/bin/spawn-bss-8m", "spawn-bss-8m"},
+        };
+
+        for (unsigned i = 0; i < sizeof spawns / sizeof spawns[0]; i++)
+            if (row_spawn(spawns[i].path, spawns[i].row) != 0)
+                fails++;
+    }
 
     fails += forced_failures();
     if (destroy_failures) {
