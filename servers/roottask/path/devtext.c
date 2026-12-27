@@ -803,7 +803,8 @@ void devtext_init(void)
         attr.stackaddr = text_watcher_stack;
         attr.stacksize = sizeof text_watcher_stack;
         attr.flags = PTHREAD_CREATE_DETACHED;
-        (void) __thread_create(0, text_watcher, NULL, &attr);
+        if (__thread_create(0, text_watcher, NULL, &attr) < 0)
+            crash();
     }
 
     ioserv_attach(dpp, NULL, "/dev/text", 0, 0, &text_connect_funcs,
