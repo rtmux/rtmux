@@ -553,6 +553,60 @@ static int sem_service_read(ioserv_context_t *ctp,
     return (error);
 }
 
+/* Answer a post that woke a waiter: the poster (rcvid poster, priority ppri)
+ * and the waiter (rcvid waiter, priority wpri). The poster stays this worker's
+ * client until it is answered, so its loan holds while the waiter is answered
+ * and ends with the poster's own reply. A worker based below the pair that
+ * answered the poster first could then lose its hart to a poster that spins
+ * before the waiter was answered. So the waiter is answered first when the two
+ * priorities differ: on a hart they share, the higher is dispatched first,
+ * though the waiter may start on another hart before the poster is answered.
+ *
+ * At equal priority that would queue the waiter ahead of the poster, and a
+ * running SCHED_FIFO poster must not lose its hart to a thread it wakes, so the
+ * poster is answered first. A worker based at or above the pair keeps running
+ * after the loan ends, as before: only a tick between the two replies could put
+ * it behind the poster. A worker based below holds its hart through both
+ * replies on a SCHED_FIFO base one above the pair, which the end of the loan
+ * leaves in force and no tick rotates, then restores its own scheduling. A
+ * SCHED_SPORADIC worker is never raised, as a policy change would reset its
+ * budget; it answers the waiter first, as does a pair at priority 255.
+ *
+ * The order is chosen from the priorities each client sent at, so a pair at 255
+ * or a client reprioritized since is answered in that snapshot's order, which
+ * can strand one only if its peer spins on the same hart at equal or lower
+ * priority, as it can on main.
+ */
+static void reply_post_and_waiter(int poster,
+                                  unsigned ppri,
+                                  int waiter,
+                                  unsigned wpri)
+{
+    struct sched_param saved, raised;
+    int policy;
+
+    if (wpri == ppri && (policy = __sched_get(0, 0, &saved)) != -1 &&
+        policy != SCHED_SPORADIC) {
+        if ((unsigned) saved.sched_priority >= ppri) {
+            msg_reply(poster, 0, NULL, 0);
+            msg_reply(waiter, 0, NULL, 0);
+            return;
+        }
+        memset(&raised, 0, sizeof raised);
+        raised.sched_priority = (int) ppri + 1;
+        if (__sched_set(0, 0, SCHED_FIFO, &raised) != -1) {
+            msg_reply(poster, 0, NULL, 0);
+            msg_reply(waiter, 0, NULL, 0);
+            (void) __sched_set(0, 0, policy, &saved);
+            return;
+        }
+    }
+
+    /* Unequal, sporadic, or no priority above the pair to raise to. */
+    msg_reply(waiter, 0, NULL, 0);
+    msg_reply(poster, 0, NULL, 0);
+}
+
 /* Handle client/libc "sem_post()". */
 static int sem_service_write(ioserv_context_t *ctp,
                              io_write_t *msg,
@@ -578,13 +632,8 @@ static int sem_service_write(ioserv_context_t *ctp,
         error = EOK;
     } else {
         pthread_mutex_unlock(&SemaphoreMutex);
-        if (pri > ctp->info.priority) {
-            msg_reply(rcvid, 0, NULL, 0);
-            msg_reply(ctp->rcvid, 0, NULL, 0);
-        } else {
-            msg_reply(ctp->rcvid, 0, NULL, 0);
-            msg_reply(rcvid, 0, NULL, 0);
-        }
+        reply_post_and_waiter(ctp->rcvid, (unsigned) ctp->info.priority, rcvid,
+                              pri);
         return (IOSERV_NOREPLY);
     }
     pthread_mutex_unlock(&SemaphoreMutex);
