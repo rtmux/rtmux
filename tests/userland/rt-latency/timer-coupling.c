@@ -10,24 +10,35 @@
  * and every other hart's arm and expiry that needs the lock.
  *
  * Topology (four harts): a probe thread on cpu1 sleeps to absolute deadlines
- * and records how late each wake is; a disturber thread on cpu0 (the boot
- * hart) or on cpu2 arms a timer and disarms it in a loop; the controller on
- * cpu3 loads the wheel with timers that never come due and orchestrates. The
- * disturber comes in two kinds. "early" arms the earliest timer of the wheel,
- * so each disarm walks every armed timer and each arm moves the hardware
- * deadline. "late" arms a timer behind all the others, so it takes and drops
- * the wheel lock the same number of times and walks nothing: it separates the
- * cost of sharing the queue from the cost of the walk. "spin" only burns its
- * hart in user mode and calls nothing: it separates both from the emulator's
- * scheduling of the harts. Each load is measured
- * with no disturber and with each kind on the boot hart and on cpu2. The
- * no-disturber row at the lightest load is the floor the others are read
- * against.
+ * and records how late each wake is; a disturber thread on cpu0 (the boot hart)
+ * or on cpu2 arms a timer and disarms it in a loop; the controller on cpu3
+ * loads the wheel with timers that never come due and orchestrates. The
+ * disturber comes in four kinds. "early" arms the earliest timer of the wheel,
+ * unless the probe's or a system timer is due sooner: a disarm rebuilds the
+ * cached earliest deadline only when the timer it removes holds it, and an arm
+ * earlier than the cached one moves the hardware deadline (from cpu2, a kick to
+ * the boot hart). disturber_rounds counts rounds, not kicks. "late" arms a
+ * timer behind all the others, so it takes and drops the wheel lock the same
+ * number of times and walks nothing: it separates the cost of sharing the queue
+ * from the cost of the walk. "lock" makes the same two kernel calls a round as
+ * "late" but reads its timer without a buffer (__timer_info), which takes and
+ * drops the process's timer table lock (vec_slock, a short lookup with
+ * interrupts off) and touches no wheel state: it enters the kernel at least as
+ * often as "late" without the arm and disarm path, so it separates working the
+ * wheel from entering the kernel. It does not separate contention on the wheel
+ * lock from the rest of that path (the copy-in, the deadline, the timer's own
+ * lock and the queue insert and unlink), which "late" also runs. Every timer
+ * here is on CLOCK_MONOTONIC; the time-of-day queue shares the wheel lock but
+ * is not exercised. "spin" only burns its hart in user mode and calls nothing:
+ * it separates all of them from the emulator's scheduling of the harts. Each
+ * load is measured with no disturber, with each kind on cpu2, and with "late"
+ * and "early" on the boot hart too. The no-disturber row at the lightest load
+ * is the floor the others are read against.
  *
  * Latencies under TCG are emulation-dependent, so the figures are reported and
  * not gated; the instruction-count rows of icount-gate give the exact cost of
- * the walk. Run it on the instruction-count clock (EMU_ICOUNT=1, four harts)
- * so the guest's own work, not the host's scheduling, sets the figures.
+ * the walk. Run it on the instruction-count clock (EMU_ICOUNT=1, four harts) so
+ * the guest's own work, not the host's scheduling, sets the figures.
  *
  * Output lines:
  *   timer-coupling: load=N disturb=KIND@WHO iterations=I period_ns=P
@@ -60,7 +71,7 @@
 #define ITERATIONS 400
 #define PERIOD_NS 500000L
 #define LOAD_MAX 1024
-enum { KIND_EARLY, KIND_LATE, KIND_SPIN };
+enum { KIND_EARLY, KIND_LATE, KIND_LOCK, KIND_SPIN };
 #define NS ((uint64_t) 1000000000)
 /* Sooner than any timer the system holds, so disarming it walks the wheel. */
 #define EARLIEST_NS ((uint64_t) 100000)
@@ -125,7 +136,7 @@ static void unload(void)
         (void) __timer_destroy((timer_t) timer_ids[--timer_loaded]);
 }
 
-/* Arm the earliest timer and disarm it, over and over. */
+/* Arm a timer and disarm it (KIND_LOCK: read it twice), over and over. */
 static void *disturber(void *arg)
 {
     unsigned cpu = (unsigned) (uintptr_t) arg & 0xff;
@@ -148,7 +159,13 @@ static void *disturber(void *arg)
     }
     atomic_store(&disturb_ready, 1);
     while (!atomic_load(&disturb_stop)) {
-        if (kind != KIND_SPIN) {
+        if (kind == KIND_LOCK) {
+            if (__timer_info(0, (timer_t) id, 0, NULL) == -1 ||
+                __timer_info(0, (timer_t) id, 0, NULL) == -1) {
+                atomic_store(&setup_failed, 1);
+                break;
+            }
+        } else if (kind != KIND_SPIN) {
             if (__timer_settime((timer_t) id, 0, &on, NULL) == -1 ||
                 __timer_settime((timer_t) id, 0, &off, NULL) == -1) {
                 atomic_store(&setup_failed, 1);
@@ -169,7 +186,8 @@ static int cmp_long(const void *a, const void *b)
     return (av > bv) - (av < bv);
 }
 
-/* Sleep to absolute deadlines PERIOD_NS apart and record each wake's lateness. */
+/* Sleep to absolute deadlines PERIOD_NS apart and record each wake's lateness.
+ */
 static void *prober(void *arg)
 {
     uint64_t deadline, now;
@@ -231,8 +249,8 @@ static int await(atomic_int *flag)
     return -1;
 }
 
-/* One scenario: who disturbs (BOOT_CPU, OTHER_CPU or -1 for nobody) and
- * what it does (KIND_*).
+/* One scenario: who disturbs (BOOT_CPU, OTHER_CPU or -1 for nobody) and what it
+ * does (KIND_*).
  */
 static int run_case(int load, int who, int kind)
 {
@@ -244,8 +262,10 @@ static int run_case(int load, int who, int kind)
         snprintf(name, sizeof name, "none");
     else
         snprintf(name, sizeof name, "%s@%s",
-                 kind == KIND_SPIN ? "spin"
-                                   : kind == KIND_LATE ? "late" : "early",
+                 kind == KIND_SPIN   ? "spin"
+                 : kind == KIND_LOCK ? "lock"
+                 : kind == KIND_LATE ? "late"
+                                     : "early",
                  who == BOOT_CPU ? "boot" : "cpu2");
 
     atomic_store(&disturb_stop, 0);
@@ -289,7 +309,8 @@ int main(void)
         int who, kind;
     } cases[] = {{-1, KIND_EARLY},       {OTHER_CPU, KIND_SPIN},
                  {BOOT_CPU, KIND_LATE},  {OTHER_CPU, KIND_LATE},
-                 {BOOT_CPU, KIND_EARLY}, {OTHER_CPU, KIND_EARLY}};
+                 {BOOT_CPU, KIND_EARLY}, {OTHER_CPU, KIND_EARLY},
+                 {OTHER_CPU, KIND_LOCK}};
 
     if (pin_to_cpu(OTHER_CPU) == -1 || pin_to_cpu(CTRL_CPU) == -1) {
         printf("timer-coupling: SKIP needs at least 4 harts\n");
