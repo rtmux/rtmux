@@ -13,6 +13,9 @@
 #include <core/globals.h>
 #include <page-refresh.h> /* cpu_tlb_flush_poll */
 #include "sbi.h"
+#ifdef CONFIG_DEBUG_INJECT
+#include <private/inject.h> /* inject_dbgprint_polled */
+#endif
 
 /* __KSYS_DBGPRINT: print a user buffer to the console. SBI DBCN cannot
  * translate a user VA, so the bytes stream through a kernel buffer in chunks,
@@ -46,7 +49,13 @@ int kdecl ksys_dbgprint(thread_t *act, struct kcall_args_dbgprint *kap)
         if (xfer_memcpy(buf, str, chunk) != 0)
             break;
         sbi_dbcn_write(buf, chunk);
+#ifdef CONFIG_DEBUG_INJECT
+        unsigned done = inject_tlb_done_now();
+#endif
         cpu_tlb_flush_poll();
+#ifdef CONFIG_DEBUG_INJECT
+        inject_dbgprint_polled(done);
+#endif
         str += chunk;
         len -= chunk;
     }

@@ -816,6 +816,20 @@ do.  A kernel call runs with interrupts off from entry to its return or its
 next restart, so the same holds for a call that user input can make long; the
 transfer paths end each step on a time budget (`XFER_BUDGET_US`) and restart.
 
+`inject tlb-held HART MS` (`INJECT_OP_TLB_FLUSH_HELD`, `CONFIG_DEBUG_INJECT`)
+holds a hart with interrupts off and shoots down across the hold, failing
+unless the ticket that call posted the hart was posted inside the hold,
+answered, and the call returned after the hold ended.  The `debug-inject`
+suite checks a 125 ms hold is waited out.  The `tlb-shootdown-late` QEMU mode
+runs a 64 KiB `dbgprint` on one hart while another unmaps pages of the same
+process, and requires the count of flush requests `ksys_dbgprint` answered
+between its chunks (`INJECT_OP_DBGPRINT_POLLS`) to rise during the print; then
+it requires a 125 ms hold not to be reported (tried again if the host stretched
+the wait past the limit) and a 1 s hold to be reported, naming the hart, no
+sooner than 250 ms and within 400 ms after, and waited out.  The held hart is
+hart 1, not the highest, and the line on how the wait ended must name it, not a
+later hart found already answered.
+
 `mm_mdestroy` takes a process's page directory out of its `address_t` under
 `as_slock` before `cpu_pgdir_free` frees it: a manipulation of that address
 space already in `cpu_pte_manipulate` holds `as_slock` across its walk and

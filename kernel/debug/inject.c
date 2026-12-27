@@ -69,10 +69,27 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_WAKE_CLAIM ||
            op == INJECT_OP_TAKE_RACE || op == INJECT_OP_SS_STATS ||
            op == INJECT_OP_DEFER_EXIT || op == INJECT_OP_EXIT_STATUS ||
-           op == INJECT_OP_TIMER_FIRE_HOLD;
+           op == INJECT_OP_TIMER_FIRE_HOLD || op == INJECT_OP_TLB_FLUSH_HELD ||
+           op == INJECT_OP_DBGPRINT_POLLS;
 }
 
 atomic_ullong inject_spin_state;
+_Atomic uint64_t inject_spin_began[CONFIG_PROCESSORS_MAX];
+_Atomic uint64_t inject_spin_ended[CONFIG_PROCESSORS_MAX];
+static _Atomic unsigned dbgprint_polls[CONFIG_PROCESSORS_MAX];
+
+unsigned inject_tlb_done_now(void)
+{
+    return atomic_load_explicit(&pcpu_array[get_cpunum()].pc_tlb_flush_done,
+                                memory_order_relaxed);
+}
+
+void inject_dbgprint_polled(unsigned done_before)
+{
+    if (inject_tlb_done_now() != done_before)
+        atomic_fetch_add_explicit(&dbgprint_polls[get_cpunum()], 1,
+                                  memory_order_relaxed);
+}
 
 static atomic_int exit_pid; /* 0 idle, positive pid armed, -1 busy */
 static atomic_int exit_deferred_pid;
@@ -3432,6 +3449,67 @@ static void inject_snapshot_window(const thread_t *act, unsigned op)
         inject_stall_tid(STALL_INJECT_SNAPSHOT, act);
 }
 
+extern unsigned cpu_tlb_flush_complete_probe(unsigned hart,
+                                             unsigned *ticket,
+                                             uint64_t *posted_at);
+
+/* INJECT_OP_TLB_FLUSH_HELD: hold hart with interrupts off for ms and, once it
+ * is inside the hold, shoot down every hart's TLB, so that a hold past the
+ * report limit is reported.
+ */
+static int inject_tlb_flush_held(uint64_t arg0, uint64_t arg1, unsigned self)
+{
+    uint64_t online = cpu_online_snapshot();
+    uint64_t cps = qtimeptr->cycles_per_sec;
+    uint64_t began, give_up, sent_at, waited, posted_at, ended, done_at;
+    unsigned ticket, hart, live = 0;
+
+    if (arg0 >= CONFIG_PROCESSORS_MAX || arg1 == 0 ||
+        arg1 > INJECT_SPIN_MAX_MS || !cps)
+        return -EINVAL;
+    hart = (unsigned) arg0;
+    for (unsigned c = 0; c < num_processors; c++)
+        live += cpu_in_mask(online, c) ? 1u : 0u;
+    if (hart == self || !cpu_in_mask(online, hart) || live < 2)
+        return -EINVAL;
+
+    began =
+        atomic_load_explicit(&inject_spin_began[hart], memory_order_acquire);
+    pcpu_array[hart].pc_inject_spin_ms = (unsigned) arg1;
+    pcpu_array[hart].pc_inject_hold_console = 0;
+    SENDIPI(hart, IPI_DEBUG_SPIN);
+
+    /* Interrupts on while waiting, so this hart answers others meanwhile. */
+    give_up = r_time() + cps; /* one second */
+    while (atomic_load_explicit(&inject_spin_began[hart],
+                                memory_order_acquire) == began) {
+        interrupt_enable();
+        interrupt_disable();
+        if ((int64_t) (r_time() - give_up) >= 0)
+            return -ETIMEDOUT;
+    }
+
+    sent_at = r_time();
+    (void) cpu_tlb_flush_complete_probe(hart, &ticket, &posted_at);
+    done_at = r_time();
+    waited = done_at - sent_at;
+
+    /* The ticket this call posted hart was posted inside the hold, answered,
+     * and the call returned after the hold ended: the hold ends before its hart
+     * takes the IPI, so its end is stored by now.
+     */
+    ended =
+        atomic_load_explicit(&inject_spin_ended[hart], memory_order_acquire);
+    if (!posted_at || (int64_t) (posted_at - sent_at) < 0 ||
+        (int64_t) (ended - posted_at) <= 0 || (int64_t) (done_at - ended) < 0 ||
+        (int) (atomic_load_explicit(&pcpu_array[hart].pc_tlb_flush_done,
+                                    memory_order_acquire) -
+               ticket) < 0)
+        return -EAGAIN;
+    waited = cycles_to_ns(waited, cps) / 1000U;
+    return waited > INT32_MAX ? INT32_MAX : (int) waited;
+}
+
 /* kext_debug_inject — the DEBUG_INJECT private call. */
 void kext_debug_inject(void *data)
 {
@@ -3480,6 +3558,16 @@ void kext_debug_inject(void *data)
         SENDIPI(hart, IPI_DEBUG_SPIN);
         break;
     }
+    case INJECT_OP_TLB_FLUSH_HELD:
+        ret = inject_tlb_flush_held(arg0, arg1, self);
+        break;
+    case INJECT_OP_DBGPRINT_POLLS:
+        ret = arg0 < CONFIG_PROCESSORS_MAX
+                  ? (int) (atomic_load_explicit(&dbgprint_polls[arg0],
+                                                memory_order_relaxed) &
+                           INT32_MAX)
+                  : -EINVAL;
+        break;
     case INJECT_OP_FAIL_NEXT_ALLOC:
         /* A pid past INT32_MAX would truncate to another process's pid. */
         if (arg0 >= KSTAT_SOUL_COUNT || arg1 > INT32_MAX) {

@@ -102,6 +102,14 @@ struct tlb_wait {
     bool has_deadline, late;
     const char *what;
     const void *from;
+#ifdef CONFIG_DEBUG_INJECT
+    /* INJECT_OP_TLB_FLUSH_HELD: with probe, the ticket posted probe_cpu and
+     * when (r_time; 0 if none).
+     */
+    bool probe;
+    unsigned probe_cpu, probe_ticket;
+    uint64_t probe_posted_at;
+#endif
 };
 
 #if CONFIG_PROCESSORS_MAX > 1
@@ -195,6 +203,12 @@ static unsigned tlb_flush_harts(const process_t *only,
             atomic_fetch_add_explicit(&pcpu_array[cpu].pc_tlb_flush_req, 1,
                                       memory_order_release) +
             1;
+#ifdef CONFIG_DEBUG_INJECT
+        if (w->probe && cpu == w->probe_cpu) {
+            w->probe_ticket = ticket[hi];
+            w->probe_posted_at = r_time();
+        }
+#endif
         SENDIPI(cpu, IPI_TLB_FLUSH);
         sent++;
     }
@@ -332,6 +346,26 @@ unsigned cpu_tlb_flush_adp(const void *adp)
 
     return tlb_flush_harts(NULL, adp, &w);
 }
+
+#ifdef CONFIG_DEBUG_INJECT
+/* cpu_tlb_flush_complete that also gives the ticket it posted hart and when
+ * (r_time, 0 if none), for INJECT_OP_TLB_FLUSH_HELD.
+ */
+unsigned cpu_tlb_flush_complete_probe(unsigned hart,
+                                      unsigned *ticket,
+                                      uint64_t *posted_at)
+{
+    struct tlb_wait w = {.what = __func__,
+                         .from = __builtin_return_address(0),
+                         .probe = true,
+                         .probe_cpu = hart};
+    unsigned sent = tlb_flush_harts(NULL, NULL, &w);
+
+    *ticket = w.probe_ticket;
+    *posted_at = w.probe_posted_at;
+    return sent;
+}
+#endif
 
 /* As cpu_tlb_flush_adp, waiting until deadline (r_time) at most, with no
  * report: false if a hart had not flushed by then, and may still use the old

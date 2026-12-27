@@ -778,6 +778,10 @@ Options:
                     stopped guest),
                     startup-crash (CONFIG_DEBUG_INJECT=y; crash during startup,
                     expect the message and "1 arrived, 1 expected" in the dump),
+                    tlb-shootdown-late (CONFIG_DEBUG_INJECT=y; a long
+                    debug print across TLB shootdowns, then hold hart 1
+                    across one below and past the report limit, expect
+                    one report, naming hart 1, near the limit),
                     load-pa-mismatch (the flat image of a K3 kernel, linked at
                     0x102200000, which QEMU loads at 0x80200000; startup must
                     crash naming both addresses instead of hanging),
@@ -3198,6 +3202,92 @@ report_spawn_storm_cost()
     return $rc
 }
 
+# check_tlb_shootdown_late LOG: the report limit is fixed here, not read back
+# from the kernel's messages. The kernel counted flush requests that dbgprint
+# answered between its chunks during the long print. Only lines from the test's
+# own shootdowns (cpu_tlb_flush_complete_probe) count, and each names the held
+# hart 1, which is not the highest, so a later hart found answered must not take
+# its place in the closing line. The 1 s hold, after the last 125 ms try, was
+# reported, within 400 ms after the limit, and its wait's closing line came
+# before it returned; in all there is at most one report for the 1 s hold, one
+# for each 125 ms try whose wait the host stretched past the limit, and one for
+# each try the kernel found had missed its hold, and none before the limit. The
+# exact 250 ms threshold and the ticket's re-read before a report are not tested
+# under controlled time: an early or late report costs one log line.
+TLB_REPORT_MS=250
+TLB_SLACK_MS=400
+
+check_tlb_shootdown_late()
+{
+    local log="$1" line print_us unmaps polls late missed reports us waited sect
+    local hold='tlb-held: hart=1 hold_ms='
+    local probe='by cpu_tlb_flush_complete_probe'
+    local report="TLB shootdown: hart 1 has not acknowledged in ${TLB_REPORT_MS} ms \\([0-9]+ us\\), ${probe} from [0-9a-f]+; still waiting"
+    local closing="TLB shootdown: the last hart to answer, hart 1, acknowledged after [0-9]+ us, ${probe}"
+
+    require_log_patterns_in_order "$log" "TLB shootdown report" \
+        'tlb-print: try=[0-9]+ bytes=[0-9]+ print_us=[0-9]+ unmaps=[0-9]+ polls=-?[0-9]+' \
+        "${hold}125 try=[0-9]+ waited_us=[0-9]+" "$report" "$closing" \
+        "${hold}1000 try=[0-9]+ waited_us=[0-9]+" || return 1
+
+    # Unmaps ran during the print, and it answered their requests from inside the
+    # call. How long the print took depends on the host and is only reported.
+    line=$(grep -a 'tlb-print: try=' "$log" | tail -n 1)
+    print_us=$(printf '%s\n' "$line" | sed -n 's/.* print_us=\([0-9]*\).*/\1/p')
+    unmaps=$(printf '%s\n' "$line" | sed -n 's/.* unmaps=\([0-9]*\).*/\1/p')
+    polls=$(printf '%s\n' "$line" | sed -n 's/.* polls=\(-\{0,1\}[0-9]*\).*/\1/p')
+    if [ "${unmaps:-0}" -lt 1 ] || [ "${polls:-0}" -lt 1 ]; then
+        echo "  FAIL     ${MODE}: a print of ${print_us:-?} us across ${unmaps:-?} unmaps answered ${polls:-?} flush requests, want at least 1 of each"
+        return 1
+    fi
+
+    # Every line from the test's shootdowns names hart 1.
+    if grep -a "TLB shootdown: .*${probe}" "$log" |
+        grep -av -e 'TLB shootdown: hart 1 has not acknowledged' \
+            -e 'TLB shootdown: the last hart to answer, hart 1, acknowledged' |
+        grep -aq .; then
+        echo "  FAIL     ${MODE}: a report or closing line names a hart other than the held hart 1"
+        return 1
+    fi
+
+    # The 1 s hold's own report and closing line, between the last 125 ms try
+    # and the 1 s hold's result; its report near the limit.
+    sect=$(awk -v h="$hold" 'index($0, h "125 try=") { buf = ""; next }
+        { buf = buf $0 "\n" }
+        index($0, h "1000 try=") && /waited_us=/ { printf "%s", buf; exit }' "$log")
+    us=$(printf '%s' "$sect" | grep -aE "$report" | head -n 1 |
+        sed -n 's/.* ms (\([0-9]*\) us).*/\1/p')
+    if [ -z "$us" ] || ! printf '%s' "$sect" | grep -aqE "$closing"; then
+        echo "  FAIL     ${MODE}: the 1000 ms hold has no report and closing line naming hart 1"
+        return 1
+    fi
+    if [ "$us" -gt $(((TLB_REPORT_MS + TLB_SLACK_MS) * 1000)) ]; then
+        echo "  FAIL     ${MODE}: the 1000 ms hold reported after ${us} us, want $(((TLB_REPORT_MS + TLB_SLACK_MS) * 1000)) at most"
+        return 1
+    fi
+
+    late=$(grep -a "${hold}125 try=" "$log" | sed -n 's/.* waited_us=\([0-9]*\).*/\1/p' |
+        awk -v l=$((TLB_REPORT_MS * 1000)) '$1 >= l { n++ } END { print n + 0 }')
+    missed=$(grep -ac "${hold}[0-9]* try=[0-9]* missed" "$log")
+    reports=$(grep -ac "has not acknowledged in [0-9]* ms ([0-9]* us), ${probe}" "$log")
+    if [ "$reports" -gt $((late + 1 + missed)) ]; then
+        echo "  FAIL     ${MODE}: ${reports} shootdown reports, want $((late + 1 + missed)) at most"
+        return 1
+    fi
+    for us in $(sed -n "s/.*has not acknowledged in [0-9]* ms (\([0-9]*\) us), ${probe}.*/\1/p" "$log"); do
+        if [ "$us" -lt $((TLB_REPORT_MS * 1000)) ]; then
+            echo "  FAIL     ${MODE}: a report after ${us} us, want $((TLB_REPORT_MS * 1000)) at least"
+            return 1
+        fi
+    done
+    waited=$(grep -a "${hold}1000 try=[0-9]* waited_us=" "$log" | tail -n 1 | sed -n 's/.* waited_us=\([0-9]*\).*/\1/p')
+    if [ "${waited:-0}" -lt $(((1000 - TLB_SLACK_MS) * 1000)) ]; then
+        echo "  FAIL     ${MODE}: the 1000 ms hold waited ${waited:-?} us, want $(((1000 - TLB_SLACK_MS) * 1000)) at least"
+        return 1
+    fi
+    echo "  tlb-shootdown-late: print of ${print_us} us answered ${polls} requests; ${reports} report(s); 1000 ms hold waited ${waited} us"
+}
+
 # report_teardown_span LOG: rt-check-instr's teardown-span verdict lines must be
 # there for both phases, the gated-channel revoke and the interrupt release (on
 # an instrumented kernel the probe may not SKIP), and their rounds become
@@ -4687,6 +4777,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         require_log_patterns "$log" "load address crash" \
             'CRASH: startup/entry\.c:[0-9]+ .*kernel runs at 80200000 but is linked for 102200000 \(CONFIG_KERNEL_LOAD_PA\)' \
             '=== END CRASH DUMP ===' || return 1
+    fi
+
+    if [ "$MODE" = "tlb-shootdown-late" ]; then
+        check_tlb_shootdown_late "$log" || return 1
     fi
 
     if [ "$MODE" = "startup-crash" ]; then

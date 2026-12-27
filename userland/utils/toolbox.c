@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
@@ -58,6 +59,7 @@
 /* The usage of inject, too long for its row in toolbox-applets.def. */
 #define INJECT_USAGE                                                           \
     "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "    \
+    "tlb-held HART MS [UNDER_MS] | tlb-print UNMAP_HART PRINT_HART KB | "      \
     "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status " \
     "SITE | site-ended SITE | site-release "                                   \
     "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "    \
@@ -4160,6 +4162,144 @@ static unsigned long inject_off_hart(const char *arg)
     return hart;
 }
 
+/* inject tlb-print UNMAP_HART PRINT_HART KB: this thread, on PRINT_HART, prints
+ * KB KiB through dbgprint, a kernel call that keeps interrupts off throughout,
+ * while another, on UNMAP_HART, maps, touches and unmaps a page over and over,
+ * each unmap shooting down the printing hart's TLB. The kernel counts the flush
+ * requests dbgprint answers between its chunks (INJECT_OP_DBGPRINT_POLLS); that
+ * count must rise across the print. A print during which no unmap began is
+ * tried again, up to three in all.
+ */
+struct tlb_print {
+    unsigned hart;
+    atomic_int status; /* 0 starting, 1 unmapping, -1 failed */
+    atomic_int stop;
+    atomic_uint unmaps; /* begun, so one held up by the print counts */
+};
+
+static int64_t tlb_print_us(const struct timespec *a, const struct timespec *b)
+{
+    return (int64_t) (b->tv_sec - a->tv_sec) * 1000000 +
+           (b->tv_nsec - a->tv_nsec) / 1000;
+}
+
+static void *tlb_print_unmapper(void *raw)
+{
+    struct tlb_print *tp = raw;
+
+    if (thread_ctl(RTMUX_TCTL_RUNMASK, (void *) (uintptr_t) (1u << tp->hart)) ==
+        -1) {
+        atomic_store(&tp->status, -1);
+        return NULL;
+    }
+    while (!atomic_load(&tp->stop)) {
+        volatile char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANON, -1, 0);
+
+        if (page == MAP_FAILED)
+            break;
+        page[0] = 1;
+        if (atomic_fetch_add(&tp->unmaps, 1) + 1 == 4)
+            atomic_store(&tp->status, 1);
+        (void) munmap((void *) page, 4096);
+    }
+    if (atomic_load(&tp->status) == 0)
+        atomic_store(&tp->status, -1);
+    return NULL;
+}
+
+static int inject_tlb_print(const char *unmap_arg,
+                            const char *print_arg,
+                            const char *kb_arg)
+{
+    unsigned hart = (unsigned) strtoul(unmap_arg, NULL, 0);
+    unsigned printer = (unsigned) strtoul(print_arg, NULL, 0);
+    size_t len = (size_t) strtoul(kb_arg, NULL, 0) * 1024;
+    struct tlb_print *tp = calloc(1, sizeof(*tp));
+    char *buf = malloc(len);
+    pthread_t thr;
+    int status, rc = 1;
+
+    if (!tp || !buf || !len || hart >= 32 || printer >= 32 || printer == hart) {
+        fprintf(stderr, "inject: tlb-print: bad arguments\n");
+        return 1;
+    }
+    for (size_t i = 0; i < len; i++)
+        buf[i] = (i % 128) == 127 ? '\n' : '.';
+    tp->hart = hart;
+    if (thread_ctl(RTMUX_TCTL_RUNMASK, (void *) (uintptr_t) (1u << printer)) ==
+            -1 ||
+        pthread_create(&thr, NULL, tlb_print_unmapper, tp) != 0) {
+        fprintf(stderr, "inject: tlb-print: no thread\n");
+        return 1;
+    }
+    while ((status = atomic_load(&tp->status)) == 0)
+        sched_yield();
+
+    for (int try = 1; status > 0 && try <= 3; try++) {
+        int p0 = inject_call(INJECT_OP_DBGPRINT_POLLS, printer, 0), p1;
+        unsigned u0 = atomic_load(&tp->unmaps), u1;
+        struct timespec t0, t1;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        dbgprint(buf, len);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        u1 = atomic_load(&tp->unmaps);
+        p1 = inject_call(INJECT_OP_DBGPRINT_POLLS, printer, 0);
+        printf(
+            "tlb-print: try=%d bytes=%zu print_us=%lld unmaps=%u "
+            "polls=%d\n",
+            try, len, (long long) tlb_print_us(&t0, &t1), u1 - u0,
+            p0 < 0 || p1 < 0 ? -1 : p1 - p0);
+        if (u1 != u0) {
+            rc = 0;
+            break;
+        }
+    }
+    atomic_store(&tp->stop, 1);
+    pthread_join(thr, NULL);
+    if (rc)
+        fprintf(
+            stderr, "inject: tlb-print: %s\n",
+            status < 0 ? "the unmapper failed" : "no unmap began in a print");
+    return rc;
+}
+
+/* inject tlb-held HART MS [UNDER_MS]: hold HART as spin-irqoff does and shoot
+ * down the TLBs across the hold, printing each try. A try is made again, up to
+ * five in all, when the kernel finds the shootdown missed the hold (-EAGAIN),
+ * or with UNDER_MS when the wait took UNDER_MS or more, as a host can make it
+ * by not running a vCPU.
+ */
+static int inject_tlb_held(const char *hart_arg,
+                           const char *ms_arg,
+                           const char *under_arg)
+{
+    long long under = under_arg ? strtoll(under_arg, NULL, 0) * 1000 : 0;
+    int rc = -EAGAIN;
+
+    for (int try = 1; try <= 5; try++) {
+        rc = inject_call(INJECT_OP_TLB_FLUSH_HELD, inject_off_hart(hart_arg),
+                         strtoul(ms_arg, NULL, 0));
+        if (rc == -EAGAIN) {
+            printf("tlb-held: hart=%s hold_ms=%s try=%d missed\n", hart_arg,
+                   ms_arg, try);
+            continue;
+        }
+        if (rc < 0)
+            break;
+        printf("tlb-held: hart=%s hold_ms=%s try=%d waited_us=%d\n", hart_arg,
+               ms_arg, try, rc);
+        if (!under || rc < under)
+            return 0;
+    }
+    fprintf(stderr, "inject: tlb-held: %s\n",
+            rc == -1 ? "call refused"
+            : rc < 0 ? strerror(-rc)
+                     : "every try waited too long");
+    return 1;
+}
+
 static int applet_inject(int argc, char **argv)
 {
     static const char *const pools[] = {
@@ -4178,6 +4318,10 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "spin-irqoff")) {
         rc = inject_call(INJECT_OP_SPIN_IRQOFF, inject_off_hart(argv[2]),
                          strtoul(argv[3], NULL, 0));
+    } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "tlb-held")) {
+        return inject_tlb_held(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
+    } else if (argc == 5 && !strcmp(argv[1], "tlb-print")) {
+        return inject_tlb_print(argv[2], argv[3], argv[4]);
     } else if (argc == 4 && !strcmp(argv[1], "spin-console")) {
         rc = inject_call(INJECT_OP_SPIN_CONSOLE, inject_off_hart(argv[2]),
                          strtoul(argv[3], NULL, 0));

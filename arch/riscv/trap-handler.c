@@ -331,11 +331,15 @@ static void ipi_handler(void)
         /* Tell intrevent_flush's debug watchdog this stall is deliberate. */
         inject_spin_begin();
         inject_spin_stalls(true);
+        atomic_store_explicit(&inject_spin_began[cpu], r_time(),
+                              memory_order_release);
         if (pcpu_array[cpu].pc_inject_hold_console)
             kprintf_inject_hold(ms);
         else
             while (ms == UINT32_MAX || r_time() < end)
                 ;
+        atomic_store_explicit(&inject_spin_ended[cpu], r_time(),
+                              memory_order_release);
         inject_spin_stalls(false);
         inject_spin_end();
     }
