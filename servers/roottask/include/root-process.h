@@ -312,7 +312,9 @@ pid_t root_process_pgrp(const root_process_t *p);
 
 void root_process_init(pid_t pid, pid_t parent_pid); /* claim slot at create */
 void root_process_boot_session(pid_t pid); /* give pid a session it leads */
-void root_process_fini(pid_t pid);         /* release slot at destroy */
+
+/* Release the slot at destroy; the caller drops the session returned. */
+struct session_entry *root_process_fini(pid_t pid);
 void proc_slot_tag(root_process_t *tmp, pid_t pid); /* vm-support.c */
 void proc_slot_new_image(pid_t pid);                /* vm-support.c */
 void memcap_process_fini(root_process_t *tmp);

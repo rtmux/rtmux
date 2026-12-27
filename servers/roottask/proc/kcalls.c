@@ -52,6 +52,21 @@ int process_reparent(pid_t pid)
     return rc < 0 ? -rc : rc;
 }
 
+/* teardown_nap — sleep between the tries of a teardown call the kernel refused,
+ * with a warning every 1000. Parameters:
+ *   what  : name for the warning
+ *   tries : the count of tries so far, kept by the caller
+ */
+static void teardown_nap(const char *what, unsigned *tries)
+{
+    static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+
+    if (++*tries % 1000 == 0)
+        root_warn("%s: teardown still waiting after %u retries\n", what,
+                  *tries);
+    (void) nanosleep(&ts, NULL);
+}
+
 /* teardown_call — run a teardown kernel extension until it stops asking for a
  * retry. It returns EAGAIN while a thread of the process is held by a
  * message-delivery claim it could not wait out, or is still on its way into a
@@ -65,16 +80,11 @@ int process_reparent(pid_t pid)
  */
 static int teardown_call(int op, void *arg, const char *what)
 {
-    static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
     unsigned tries = 0;
     int rc;
 
-    while ((rc = (int) syscall_priv(op, arg)) == -EAGAIN) {
-        if (++tries % 1000 == 0)
-            root_warn("%s: teardown still waiting after %u retries\n", what,
-                      tries);
-        (void) nanosleep(&ts, NULL);
-    }
+    while ((rc = (int) syscall_priv(op, arg)) == -EAGAIN)
+        teardown_nap(what, &tries);
     return rc;
 }
 
@@ -142,7 +152,8 @@ int process_connect_detach(process_t *prp, int coid)
  *   parent_pid : pid of the creating process
  *   lcp        : loader context to associate with the new process
  *   exec       : non-zero if the child only carries the new image of an exec
- *   out_pid    : if non-NULL, receives the new process's pid (0 on error)
+ *   out_pid    : receives the new process's pid; on an error, 0, or the pid
+ *                of a process the caller must still destroy
  * Return value: kernel-VA process_t pointer, or (process_t *)-1 on failure.
  */
 static process_t *process_create_locked(pid_t parent_pid,
@@ -168,8 +179,7 @@ static process_t *process_create_locked(pid_t parent_pid,
      */
     if (!prp || (uintptr_t) prp >= (uintptr_t) -256L) {
         errno = prp ? (int) -(intptr_t) prp : ENOMEM;
-        if (out_pid)
-            *out_pid = 0;
+        *out_pid = 0;
         return (process_t *) -1;
     }
 
@@ -213,19 +223,16 @@ static process_t *process_create_locked(pid_t parent_pid,
         /* Roll back via the regular destroy path. The kernel half already has
          * an address space (mm_mcreate), and process destroy asserts it is
          * gone, so shut it down first, under the ROOTTASK_PID write lock that
-         * process_create holds, the way proc_exit does. process_destroy_call
-         * releases the roottask slot once the kernel half is gone.
+         * process_create holds, the way proc_exit does. process_create destroys
+         * the process, named by *out_pid, once it has let go of that lock.
          */
         (void) process_destroy_all(new_pid);
         while (process_shutdown(prp, 0) == -1 && errno == EAGAIN)
             ;
-        (void) process_destroy_call(new_pid);
-        if (out_pid)
-            *out_pid = 0;
+        *out_pid = new_pid;
         return (process_t *) -1;
     }
-    if (out_pid)
-        *out_pid = new_pid;
+    *out_pid = new_pid;
     return prp;
 }
 
@@ -243,8 +250,16 @@ process_t *process_create(pid_t parent_pid, void *lcp, int exec, pid_t *out_pid)
     proc_wlock_adp(ROOTTASK_PID);
     prp = process_create_locked(parent_pid, lcp, exec, out_pid);
     proc_unlock_adp(ROOTTASK_PID);
-    if (prp == (void *) -1 || !prp)
+    if (prp == (void *) -1 || !prp) {
+        if (*out_pid) {
+            int err = errno;
+
+            (void) process_destroy_call(*out_pid);
+            *out_pid = 0;
+            errno = err;
+        }
         return prp;
+    }
 
     /* A child starts in its parent's process group and session (a process with
      * no parent, in a group of its own): see proc_pgrp_inherit. Not under the
@@ -257,8 +272,8 @@ process_t *process_create(pid_t parent_pid, void *lcp, int exec, pid_t *out_pid)
         (void) process_destroy_all(*out_pid);
         while (process_shutdown(prp, 0) == -1 && errno == EAGAIN)
             ;
-        (void) process_destroy_call(*out_pid);
         proc_unlock_adp(ROOTTASK_PID);
+        (void) process_destroy_call(*out_pid);
         *out_pid = 0;
         errno = EAGAIN;
         return (process_t *) -1;
@@ -285,34 +300,56 @@ int process_destroy_all(pid_t pid)
  */
 int process_destroy_call(pid_t pid)
 {
+    session_t *sep = NULL;
+    unsigned tries = 0;
+    bool locked;
     int rc;
 
-    /* The kernel refuses (EAGAIN) while a roottask thread is inside a
+#ifdef CONFIG_DEBUG_INJECT
+    proc_exit_reap_meet(pid);
+#endif
+
+    /* The process lock is what keeps the kernel's process for those who hand
+     * its address to the kernel (process_threads_destroy), so the destroy takes
+     * it, and releases the slot before letting go: whoever takes the lock next
+     * finds the slot no longer the pid's. No caller holds the lock of the
+     * process it destroys, nor an address-space lock, which a holder of the
+     * process lock can wait for.
+     *
+     * The kernel refuses (EAGAIN) while a roottask thread is inside a
      * query_object() on this process, or while it is being moved to a new
-     * parent (kext_reparent). A root_proc_lock caller stays inside the query
-     * while it waits for the process lock, so the refusal lasts as long as that
-     * lock's holder keeps it, and the holder may run at a lower priority than
-     * this thread. Retry until the kernel takes the destroy, sleeping between
-     * tries: a yield runs only equal priorities, and giving up would leave the
-     * process alive with nothing to destroy it later. Releasing the roottask
-     * slot before the kernel half is really gone would strand a live process
-     * (see root_proc_lock). No caller holds the lock of the process it
-     * destroys, so the wait cannot be on itself.
+     * parent (kext_reparent). A thread waiting for the process lock is still
+     * inside its query, so the lock is let go between tries. Sleep there: a
+     * yield runs only equal priorities, and giving up would leave the process
+     * alive with nothing to destroy it later. Releasing the roottask slot
+     * before the kernel half is really gone would strand a live process (see
+     * root_proc_lock).
      */
-    rc = teardown_call(__KSYS_PRIV_PROCESS_DESTROY, (void *) (uintptr_t) pid,
-                       "process destroy");
+    for (;;) {
+        locked = root_proc_lock(pid) != NULL;
+        rc = (int) syscall_priv(__KSYS_PRIV_PROCESS_DESTROY,
+                                (void *) (uintptr_t) pid);
+        if (rc != -EAGAIN)
+            break;
+        if (locked)
+            root_proc_unlock(pid);
+        teardown_nap("process destroy", &tries);
+    }
 
     /* ESRCH means the pid is stale or another destroy owns the teardown, which
      * may still be running; that destroy releases the slot when it succeeds.
+     * Otherwise the kernel half is gone: proc_exit has already nulled
+     * root/cwd/etc, so this just clears the pid tag, and the slot is reusable
+     * for a future generation.
      */
-    if (rc == ESRCH || rc == -ESRCH)
-        return rc;
+    if (rc != ESRCH && rc != -ESRCH)
+        sep = root_process_fini(pid);
+    if (locked)
+        root_proc_unlock(pid);
 
-    /* Release the roottask-side per-process slot once the kernel half is gone.
-     * proc_exit has already nulled root/cwd/etc; this just clears the pid tag
-     * so the slot is reusable for a future generation.
-     */
-    root_process_fini(pid);
+    /* Not under the lock: the last link sends to the terminal's server. */
+    if (sep)
+        proc_session_unref(sep);
     return rc;
 }
 

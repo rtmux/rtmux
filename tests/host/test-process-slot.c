@@ -1,6 +1,7 @@
 /* Exercise generation reuse before the old process's finalizer runs.
  * SPDX-License-Identifier: Apache-2.0
  */
+#undef NDEBUG
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
@@ -94,11 +95,13 @@ int main(void)
     assert(old.links == 0 && reaps == 1 && frees == 1);
     assert(root_proc(4)->lock == &old && !root_proc(4)->session);
     root_proc(4)->session = &next;
-    root_process_fini(2);
+    assert(!root_process_fini(2));
     assert(root_proc(4)->pid == 4 && root_proc(4)->parent_pid == 3);
     assert(next.links == 1);
-    root_process_fini(4);
-    root_process_fini(4);
+    /* The caller drops the session, once, after it has let go of the slot. */
+    assert(root_process_fini(4) == &next && next.links == 1);
+    proc_session_unref(&next);
+    assert(!root_process_fini(4));
     assert(next.links == 0 && reaps == 2 && frees == 2);
     puts("process-slot-test: PASS");
     return 0;

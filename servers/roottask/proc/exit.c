@@ -242,6 +242,83 @@ void proc_exit_init(void)
                   errno);
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* PGRP_DEBUG_EXIT_REAP: the armed pid, how far its exit and its destroy have
+ * come, and the pid of the last pass that held the lock, negated if the kernel
+ * lost the process meanwhile.
+ */
+enum { REAP_IDLE, REAP_DESTROYING, REAP_LOCKED };
+#define REAP_MEET_MS 2000
+#define REAP_HOLD_MS 100
+
+static _Atomic pid_t reap_armed;
+static _Atomic pid_t reap_result;
+static _Atomic int reap_stage;
+
+int proc_exit_reap_arm(pid_t pid)
+{
+    pid_t result = atomic_load(&reap_result);
+
+    if (pid == INT32_MIN)
+        return EINVAL;
+    if (pid < 0)
+        return result == -pid ? EOK : result == pid ? ESRCH : EBUSY;
+    /* Not on the disarm: its result can still be asked for. */
+    if (pid)
+        atomic_store(&reap_result, 0);
+    atomic_store(&reap_stage, REAP_IDLE);
+    atomic_store(&reap_armed, pid);
+    return EOK;
+}
+
+static bool reap_wait(int stage)
+{
+    static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+
+    for (int ms = 0; ms < REAP_MEET_MS; ms++) {
+        if (atomic_load(&reap_stage) == stage)
+            return true;
+        (void) nanosleep(&ts, NULL);
+    }
+    return false;
+}
+
+/* The destroy of pid is about to start: let the armed pass take the lock. */
+void proc_exit_reap_meet(pid_t pid)
+{
+    if (atomic_load(&reap_armed) != pid)
+        return;
+    atomic_store(&reap_stage, REAP_DESTROYING);
+    (void) reap_wait(REAP_LOCKED);
+}
+
+/* The armed exit's extra pass, which only looks whether the lock keeps the
+ * process: a real one would go through the freed process.
+ */
+static void exit_reap_pass(pid_t pid)
+{
+    static const struct timespec hold = {.tv_nsec = REAP_HOLD_MS * 1000000L};
+    root_proc_info_t info;
+
+    if (atomic_load(&reap_armed) != pid)
+        return;
+    if (reap_wait(REAP_DESTROYING)) {
+        if (root_proc_lock(pid)) {
+            atomic_store(&reap_stage, REAP_LOCKED);
+            (void) nanosleep(&hold, NULL);
+            atomic_store(&reap_result,
+                         process_query_info(pid, &info) == EOK ? pid : -pid);
+            root_proc_unlock(pid);
+        } else {
+            atomic_store(&reap_result, -pid);
+        }
+    }
+    atomic_store(&reap_armed, 0);
+}
+#else
+#define exit_reap_pass(pid) ((void) 0)
+#endif
+
 /* proc_exit_finish — destroy the threads of a process whose exit
  * proc_exit_begin_locked started, without holding its lock.
  *
@@ -305,6 +382,7 @@ void proc_exit_finish(pid_t pid)
         (void) nanosleep(&ts, NULL);
     }
     exit_reap_account(root_now_ns() - t0);
+    exit_reap_pass(pid);
 }
 
 /* proc_exit — handle a _PROC_EXIT message from a dying process.
