@@ -53,6 +53,7 @@ the exact configuration of that run.
 | Timer arm into the middle of 16 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 16 others, instruction count |
 | Timer arm into the middle of 128 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 128 others, instruction count |
 | Timer arm into the middle of 1024 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 1024 others, instruction count |
+| Spawn of a program with and without 8 MiB of untouched bss, instruction count | measured; reported, not a budget | Spawn and untouched bss section below (`make check-icount-gate`, `info spawn-bss-0` and `info spawn-bss-8m` lines) | qemu-only PB-TIMER-RDTIME | observation-only: a spawn's count moves by tens of thousands of instructions between samples, so fewer than ten of forty agree on the lowest |
 | Timer wake lateness on a non-boot hart while another hart works the shared timer wheel | measured, TCG-dependent; reported, not a budget | Timer Wheel Coupling section below (`timer-coupling`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: four-hart TCG lateness that goes with another hart's wheel arms and disarms, reported |
 
 ## Measurement Block Format
@@ -5688,6 +5689,67 @@ baseline: 2336 of 2336 text pages added (100.0%), 292 per child; one child 960 r
 result: 0 of 2336 text pages added (0.0%); one child 960 resident pages, 668 private; pa.free_bytes 2762752 bytes (674 pages) per child (two runs, both the same)
 rollback-threshold: 10% of 8 x the text pages added, or more than 247 private pages in one child beyond its executable's writable PT_LOAD pages (leak-gate fails); measured 247 with 421 writable pages (668 private) and with 696 (943 private, text_pages=297, 0 of 2376 added)
 ```
+
+### Spawn and untouched bss
+
+`icount-gate` spawns two fixtures with `posix_spawn` and waits for each with
+`waitpid`, sixteen times to warm up and then forty times under the counter:
+`/bin/spawn-bss-0` and `/bin/spawn-bss-8m`, built from one source
+(`tests/userland/rt-latency/spawn-bss.c`) that differ only in 8 MiB of bss the
+program never touches. Their writable PT_LOAD has the same `p_filesz` (0x170)
+and a `p_memsz` of 0x178 and 0x800178. The bracket runs from the call to
+`posix_spawn` to the return of `waitpid`: the load by roottask, the child's
+dynamic linker and run to `exit`, and the part of the child's teardown that
+roottask does before it answers the wait. Roottask's cleanup
+(`proc_terminate_pid`, `servers/roottask/proc/exit.c`) destroys the child's
+event registrations, channels, timers, fd and channel connections, sysconf and
+hardware resources, then unmaps the whole address space (`munmap` over all of
+it and `as_mdestroy_pid`, which give the pages back to the allocator), shuts
+the process down, detaches its root and cwd and its sticky names, and only then
+answers a waiter queued by the parent. When the parent's wait is queued before
+the child exits, the unmap is therefore inside the bracket; a `waitpid` that
+roottask handles while that cleanup runs can be answered before the unmap, since
+the exit status is visible from its start. The probe does not check which of the
+two a sample was. The final reap (`proc_terminate_reap`, which destroys
+the process) runs after the waiter is answered, so the parent can hold the
+status before the reap is done: that work falls inside the bracket only when
+roottask finishes it before the woken parent runs again, and otherwise is
+counted in a later sample's bracket or in none.
+
+The loader maps each writable PT_LOAD `MAP_PRIVATE | MAP_ANON | MAP_ELF |
+MAP_FIXED` over its whole `p_memsz` (`elf_load`,
+`servers/roottask/sys/loader-elf.c`), and the anonymous path backs every page
+at map time: `as_mmap_map` (`servers/roottask/mem/as/mmap.c`) adds the
+physical memory for the whole range and sets `preload` to the mapping's size
+("No demand paging: all pages are allocated upfront"), and `setup_mappings`
+zeroes each page that is not already marked zeroed with `kernel_page_zero`
+(`pq_init_run`, `servers/roottask/mem/mm-reference.c`) before it enters the
+page table. RTMux has no anonymous fault path to defer that to: a user page
+fault on an unmapped page is a signal (`arch/riscv/trap-handler.c`), not a
+request to roottask.
+
+| Row | Lowest | Samples at the lowest | Median (rounded down) |
+| --- | --- | --- | --- |
+| `spawn-bss-0` | 6267603 | 1 of 40 | 6276249 |
+| `spawn-bss-8m` | 8418751 | 1 of 40 | 8419890 |
+
+The 8 MiB cost 2143641 instructions at the median (2151148 at the lowest),
+34.2 percent of `spawn-bss-0`. Spread over the 2048 pages that is about 1050
+instructions a page, an end-to-end difference between the two spawns, not the
+cost of one step: it holds the allocation, the zeroing and the page-table
+entries at load, and, in the samples whose wait was queued first, the unmap and
+the freeing of the same pages at exit, and these rows do not split it between
+them. The median is the mean of the two
+middle samples, rounded down to a whole instruction (the probe divides the sum
+by two in integers). Two runs of the build gave the same four figures. Before
+roottask cleared a page 64 bytes a pass, the same 8 MiB cost 4002664 at the
+median (6501481 and 10504145).
+The rows are not gated: a sample's count moves by up to about 50000
+instructions, as roottask's allocators and the process table move from one
+spawn to the next, so only one or two of the forty samples give the lowest and
+the gate's rule of ten is not met. Each is printed as an `info` line with its
+lowest, the samples at it and its median, and a spawn or wait that fails fails
+the probe.
 
 ## Instruction-Count Gate
 
