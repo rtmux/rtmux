@@ -678,6 +678,10 @@ enum {
  * had the process at the end of the pass's hold of the lock, and fails with
  * ESRCH if it did not, or EBUSY if no such pass was made.
  *
+ * REAPED: succeeds once pid arg2 is wholly reaped, its kernel process freed and
+ * its roottask slot released, which is some time after waitpid has returned it;
+ * EAGAIN until then.
+ *
  * MSYNC_DISCARD: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
  * sends 0, unmaps every mapping of its range and drops the clean cached pages
  * there, so that the next access has to initialize them again.
@@ -712,7 +716,8 @@ enum {
     S(PGRP_DEBUG_MSYNC_DISCARD, 18)   \
     S(PGRP_DEBUG_SPAWN_NO_LOADER, 19) \
     S(PGRP_DEBUG_QUERY_STALL, 20)     \
-    S(PGRP_DEBUG_EXIT_REAP, 21)
+    S(PGRP_DEBUG_EXIT_REAP, 21)       \
+    S(PGRP_DEBUG_REAPED, 22)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

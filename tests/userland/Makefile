@@ -59,7 +59,7 @@ all: $(PROG) $(CRYPTTEST) $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID) $(PRELOAD_PROB
      $(VI_SAVE_RESET) $(RT_LATENCY_TARGETS) \
      $(LOCK_RANK_STRESS_TARGETS) $(NAMESPACE_ROUNDTRIP_TARGETS)
 
-$(OBJDIR)/%.o: %.c test.h test-util.h
+$(OBJDIR)/%.o: %.c test.h test-util.h inject-reap.h
 	$(rtmux-cc)
 
 # The pci-server protocol headers (pci-serv.h, pci.h).

@@ -33,6 +33,7 @@
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 
+#include "inject-reap.h"
 #include "test-util.h"
 
 _Static_assert(sizeof(struct _notification) == 24,
@@ -435,8 +436,9 @@ static const char *const disc_keys[] = {
 #define DISC_KEYS (sizeof disc_keys / sizeof disc_keys[0])
 #define DISC_VERDICT_KEYS 3
 
-/* Run /bin/inject to completion with up to four arguments (NULL ends the
- * list): its exit status, or -1 if it did not run.
+/* Run /bin/inject to completion, its teardown included, with up to four
+ * arguments (NULL ends the list): its exit status, or -1 if it did not run or is
+ * not gone in time.
  */
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4)
 {
@@ -450,9 +452,11 @@ int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4)
     do {
         waited = waitpid(pid, &st, 0);
     } while (waited < 0 && errno == EINTR);
-    if (waited != pid || !WIFEXITED(st))
+    if (waited != pid)
         return -1;
-    return WEXITSTATUS(st);
+    if (!inject_wait_reaped(pid))
+        return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
 int inject_run(const char *a1, const char *a2, const char *a3)
