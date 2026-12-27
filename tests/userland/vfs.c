@@ -1858,7 +1858,20 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_maps") >= 0 &&
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 51 +
+              kstats_get(snap, "timer.expiry.seq") >= 0 &&
+              kstats_get(snap, "timer.expiry.torn") >= 0 &&
+              kstats_get(snap, "timer.expiry.torn") <= 1 &&
+              kstats_get(snap, "timer.expiry.slots") >= 0 &&
+              kstats_get(snap, "timer.expiry.timers") >= 0 &&
+              kstats_get(snap, "timer.expiry.fires") >= 0 &&
+              kstats_get(snap, "timer.expiry.fires") <= 51 &&
+              kstats_get(snap, "timer.expiry.capped") >= 0 &&
+              kstats_get(snap, "timer.expiry.capped") <= 1 &&
+              kstats_get(snap, "timer.expiry.others") >= 0 &&
+              kstats_get(snap, "timer.expiry.walk_instret") >= 0 &&
+              kstats_get(snap, "timer.expiry.recompute_instret") >= 0 &&
+              kstats_get(snap, "timer.expiry.drain_instret") >= 0 &&
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 61 +
                               (size_t) rt_heap + (size_t) precheck_fields +
                               (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",

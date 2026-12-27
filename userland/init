@@ -318,6 +318,9 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --wake-kind
     # A timer fire held past the end of its sleep must not end the next one.
     stage suite --timer-fire-stale
+    # A timer deleted while the boot hart is held at its fire's delivery must
+    # not wait for it, and must keep its reservation until the fire is out.
+    stage suite --timer-free-held
     # A settime of a timer another settime holds off the wheel must wait.
     stage suite --timer-settime-window
     # A timer deleted while a settime of it is held must not be freed under it.

@@ -53,6 +53,16 @@ the exact configuration of that run.
 | Timer arm into the middle of 16 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 16 others, instruction count |
 | Timer arm into the middle of 128 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 128 others, instruction count |
 | Timer arm into the middle of 1024 others, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 1024 others, instruction count |
+| Timer arm into the middle of 1024 others in its slot, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer arm into the middle of 1024 others in its slot, instruction count |
+| Timer expiry walk, a burst of 51 fires, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry walk, a burst of 51 fires, instruction count |
+| Timer expiry deadline rebuild after a burst of 51 fires, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry deadline rebuild after a burst of 51 fires, instruction count |
+| Timer expiry delivery of a burst of 51 fires, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry delivery of a burst of 51 fires, instruction count |
+| Timer expiry walk of a full wheel rotation, 1024 armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry walk of a full wheel rotation, 1024 armed, instruction count |
+| Timer expiry deadline rebuild after a full wheel rotation, 1024 armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry deadline rebuild after a full wheel rotation, 1024 armed, instruction count |
+| Timer expiry delivery after a full wheel rotation, 1024 armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry delivery after a full wheel rotation, 1024 armed, instruction count |
+| Timer expiry walk of a burst of 51 periodic fires, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry walk of a burst of 51 periodic fires, instruction count |
+| Timer expiry deadline rebuild after a burst of 51 periodic fires, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry deadline rebuild after a burst of 51 periodic fires, instruction count |
+| Timer expiry delivery of a burst of 51 periodic fires, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer expiry delivery of a burst of 51 periodic fires, instruction count |
 | Spawn of a program with and without 8 MiB of untouched bss, instruction count | measured; reported, not a budget | Spawn and untouched bss section below (`make check-icount-gate`, `info spawn-bss-0` and `info spawn-bss-8m` lines) | qemu-only PB-TIMER-RDTIME | observation-only: a spawn's count moves by tens of thousands of instructions between samples, so fewer than ten of forty agree on the lowest |
 | Timer wake lateness on a non-boot hart while another hart works the shared timer wheel | measured, TCG-dependent; reported, not a budget | Timer Wheel Coupling section below (`timer-coupling`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: four-hart TCG lateness that goes with another hart's wheel arms and disarms, reported |
 
@@ -5972,6 +5982,58 @@ The rows below are the segments gated so far:
   adds moves by tens of instructions with where the interrupt lands against
   the time counter's step (the lowest of forty samples is printed as an `info`
   line). Timer Wheel Coupling below reads them.
+- same-slot insert row: `__timer_settime` arming a `SIGEV_NONE` timer into
+  the middle of 1024 others that all share its slot (their deadlines a wheel
+  period apart), the longest sorted insert at the most timers the gate arms:
+  the search runs from both ends of the slot and meets in its middle, about
+  512 steps. It costs 10238, against 3278 for the same 1024 spread over the
+  four slots (`timer-arm-middle-1024`).
+- timer expiry rows: the three segments of the clock interrupt's `timer_expiry`,
+  all with interrupts off, each gated on its own. The kernel reads `instret`
+  around each segment itself on the instruction-count boot (only when the boot
+  line carries `rtmux.icount=`) and keeps the raw counter deltas, which the
+  probe divides by its calibrated counter scale, with the slots and timers the
+  walk visited and the timers it fired, for the last expiry that fired a timer
+  (`timer.expiry.*` in `/sys/kstats`, docs/kstats.md); the probe reads that
+  record after each sample and prints the visits as an `info` line. `walk` runs
+  from just after the wheel lock is taken to the rebuild, `recompute` is the
+  rebuild of the cached earliest deadline and the backlog flag, still under the
+  lock, and `drain` the delivery of the recorded fires after the unlock,
+  through the end of the batch, which retakes the lock briefly
+  (`timer_batch_done`); the walk's own lock entry and exit are in none of
+  them. The burst rows arm 51 timers at one
+  deadline, the most one interrupt fires (the walk stops at its fire cap after
+  the 51st), with a pacing timer due 100 us before them in the same slot, so the
+  burst's expiry starts at that slot and visits only it: 1 slot, 51 timers, 51
+  fires. The rotation rows sleep 20 ms with the 1024 timers of the arm rows in
+  all four slots, so the expiry that ends the sleep finds every slot due: 4
+  slots, 5 timers (the sleep's timeout and the far timer at each slot's head), 1
+  fire; an anchor timer 400 us after the sleep's deadline, disarmed as soon as
+  the probe wakes, is then the earliest timer and is found in the first slot the
+  rebuild reads, so the system's own timers do not move its count. The periodic
+  rows are the burst with a one-second interval on each of the 51 timers, so
+  each fire also puts its timer back on the wheel inside the walk
+  (`timer_rearm`, a sorted insert into the slot a second on, which holds the
+  timers that fire put back before it): 1 slot, 51 timers, 51 fires, and a walk
+  of 10591 against 6525, about 80 more a fire. The probe reads the record before
+  and after each sample, and a sample is dropped unless a newer expiry was
+  published (two for a burst: its pacing timer's and its own), no timer was
+  armed on a queue other than the current monotonic one as the expiry began
+  (`timer.expiry.others`, counted before the walk's segment starts), so every
+  slot visited is of that queue, the walk had exactly the shape the row
+  arranged (1 slot and 51 timers for a burst, 4 slots and 5 timers for a
+  rotation) with its fire count, and the record did not change while it was
+  read. The record costs the clock interrupt that fires a timer 95 more
+  instructions on this boot (the `info` line with one other armed rose from
+  1730 to 1825, the others from 1742 to 1837): the counter reads and the stores
+  of the record, and the count of the timers on the other queues, which runs
+  before every walk, outside the segments. On any other boot the counter reads
+  are skipped. The delivery segment ends with the end of the batch
+  (`timer_batch_done`): the call, a wheel-lock round trip with interrupts
+  already off, and the loads and stores of the batch count and the
+  reservations owed. The counter reads are compiler barriers, so no load or
+  store of the expiry moves across one into another segment or out of all of
+  them.
 
 The yield, message and semaphore rows rose by 8, 4 and 4 (the donating row by 8)
 when the kernel's tick-to-nanosecond conversion changed from a multiply by an
@@ -6232,9 +6294,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32617
-p99-count: 32617
-budget-count: 32617
+max-count: 32615
+p99-count: 32615
+budget-count: 32615
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6523,6 +6585,196 @@ budget-count: 3278
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
+```rt-budget
+class: Timer arm into the middle of 1024 others in its slot, instruction count
+unit: count
+gate-row: timer-arm-same-slot-1024
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 10238
+p99-count: 10238
+budget-count: 10238
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry walk, a burst of 51 fires, instruction count
+unit: count
+gate-row: timer-expiry-burst-51-walk
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 6525
+p99-count: 6525
+budget-count: 6525
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry deadline rebuild after a burst of 51 fires, instruction count
+unit: count
+gate-row: timer-expiry-burst-51-recompute
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 77
+p99-count: 77
+budget-count: 77
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry delivery of a burst of 51 fires, instruction count
+unit: count
+gate-row: timer-expiry-burst-51-drain
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 3998
+p99-count: 3998
+budget-count: 3998
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry walk of a burst of 51 periodic fires, instruction count
+unit: count
+gate-row: timer-expiry-periodic-51-walk
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 10591
+p99-count: 10591
+budget-count: 10591
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry deadline rebuild after a burst of 51 periodic fires, instruction count
+unit: count
+gate-row: timer-expiry-periodic-51-recompute
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 83
+p99-count: 83
+budget-count: 83
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry delivery of a burst of 51 periodic fires, instruction count
+unit: count
+gate-row: timer-expiry-periodic-51-drain
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 3998
+p99-count: 3998
+budget-count: 3998
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry walk of a full wheel rotation, 1024 armed, instruction count
+unit: count
+gate-row: timer-expiry-rotation-1024-walk
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 290
+p99-count: 290
+budget-count: 290
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry deadline rebuild after a full wheel rotation, 1024 armed, instruction count
+unit: count
+gate-row: timer-expiry-rotation-1024-recompute
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 94
+p99-count: 94
+budget-count: 94
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Timer expiry delivery after a full wheel rotation, 1024 armed, instruction count
+unit: count
+gate-row: timer-expiry-rotation-1024-drain
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 589
+p99-count: 589
+budget-count: 589
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
 ## Timer Wheel Coupling
 
 The timer wheel is two queues of four slots each, one for monotonic timers
@@ -6553,7 +6805,7 @@ slots, whatever the armed count:
 | Disarm of the earliest timer | 909 | 921 | 921 | 921 |
 | The walk alone | 77 | 89 | 89 | 89 |
 | Arm into the middle | 1028 | 1064 | 1316 | 3278 |
-| Clock interrupt that fires a timer (lowest of 40, not gated) | 1671 | 1683 | 1683 | 1683 |
+| Clock interrupt that fires a timer (lowest of 40, not gated) | 1825 | 1837 | 1837 | 1837 |
 
 The walk no longer grows with the armed count: 77 instructions with 1 other
 armed and 89 from 16 to 1024, the difference being the slots that hold a timer,
@@ -6567,6 +6819,11 @@ on a local build and the CI runner's), because the probe's deadlines took their
 place in the wheel's period from the boot time; they are gated since the probe
 fixed that place. The insert is linear, because the wheel does not grow
 (`timer_insert` keeps its four slots and "accepts longer slot walks").
+The clock interrupt that fires a timer ends its fire batch under the wheel
+lock (`timer_batch_done`, a lock round trip with interrupts already off, for
+the reservations of timers freed while the batch was pending), which took that
+row from 1671 and 1683 to 1730 and 1742, and keeps the expiry record below,
+which took it on to 1825 and 1837.
 
 The lock hold of the walk is its instruction count plus the few dozen of the
 disarm that surround it, all with interrupts off. QEMU's instruction clock does
@@ -6576,6 +6833,75 @@ under 0.1 us, and a cache miss on each of the four slots' first entries (30
 cycles each from L2) adds about 0.1 us. The walk of every armed timer it
 replaces was about 10 us at 1024 timers, or 35 us if every timer missed the
 first-level cache. That needs the FU740 run before it is a figure.
+
+### The clock interrupt's expiry, by segment
+
+`timer_expiry` runs in the boot hart's clock interrupt with interrupts off from
+start to end, in three segments, and each has an instruction ceiling of its
+own: the `timer-expiry-*` gate rows above, on the one-hart instruction-count
+clock. The rows bound the fixtures they measure, all on the monotonic queue: a
+full rotation of its four slots with one fire, and bursts of 51 one-shot or
+periodic fires in one slot. The walk visits at most every slot of each queue it
+walks, examines in each slot the timers due and the first that is not, and stops
+the whole walk at its 51st fire (`timer_expiry`; a pending top-priority wakeup
+stops it sooner) and shortens the next interrupt to `TIMER_BACKLOG_DELTA_NS`
+(100 us) to fire the rest, unless the boot hart goes idle first. The idle
+reprogram ignores that flag and sleeps to the next deadline it knows of, which
+leaves out `CLOCK_SOFTTIME` timers, for at most `IDLE_MAX_SLEEP_NS` (50 ms): a
+due timer of another clock still brings the interrupt within 100 us, but due
+`CLOCK_SOFTTIME` timers left alone wait up to 50 ms. The idle path behaved so
+before these rows. The rebuild reads each
+slot's first timer that is not `CLOCK_SOFTTIME`, so it reads past
+`CLOCK_SOFTTIME` timers at a slot's head, which no row arms. The delivery
+sends the fires the walk recorded, at most 51.
+
+| Segment | Lock | Burst of 51 fires | Full rotation, 1024 armed |
+| --- | --- | --- | --- |
+| Walk (slots, timers, fires) | wheel lock held | 6525 (1, 51, 51) | 290 (4, 5, 1) |
+| Earliest-deadline rebuild | wheel lock held | 77 | 94 |
+| Delivery of the recorded fires | released, then retaken briefly at the end of the batch | 3998 | 589 |
+
+The burst's walk is about 128 instructions a fire: each fire unlinks the timer,
+records its event and retires it, and the deliveries cost about 77 more each
+(`SIGEV_NONE`, which readies nothing; a fire that readies a thread costs the
+ready path, which the rotation's one fire, the sleep's own timeout, shows at
+589). The rotation's walk is 290 for four slots and five timers, about 16 for
+each slot passed without a fire. An extrapolation, not a measured row: the
+cap's 51 one-shot fires in the last slot of a full rotation of both the
+monotonic and the time-of-day queue would be about 6.6 thousand instructions,
+then the rebuild, then 51 deliveries. No row walks both queues, so the
+time-of-day transition and the second queue's traversal are not measured, and
+the rows do not bound that walk. For periodic fires the measured burst alone
+is 10591 (`timer-expiry-periodic-51`). Two kinds of work are outside the
+measured shapes and add to a walk:
+
+- Retained queues. A clock-period change made while a queue holds timers
+  (`timer_period`, `new_period`) chains a new queue in front of it, and the
+  old one stays on the chain until its timers are gone. Each such queue adds a
+  walk of its own four slots, at about 16 instructions a slot passed, and its
+  fires count toward the same cap. Repeated changes with timers armed at each
+  period leave one queue per change; no row arms one.
+- Interval reinsertion. A periodic fire puts its timer back on the wheel inside
+  the walk (`timer_rearm`, the sorted `timer_insert` into the slot of its next
+  deadline), so each fire also pays an insert that grows with the timers in
+  that slot. The periodic burst pays about 80 more a fire, into a slot holding
+  only the burst's own timers (10591 against 6525); into a slot shared with
+  1024 others an insert is up to 10238 (`timer-arm-same-slot-1024`), so 51
+  periodic fires there could add about half a million instructions with
+  interrupts off.
+
+Arming is the part of the wheel that still grows with the armed count. The
+sorted insert walks one slot from both ends, so its worst case is the middle of
+a slot that holds every armed timer: 10238 instructions with 1024 in one slot
+(`timer-arm-same-slot-1024`), about 10 a timer passed, under the wheel lock
+with interrupts off in a kernel call. That row is the bound and the insert is
+left as it is. Every structure that keeps a slot sorted in a list walks it; one
+that does not walk (a tree or a heap per slot, or more slots) is the per-hart
+wheel redesign, and adding slots alone moves cost from the insert to the
+rebuild and to a full rotation, which run in the clock interrupt and read every
+slot. A cheaper search step (the search checks both links of the two timers
+it reaches at each step, `CHECK_LINKAGES`) would shorten the walk without
+bounding it.
 
 ### Lateness on another hart
 

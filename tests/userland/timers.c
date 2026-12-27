@@ -29,6 +29,7 @@
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
 #include <sys/states.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 
 #include "test.h"
@@ -2982,6 +2983,221 @@ int timer_fire_stale(void)
         test_fail("timer fire stale fixture",
                   "no attempt held the first sleep's fire past its "
                   "interrupt");
+    return 0;
+}
+
+/* timer_free_held: deleting a timer whose fire is recorded but not yet
+ * delivered neither waits for that delivery nor gives its reservation back
+ * before it. A timer with a SIGEV_NOTIFICATION event holds a reserved
+ * notification soul, which its delivery draws on.
+ *
+ * A holder thread arms such a timer, so the fire names it, and waits for its
+ * notification. The boot hart records the fire and is held, interrupts off, at
+ * its delivery (stall-timer-fire on the holder). Meanwhile this thread, on
+ * another hart, deletes the timer and reads soul.notification.reserved: the
+ * delete must return within FREE_HELD_LIMIT_US, well short of the
+ * FREE_HELD_HOLD_MS hold, and the reservation must still be counted; once the
+ * fire is delivered it must be back. A free that gave the reservation back at
+ * once fails the second check, and one that waited for the delivery the first.
+ *
+ * The hook stamps the hold's start and end with the time counter. An attempt
+ * counts only if the hold began before the delete and ended after the read, or,
+ * for a delete that took too long, began before it; otherwise it is a missed
+ * window. The fixture spawns nothing while the hold lasts. Needs /bin/inject
+ * and three harts.
+ *
+ * It covers one delete against one held batch. It does not cover a delete that
+ * races the end of a batch or a second batch: the wheel lock orders the delete
+ * against the batch's completion, and no hook holds a batch there.
+ */
+#define FREE_HELD_FIRE_MS 20
+#define FREE_HELD_HOLD_MS 50
+#define FREE_HELD_INTO_MS 10 /* the delete starts this long after the fire */
+#define FREE_HELD_LIMIT_US 20000
+#define FREE_HELD_TRIES 3
+
+struct free_held {
+    sem_t go;
+    timer_t id;
+    int chid, rc, got_rc;
+};
+
+static uint64_t free_held_ticks(void)
+{
+    uint64_t t;
+
+    __asm__ volatile("rdtime %0" : "=r"(t));
+    return t;
+}
+
+static uint64_t free_held_us(uint64_t ticks)
+{
+    return ticks * 1000000 / SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+}
+
+/* Arm the timer from this thread, so its fire names it, then take the fire's
+ * notification, waiting at most a second past the hold.
+ */
+static void *free_held_holder(void *arg)
+{
+    struct free_held *f = arg;
+    struct itimerspec its = {.it_value.tv_nsec = FREE_HELD_FIRE_MS * 1000000L};
+    uint64_t ns = (FREE_HELD_FIRE_MS + FREE_HELD_HOLD_MS + 1000) * 1000000ULL;
+    struct _notification n;
+
+    (void) sem_wait(&f->go);
+    f->rc = timer_settime(f->id, 0, &its, NULL);
+    if (f->rc == 0 &&
+        __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
+                        NULL) != -1)
+        f->got_rc = msg_receive_notification(f->chid, &n, sizeof n, NULL);
+    return NULL;
+}
+
+/* Spin on the time counter for us microseconds. */
+static void free_held_spin(uint64_t us)
+{
+    uint64_t from = free_held_ticks();
+
+    while (free_held_us(free_held_ticks() - from) < us)
+        ;
+}
+
+/* The last hold against time counter values from and to: inject's
+ * timer-fire-hold status (0 it began by from and ended after to, 4 it ended by
+ * to, 5 it began after from, 3 none ended).
+ */
+static int free_held_hold(uint64_t from, uint64_t to)
+{
+    char a[24], b[24];
+
+    snprintf(a, sizeof a, "%llu", (unsigned long long) from);
+    snprintf(b, sizeof b, "%llu", (unsigned long long) to);
+    return inject_run("timer-fire-hold", a, b);
+}
+
+/* One attempt: 1 when the delete and the read ran inside the hold, 0 when the
+ * window was missed, -1 when the fixture failed.
+ */
+static int free_held_try(int chid, int coid, long reserved0)
+{
+    struct free_held f = {.rc = -1, .got_rc = -1, .id = (timer_t) -1,
+                          .chid = chid};
+    struct sigevent ev;
+    pthread_t holder;
+    uint64_t t0 = 0, t2 = 0, took = 0;
+    bool go_made = false;
+    int held = -1, hold = -1, del_rc = -1, del_errno = 0;
+    long during = -1, after = -1;
+    char d[192];
+
+    SIGEV_NOTIFICATION_INIT(&ev, coid, 10, 50, NULL);
+
+    /* Delete one such timer first, so the delete timed below finds the call's
+     * path warm (the library's first call of it binds the symbol).
+     */
+    f.id = (timer_t) __timer_create(CLOCK_MONOTONIC, &ev);
+    if (f.id != (timer_t) -1)
+        (void) timer_delete(f.id);
+    f.id = (timer_t) __timer_create(CLOCK_MONOTONIC, &ev);
+    if (f.id != (timer_t) -1)
+        go_made = sem_init(&f.go, 0, 0) == 0;
+    if (!go_made || pthread_create(&holder, NULL, free_held_holder, &f) != 0) {
+        test_fail("timer free held fixture", strerror(errno));
+        goto out;
+    }
+    if (!test_thread_blocked(holder, STATE_SEM) ||
+        fire_stale_arm((int) getpid(), holder, FREE_HELD_HOLD_MS) != 0) {
+        test_fail("timer free held fixture", "cannot arm the hold");
+        goto join;
+    }
+
+    /* The boot hart fires the timer FREE_HELD_FIRE_MS after the holder arms it
+     * and takes the hold at its delivery; this thread acts inside it.
+     */
+    (void) sem_post(&f.go);
+    free_held_spin((FREE_HELD_FIRE_MS + FREE_HELD_INTO_MS) * 1000);
+    t0 = free_held_ticks();
+    del_rc = timer_delete(f.id);
+    took = free_held_us(free_held_ticks() - t0);
+    del_errno = del_rc ? errno : 0;
+    if (del_rc == 0)
+        f.id = (timer_t) -1;
+    during = kstats_value("soul.notification.reserved");
+    t2 = free_held_ticks();
+    held = 0;
+
+join:
+    (void) sem_post(&f.go);
+    (void) pthread_join(holder, NULL);
+    if (held == 0) {
+        hold = free_held_hold(t0, t2);
+        held = f.rc == 0 &&
+               (hold == 0 || (hold == 4 && took >= FREE_HELD_LIMIT_US));
+    }
+    if (held != 1) {
+        if (held == 0)
+            printf("  timer free held: missed the window (settime %d, "
+                   "notification %d, hold status %d)\n",
+                   f.rc, f.got_rc, hold);
+
+        /* The fire came early or late, or the hold ended before the read: move
+         * the hold to a pid that does not exist.
+         */
+        (void) fire_stale_arm(INT32_MAX, 0, 1);
+        goto out;
+    }
+    check(inject_run("site-wait", "timer-fire", NULL) == 0,
+          "the boot hart was held in the timer's fire delivery",
+          "the hold was not taken");
+    snprintf(d, sizeof d, "timer_delete returned %d (errno %d) after %llu us",
+             del_rc, del_errno, (unsigned long long) took);
+    printf("  timer free held: %s\n", d);
+    check(del_rc == 0 && took < FREE_HELD_LIMIT_US,
+          "a timer delete does not wait for its own held fire", d);
+    if (hold != 0)
+        goto out; /* the read came after the hold */
+    (void) kstats_wait(-1, "soul.notification.reserved", reserved0, 0, &after);
+    snprintf(d, sizeof d,
+             "notification.reserved %ld before the timer, %ld inside the hold "
+             "after its delete, %ld after the hold",
+             reserved0, during, after);
+    check(during == reserved0 + 1,
+          "the deleted timer's reservation stays until its fire is delivered",
+          d);
+    check(after == reserved0,
+          "the deleted timer's reservation is given back once it is delivered",
+          d);
+out:
+    if (f.id != (timer_t) -1)
+        (void) timer_delete(f.id);
+    if (go_made)
+        (void) sem_destroy(&f.go);
+    return held;
+}
+
+int timer_free_held(void)
+{
+    int chid, coid, held = 0;
+    long reserved0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if (!test_chan_open(0, &chid, &coid)) {
+        test_fail("timer free held fixture", strerror(errno));
+        return 0;
+    }
+    reserved0 = kstats_value("soul.notification.reserved");
+    (void) test_pin_mask(~1U);
+    for (int i = 0; i < FREE_HELD_TRIES && held == 0; i++)
+        held = free_held_try(chid, coid, reserved0);
+    (void) test_pin_mask(~0U);
+    if (held == 0)
+        test_fail("timer free held fixture",
+                  "no attempt deleted the timer inside the hold");
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
     return 0;
 }
 

@@ -130,6 +130,19 @@ static inline uint64_t r_time()
     return x;
 }
 
+/* Non-zero when the boot line asked for the instruction-count clock
+ * (rtmux.icount=), set by init_cpu. Only then are instruction counts exact, and
+ * only then does the kernel read instret.
+ */
+extern uint8_t cpu_icount_boot;
+
+static inline uint64_t r_instret()
+{
+    uint64_t x;
+    __asm__ volatile("csrr %0, instret" : "=r"(x) : : "memory");
+    return x;
+}
+
 /* Sstc: the supervisor timer compare. The timer interrupt is pending while
  * time >= stimecmp, so the next deadline is one CSR write, no SBI call.
  */

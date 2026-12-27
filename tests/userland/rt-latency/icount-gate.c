@@ -21,15 +21,18 @@
  * mutex handed over between two threads, a message long enough to be copied in
  * steps, messages of three sizes, a server that reads and writes its blocked
  * client, a timed semaphore wait satisfied before its timeout with 1 and with
- * 256 far-future timers armed (which must cost the same), and a thread created
- * and joined, from its creation to its reap. Each is measured
- * up to forty times, and a row is reported only when at least ten samples give
- * its lowest count. A timer interrupt that lands in a bracket only adds
- * instructions, so such a sample is higher and is discarded; extra work on the
- * path raises the lowest count itself and fails the baseline. The lowest count
- * is the warm path: work that runs in only some samples, with warm-up and state
- * otherwise the same, is not seen, and a row that needs that is not gated here.
- * The IPC and yield brackets span a blocked endpoint, so they include the
+ * 256 far-future timers armed (which must cost the same), a thread created and
+ * joined, from its creation to its reap, the timer wheel's walks (disarm,
+ * sorted insert, an insert into one slot of 1024), and the three interrupts-off
+ * segments of a clock interrupt's timer expiry, which the kernel counts itself,
+ * for a burst of 51 fires and for a full rotation of the wheel. Each is
+ * measured up to forty times, and a row is reported only when at least ten
+ * samples give its lowest count. A timer interrupt that lands in a bracket only
+ * adds instructions, so such a sample is higher and is discarded; extra work on
+ * the path raises the lowest count itself and fails the baseline. The lowest
+ * count is the warm path: work that runs in only some samples, with warm-up and
+ * state otherwise the same, is not seen, and a row that needs that is not gated
+ * here. The IPC and yield brackets span a blocked endpoint, so they include the
  * peer's executed segment; the report names that. The counter reads
  * instructions on QEMU 11 and 2^shift times that on QEMU 8.2; calibration finds
  * which and reports every count in instructions.
@@ -52,6 +55,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -1250,6 +1254,359 @@ static void timer_unload(void)
         (void) __timer_destroy((timer_t) timer_ids[--timer_loaded]);
 }
 
+/* Arm n timers in one wheel slot: one wheel period apart, so every deadline
+ * names the same slot, from a deadline in the middle of a period's first slot,
+ * ten minutes out. The insert row below arms one between the middle two, the
+ * place a search from both ends of the slot reaches last.
+ */
+static uint64_t same_slot_first;
+
+static int timer_load_same_slot(int n)
+{
+    struct sigevent ev;
+
+    SIGEV_NONE_INIT(&ev);
+    if (same_slot_first == 0) {
+        if (__clock_time(CLOCK_MONOTONIC, NULL, &same_slot_first) == -1)
+            return -1;
+        same_slot_first =
+            wheel_period_up(same_slot_first + 600 * TIMER_NS) + wheel_slot_ns / 2;
+    }
+    while (timer_loaded < n) {
+        struct _itimer it = {
+            .nsec = same_slot_first + (uint64_t) timer_loaded * wheel_period_ns(),
+            .interval_nsec = 0};
+        int id = __timer_create(CLOCK_MONOTONIC, &ev);
+
+        if (id == -1)
+            return -1;
+        timer_ids[timer_loaded++] = id;
+        if (__timer_settime((timer_t) id, TIMER_ABSTIME, &it, NULL) == -1)
+            return -1;
+    }
+    return 0;
+}
+
+/* Arm a timer into the middle of `load` timers that share its slot: the longest
+ * sorted insert the wheel makes at that load, since the search runs from both
+ * ends of the slot and meets in its middle.
+ */
+static int row_timer_arm_same_slot(int load, uint64_t *out, const char *name)
+{
+    struct sigevent ev;
+    struct _itimer off = {.nsec = 0, .interval_nsec = 0};
+    struct _itimer mid = {.interval_nsec = 0};
+    int id, rc, failed = 0;
+
+    if (timer_load_same_slot(load) != 0)
+        return -2;
+    mid.nsec = same_slot_first + (uint64_t) (load / 2 - 1) * wheel_period_ns() +
+               wheel_slot_ns / 4;
+    SIGEV_NONE_INIT(&ev);
+    id = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (id == -1)
+        return -2;
+    rc = MEASURE_ROW_PRE(
+        name, failed |= __timer_settime((timer_t) id, 0, &off, NULL) != 0,
+        failed |= __timer_settime((timer_t) id, TIMER_ABSTIME, &mid, NULL) != 0,
+        0, out);
+    (void) __timer_destroy((timer_t) id);
+    if (failed) {
+        printf("icount-gate: FAIL timer-arm-same-slot: a timer call failed\n");
+        return -3;
+    }
+    return rc;
+}
+
+/* ---- timer expiry rows: the clock interrupt's three segments ---- */
+
+/* The clock interrupt runs timer_expiry with interrupts off in three segments:
+ * the walk of the due slots with the wheel lock held, the rebuild of the cached
+ * earliest deadline with it still held, and the delivery of the fires it
+ * recorded once the lock is released. A user-mode bracket cannot hold an
+ * interrupt, so the kernel counts each segment's instructions itself on this
+ * boot and keeps them, with the slots and timers its walk visited and the
+ * timers it fired, for the last expiry that fired a timer (timer.expiry.* in
+ * /sys/kstats). A row reads that record before and after each sample. A sample
+ * whose record does not show the expiry the row arranged (no expiry was
+ * published since the first read, another timer fired since, a timer was armed
+ * on a queue other than the current monotonic one as it began, its walk visited
+ * other slots or timers than the row arranged, or the record changed while it
+ * was read) is dropped, and the rows are judged on the samples left, each
+ * segment on its own. The record holds raw instret deltas; the rows divide them
+ * by the calibrated counter scale.
+ */
+struct expiry_rec {
+    uint64_t seq, walk, recompute, drain;
+    unsigned torn, slots, timers, fires, capped, others;
+};
+
+static int kstats_fd = -1;
+static char kstats_snap[8192];
+
+static uint64_t kstats_key(const char *key, int *missing)
+{
+    size_t len = strlen(key);
+
+    for (const char *p = kstats_snap; *p;) {
+        const char *nl = strchr(p, '\n');
+
+        if (!strncmp(p, key, len) && p[len] == '=')
+            return strtoull(p + len + 1, NULL, 10);
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    *missing = 1;
+    return 0;
+}
+
+/* One snapshot of the expiry record, the counts converted to instructions. */
+static int expiry_read(struct expiry_rec *e)
+{
+    ssize_t total = 0, n;
+    int missing = 0;
+
+    if (kstats_fd < 0 && (kstats_fd = open("/sys/kstats", O_RDONLY)) < 0)
+        return -1;
+    if (lseek(kstats_fd, 0, SEEK_SET) != 0)
+        return -1;
+    while (total < (ssize_t) sizeof kstats_snap - 1 &&
+           (n = read(kstats_fd, kstats_snap + total,
+                     sizeof kstats_snap - 1 - (size_t) total)) > 0)
+        total += n;
+    kstats_snap[total] = '\0';
+    e->seq = kstats_key("timer.expiry.seq", &missing);
+    e->torn = (unsigned) kstats_key("timer.expiry.torn", &missing);
+    e->slots = (unsigned) kstats_key("timer.expiry.slots", &missing);
+    e->timers = (unsigned) kstats_key("timer.expiry.timers", &missing);
+    e->fires = (unsigned) kstats_key("timer.expiry.fires", &missing);
+    e->capped = (unsigned) kstats_key("timer.expiry.capped", &missing);
+    e->others = (unsigned) kstats_key("timer.expiry.others", &missing);
+    e->walk = kstats_key("timer.expiry.walk_instret", &missing);
+    e->recompute = kstats_key("timer.expiry.recompute_instret", &missing);
+    e->drain = kstats_key("timer.expiry.drain_instret", &missing);
+    if (missing) {
+        printf("icount-gate: FAIL /sys/kstats has no timer.expiry record\n");
+        return -1;
+    }
+    if (e->walk % scale || e->recompute % scale || e->drain % scale)
+        scale_inexact = 1;
+    e->walk /= scale;
+    e->recompute /= scale;
+    e->drain /= scale;
+    return 0;
+}
+
+enum { SEG_WALK, SEG_RECOMPUTE, SEG_DRAIN, SEGS };
+static const char *const seg_names[SEGS] = {"walk", "recompute", "drain"};
+
+/* Judge the three segments of the samples kept, print a row for each that
+ * settles and an info line with what the walk visited, and return the rows that
+ * did not settle. v[s] is UINT64_MAX for a dropped sample.
+ */
+static int expiry_rows(const char *row, uint64_t v[SEGS][ATTEMPTS],
+                       const struct expiry_rec *recs)
+{
+    int fails = 0;
+
+    for (int g = 0; g < SEGS; g++) {
+        uint64_t low;
+        char what[64];
+
+        snprintf(what, sizeof what, "%s %s", row, seg_names[g]);
+        if (!settled(v[g], ATTEMPTS, &low) || low == UINT64_MAX ||
+            scale_inexact) {
+            print_samples(what, v[g], ATTEMPTS);
+            fails++;
+            continue;
+        }
+        printf("icount-gate: row %s-%s count %llu samples %d identical\n", row,
+               seg_names[g], (unsigned long long) low, SAMPLES);
+        if (g == SEG_WALK) {
+            for (int s = 0; s < ATTEMPTS; s++) {
+                if (v[g][s] == low) {
+                    printf("icount-gate: info %s slots %u timers %u fires %u\n",
+                           row, recs[s].slots, recs[s].timers, recs[s].fires);
+                    break;
+                }
+            }
+        }
+    }
+    return fails;
+}
+
+/* A burst: EXPIRY_BURST timers due at one deadline, the most one interrupt
+ * fires (timer_expiry stops at its fire cap after them). A pacing timer due
+ * shortly before them, in the same slot, is fired by an expiry of its own, so
+ * the burst's expiry starts its walk at that slot and visits only it.
+ */
+#define EXPIRY_BURST 51
+#define EXPIRY_PACE_AFTER_NS ((uint64_t) 600000)
+#define EXPIRY_BURST_GAP_NS ((uint64_t) 100000)
+#define EXPIRY_SETTLE_NS ((uint64_t) 300000)
+
+/* The periodic burst's interval: each fire puts its timer back on the wheel
+ * (timer_rearm) inside the walk, a second on, so all 51 land in one slot that
+ * holds no other timer of the probe's.
+ */
+#define EXPIRY_PERIOD_NS ((uint64_t) 1000000000)
+
+static int spin_until(uint64_t at)
+{
+    uint64_t now;
+
+    do {
+        if (__clock_time(CLOCK_MONOTONIC, NULL, &now) == -1)
+            return -1;
+    } while (now < at);
+    return 0;
+}
+
+static int row_expiry_burst(uint64_t interval, const char *row)
+{
+    static int ids[EXPIRY_BURST + 1];
+    static uint64_t v[SEGS][ATTEMPTS];
+    static struct expiry_rec recs[ATTEMPTS];
+    struct sigevent ev;
+    int made = 0, failed = 0, fails;
+
+    SIGEV_NONE_INIT(&ev);
+    for (; made < EXPIRY_BURST + 1; made++)
+        if ((ids[made] = __timer_create(CLOCK_MONOTONIC, &ev)) == -1)
+            break;
+    if (made < EXPIRY_BURST + 1) {
+        printf("icount-gate: FAIL %s: timer_create: %s\n", row,
+               strerror(errno));
+        failed = 1;
+    }
+    wheel_warming = 1;
+    for (int s = -WARMUP; !failed && s < ATTEMPTS; s++) {
+        struct _itimer pace = {.interval_nsec = 0},
+                       burst = {.interval_nsec = interval};
+        struct expiry_rec e0, e;
+        uint64_t now;
+
+        if (s == 0)
+            wheel_warming = 0;
+        if (expiry_read(&e0) != 0 ||
+            wheel_sync(CLOCK_MONOTONIC, EXPIRY_PACE_AFTER_NS, &now) != 0) {
+            failed = 1;
+            break;
+        }
+        pace.nsec = now + EXPIRY_PACE_AFTER_NS;
+        burst.nsec = pace.nsec + EXPIRY_BURST_GAP_NS;
+        for (int i = 1; i <= EXPIRY_BURST; i++)
+            failed |= __timer_settime((timer_t) ids[i], TIMER_ABSTIME, &burst,
+                                      NULL) != 0;
+        failed |= __timer_settime((timer_t) ids[0], TIMER_ABSTIME, &pace, NULL) != 0;
+        failed |= spin_until(burst.nsec + EXPIRY_SETTLE_NS) != 0;
+        failed |= expiry_read(&e) != 0;
+        if (failed || s < 0)
+            continue;
+        recs[s] = e;
+        for (int g = 0; g < SEGS; g++)
+            v[g][s] = UINT64_MAX;
+
+        /* The pacing timer's expiry and the burst's each publish a record; the
+         * burst's walk visits its one slot and stops at the cap, after its last
+         * fire.
+         */
+        if (!e.torn && e.seq >= e0.seq + 2 && e.others == 0 &&
+            e.fires == EXPIRY_BURST && e.slots == 1 &&
+            e.timers == EXPIRY_BURST) {
+            v[SEG_WALK][s] = e.walk;
+            v[SEG_RECOMPUTE][s] = e.recompute;
+            v[SEG_DRAIN][s] = e.drain;
+        }
+    }
+    wheel_warming = 0;
+    while (made > 0)
+        (void) __timer_destroy((timer_t) ids[--made]);
+    if (failed) {
+        printf("icount-gate: FAIL %s: a timer call or the record read "
+               "failed\n",
+               row);
+        return SEGS;
+    }
+    fails = expiry_rows(row, v, recs);
+    return fails;
+}
+
+/* A full rotation: the probe sleeps to an absolute deadline more than a wheel
+ * period away with `load` far timers in every slot, and nothing else wakes the
+ * hart meanwhile, so the expiry that ends the sleep finds every slot of the
+ * queue due and visits each, examining the timer at its head. It fires the
+ * sleep's own timeout, the one timer due. An anchor timer due a little after
+ * the sleep, in its slot, is then the earliest: the rebuild finds it in the
+ * first slot it reads, so where the system's own timers fall does not change
+ * its count. The probe disarms the anchor as soon as it wakes, before it can
+ * fire and replace the record.
+ */
+#define EXPIRY_ROTATION_SLEEP_NS ((uint64_t) 20000000)
+#define EXPIRY_ANCHOR_AFTER_NS ((uint64_t) 400000)
+
+static int row_expiry_rotation(int load, const char *row)
+{
+    static uint64_t v[SEGS][ATTEMPTS];
+    static struct expiry_rec recs[ATTEMPTS];
+    struct _itimer off = {.nsec = 0, .interval_nsec = 0};
+    struct sigevent ev;
+    int anchor, failed = 0;
+
+    if (timer_load_to(load) != 0)
+        return SEGS;
+    SIGEV_NONE_INIT(&ev);
+    if ((anchor = __timer_create(CLOCK_MONOTONIC, &ev)) == -1)
+        return SEGS;
+    wheel_warming = 1;
+    for (int s = -WARMUP; !failed && s < ATTEMPTS; s++) {
+        struct _itimer at = {.interval_nsec = 0};
+        struct expiry_rec e0, e;
+        struct timespec ts;
+        uint64_t now, wake;
+
+        if (s == 0)
+            wheel_warming = 0;
+        if (expiry_read(&e0) != 0 ||
+            wheel_sync(CLOCK_MONOTONIC, EXPIRY_ROTATION_SLEEP_NS, &now) != 0) {
+            failed = 1;
+            break;
+        }
+        wake = now + EXPIRY_ROTATION_SLEEP_NS;
+        at.nsec = wake + EXPIRY_ANCHOR_AFTER_NS;
+        ts.tv_sec = (time_t) (wake / TIMER_NS);
+        ts.tv_nsec = (long) (wake % TIMER_NS);
+        failed |= __timer_settime((timer_t) anchor, TIMER_ABSTIME, &at, NULL) != 0;
+        failed |= clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0;
+        failed |= __timer_settime((timer_t) anchor, 0, &off, NULL) != 0;
+        failed |= expiry_read(&e) != 0;
+        if (failed || s < 0)
+            continue;
+        recs[s] = e;
+        for (int g = 0; g < SEGS; g++)
+            v[g][s] = UINT64_MAX;
+
+        /* One rotation of the monotonic queue: no timer on another queue, so
+         * every slot visited is of it, each slot visited once, its head
+         * examined, and the sleep's timeout the one timer fired.
+         */
+        if (!e.torn && e.seq > e0.seq && e.others == 0 && e.fires == 1 &&
+            e.slots == WHEEL_SLOTS && e.timers == WHEEL_SLOTS + 1) {
+            v[SEG_WALK][s] = e.walk;
+            v[SEG_RECOMPUTE][s] = e.recompute;
+            v[SEG_DRAIN][s] = e.drain;
+        }
+    }
+    wheel_warming = 0;
+    (void) __timer_destroy((timer_t) anchor);
+    if (failed) {
+        printf("icount-gate: FAIL %s: a sleep or the record read failed\n", row);
+        return SEGS;
+    }
+    return expiry_rows(row, v, recs);
+}
+
 /* ---- timer fire row: the clock interrupt that fires the earliest timer ---- */
 
 /* A thread spinning on the counter sees the interrupt as one gap between two
@@ -1661,7 +2018,22 @@ int main(void)
         else
             fails++;
     }
+    /* The arm rows leave 1024 timers armed, one a millisecond, in every slot:
+     * the load the full rotation walks past.
+     */
+    fails += row_expiry_rotation(TIMER_LOAD_MAX, "timer-expiry-rotation-1024");
     timer_unload();
+    rc = row_timer_arm_same_slot(TIMER_LOAD_MAX, &n,
+                                 "timer arm into one slot of 1024");
+    if (rc == 0)
+        printf("icount-gate: row timer-arm-same-slot-1024 count %llu samples "
+               "%d identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+    timer_unload();
+    fails += row_expiry_burst(0, "timer-expiry-burst-51");
+    fails += row_expiry_burst(EXPIRY_PERIOD_NS, "timer-expiry-periodic-51");
 
     for (unsigned i = 0; i < sizeof timer_loads / sizeof timer_loads[0]; i++) {
         char name[48];

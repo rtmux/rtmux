@@ -212,10 +212,22 @@ Teardown releases the reservation only after any in-flight delivery of that sour
 has finished, so lowering the floor cannot strand a live source's reserved slot.
 The IRQ detach path calls intrevent_flush (waits for in-flight IRQ handlers)
 before object_unreserve. The timer path defers each fire by value into a per-CPU
-buffer, so timer_free calls timer_fire_deferred_flush (waits until no CPU has an
-undrained fire batch) before object_unreserve; the destroyed timer is already off
-the wheel and cannot be recorded again, so the wait is bounded by the in-progress
-drains.
+buffer, and timer_free does not wait for it to be delivered. Every batch is the
+boot hart's, since timer_expiry runs only there, so timer_free reads that hart's
+batch count under timer_wheel_slock: 0 means no fire of the timer is undelivered
+and the reservation goes back at once; otherwise it is added to an owed count
+under the same lock. The end of the batch clears the count and takes the owed
+count in one critical section of that lock, and gives the reservations back with
+one soul_slock hold after the unlock. The destroyed timer is already off the
+wheel, and a batch's count cannot be read while its walk holds the lock, so a
+later batch never holds a fire of it. `syscall_testing --timer-free-held` (the
+debug-inject stage) holds the boot hart at the delivery of an armed notification
+timer's recorded fire for 50 ms and, on another hart meanwhile, deletes that
+timer: the delete must succeed within 20 ms, well short of the hold, the
+reservation must still be counted inside the hold, and it must be back once the
+fire is delivered. The hook stamps the hold's start and end, and an attempt
+counts only when they bracket the delete and the read. It covers one delete
+against one held batch, not a delete racing a batch's end or a second batch.
 
 At the coalesce ceiling the entry saturates (the fire folds into the existing
 count) rather than being overwritten, so an unhandled event is never silently

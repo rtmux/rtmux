@@ -2839,6 +2839,7 @@ static const struct mode modes[] = {
     WINDOW("--wait-rewait", "wait_rewait", wait_rewait, FI_TWO),
     WINDOW("--wake-kind", "wake_kind", wake_kind_claim, "fault injection required"),
     WINDOW("--timer-fire-stale", "timer_fire_stale", timer_fire_stale, FI_THREE),
+    WINDOW("--timer-free-held", "timer_free_held", timer_free_held, FI_THREE),
     WINDOW("--debug-edges", "debug_edges", debug_edges, FI_NONE),
     WINDOW("--stop-continue-window", "stop_continue_window", stop_continue_window, FI_NONE),
     WINDOW("--timer-settime-window", "timer_settime_window", timer_settime_window, FI_THREE),

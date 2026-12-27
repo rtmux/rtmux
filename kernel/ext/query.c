@@ -267,6 +267,7 @@ void kext_soul_stats(void *data)
     kap->heap.rt_profile = 0;
 #endif
     mm_load_stats(&kap->tlb);
+    timer_expiry_stats(&kap->expiry);
     if (ret == EOK && kap->timer_intr && kap->timer_n) {
         uint64_t intr[CONFIG_PROCESSORS_MAX];
         unsigned n =
