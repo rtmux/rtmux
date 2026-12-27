@@ -67,6 +67,12 @@ bool rcu_sched_try_synchronize(uint64_t budget_ns, struct rcu_sched_grace *gp);
 
 /* Without waiting: true once the grace period gp records has passed. */
 bool rcu_sched_poll(struct rcu_sched_grace *gp);
+
+/* Run at most max of the deferred callbacks on *list, whose grace period has
+ * passed, and leave the rest there; returns how many ran.
+ */
+unsigned rcu_sched_run(struct rcu_head **list, unsigned max);
+
 int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy);
 int rcu_sched_synchronize(void);
 

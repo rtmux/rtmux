@@ -54,6 +54,20 @@ static void rcu_sched_deferred_run(struct rcu_head *head)
     }
 }
 
+unsigned rcu_sched_run(struct rcu_head **list, unsigned max)
+{
+    unsigned n = 0;
+
+    while (n < max && *list) {
+        struct rcu_head *head = *list;
+
+        *list = head->next;
+        head->free(head);
+        n++;
+    }
+    return n;
+}
+
 void rcu_sched_quiescent(void)
 {
     unsigned cpu = get_cpunum();
