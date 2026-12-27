@@ -268,14 +268,19 @@ def load_beacons(path, rate):
 
 
 def load_stalls(path):
-    """Return {thread name: [(start_ns, end_ns)]} of proven run-queue waits.
+    """Return the run-queue waits of each thread, as two dictionaries by name.
+
+    The first gives [(start_ns, end_ns)], the waits whose place is proven.
 
     schedstat charges a wait when it ends. Between two polls at p (taken no
     earlier than p.before) and c (no later than c.after) the counter grew by
     d. No more than c.after - p.before of that can lie between the polls, so
     when d is larger the thread was already waiting at p, and had been since
     c.after - d at the latest: [c.after - d, p.before] is proven wait. A
-    shorter wait proves nothing and earns no credit.
+    shorter wait has no such place.
+
+    The second gives [(p.before, c.after, d)], every growth of the counter, from
+    which charged_ns bounds the wait inside a window without placing it.
     """
     names = {}
     main_tid = None
@@ -297,14 +302,51 @@ def load_stalls(path):
                 tid, wait = field.split(":")
                 polls.setdefault(tid, []).append((before, after, int(wait)))
     stalls = {}
+    charges = {}
     for tid, series in polls.items():
         name = "main" if tid == main_tid else names.get(tid, tid)
         proven = stalls.setdefault(name, [])
+        charged = charges.setdefault(name, [])
         for prev, cur in zip(series, series[1:]):
             grew = cur[2] - prev[2]
             if grew > cur[1] - prev[0]:
                 proven.append((cur[1] - grew, prev[0]))
-    return stalls
+            if grew > 0:
+                charged.append((prev[0], cur[1], grew))
+    return stalls, charges
+
+
+def charged_ns(charged, lo, hi):
+    """Least run-queue wait one thread can have had inside [lo, hi].
+
+    Threads that share a CPU wait in turns, each turn often shorter than the
+    poll period, so that none has a proven place; their sum is known all the
+    same. A growth seen between polls p and c is of waits that ended after
+    p.before and by c.after. Inside a window that holds both polls, only the
+    part of the first of them from before lo is not the window's, and with
+    p.before - lo between lo and its end, at least that much of it is. For the
+    poll that straddles hi, only the wait already under way at p counts.
+    """
+    total = 0
+    for before, after, grew in charged:
+        if before <= lo or before >= hi:
+            continue
+        if after <= hi:
+            total += min(grew, before - lo)
+        else:
+            total += max(0, before - max(lo, after - grew))
+    return total
+
+
+def wait_ns(names, stalls, charges, lo, hi):
+    """Least time in [lo, hi] at which some thread of names was waiting.
+
+    Waits of two threads may overlap, so sums of different threads do not add
+    up: it is the union of the placed waits, or the largest sum of one thread.
+    """
+    placed = [iv for name in names for iv in stalls.get(name, ())]
+    sums = [charged_ns(charges.get(name, ()), lo, hi) for name in names]
+    return max([union_ns(placed, lo, hi)] + sums)
 
 
 def union_ns(intervals, lo, hi):
@@ -375,7 +417,7 @@ def cmd_audit(args):
         return 1
 
     offset_min = None
-    stalls = None
+    stalls = charges = None
     rate = CYCLES_PER_SEC_RE.search(text)
     rate = int(rate.group(1)) if rate else 0
     try:
@@ -383,7 +425,7 @@ def cmd_audit(args):
             offset_min, offset_max, first, beacons = load_beacons(
                 args.trace, rate
             )
-        stalls = load_stalls(args.sched)
+        stalls, charges = load_stalls(args.sched)
     except OSError as err:
         print(f"vcpu-steal: host data unreadable: {err}")
     if offset_min is None or not stalls or "main" not in stalls:
@@ -401,7 +443,6 @@ def cmd_audit(args):
         f"beacons, clock offset known to {(offset_max - offset_min) / 1e3:.0f} "
         f"us, {len(stalls)} QEMU threads)"
     )
-    everything = [iv for proven in stalls.values() for iv in proven]
     harts = hart_of_cpu(text)
     failed = 0
     undecided = 0
@@ -426,9 +467,8 @@ def cmd_audit(args):
             path = {f"CPU{harts[fire]}/TCG", f"CPU{harts[target]}/TCG"}
         if main:
             path.add("main")
-        on_path = [iv for name in path for iv in stalls.get(name, ())]
-        path_wait = union_ns(on_path, start, end)
-        any_wait = union_ns(everything, start, end)
+        path_wait = wait_ns(path, stalls, charges, start, end)
+        any_wait = wait_ns(stalls, stalls, charges, start, end)
         if not mapped:
             verdict = "FAIL the log does not name the hart of a wake-path cpu"
             failed += 1
