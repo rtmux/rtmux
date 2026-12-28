@@ -329,12 +329,14 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
                 r_time() + (uint64_t) ms * (qtimeptr->cycles_per_sec / 1000);
 
             inject_spin_begin();
+            inject_spin_stalls(true);
             if (pcpu_array[cpu].pc_inject_hold_console) {
                 kprintf_inject_hold(ms);
             } else {
                 while (ms == UINT32_MAX || r_time() < end)
                     ;
             }
+            inject_spin_stalls(false);
             inject_spin_end();
         }
 #endif
