@@ -2447,55 +2447,63 @@ static void sg_close(const char *name)
 
 #define SG_TIDS 1024 /* roottask thread ids the readiness check tracks */
 
-/* Scan roottask's threads, marking in busy each that is busy (ready, running or
- * on a mutex) at prio or above but below OBSERVER_PRIO, at or above which run
- * the workers serving this observer's lookups.
+/* Read into st the status of roottask's first thread at or after tid, and into
+ * busy whether it is busy (ready, running or on a mutex) at prio or above but
+ * below OBSERVER_PRIO, at or above which run the workers serving this
+ * observer's lookups.
  *
- * Returns the number of busy threads not marked in ignore, naming the first in
- * why, or -1 on a lookup error.
+ * Returns 1, 0 past the last thread, or -1 with the error in why.
  */
-static int sg_root_scan(int fd, int prio, bool *busy, const bool *ignore, char *why,
-                        size_t len)
+static int sg_root_thread(int fd, int tid, int prio, procfs_status *st, bool *busy, char *why,
+                          size_t len)
 {
-    procfs_status st;
-    int n = 0;
+    int rc;
 
-    for (int tid = 1;; tid = st.tid + 1) {
-        int rc;
-
-        st = (procfs_status) {.tid = tid};
-        rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
-        if (rc == ESRCH)
-            return n;
-        if (rc != EOK || st.tid < tid || st.tid >= SG_TIDS) {
-            snprintf(why, len, "roottask thread lookup failed (%d, tid %d)", rc, st.tid);
-            return -1;
-        }
-        busy[st.tid] = (st.state == STATE_READY || st.state == STATE_RUNNING ||
-                        st.state == STATE_MUTEX) &&
-                       st.priority >= prio && st.priority < OBSERVER_PRIO;
-        if (busy[st.tid] && !(ignore && ignore[st.tid]) && n++ == 0)
-            snprintf(why, len, "roottask tid %d state %d at %d (base %d)", st.tid,
-                     st.state, st.priority, st.real_priority);
+    *st = (procfs_status) {.tid = tid};
+    rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, st, sizeof *st, NULL);
+    if (rc == ESRCH)
+        return 0;
+    if (rc != EOK || st->tid < tid || st->tid >= SG_TIDS) {
+        snprintf(why, len, "roottask thread lookup failed (%d, tid %d)", rc, st->tid);
+        return -1;
     }
+    *busy = (st->state == STATE_READY || st->state == STATE_RUNNING ||
+             st->state == STATE_MUTEX) &&
+            st->priority >= prio && st->priority < OBSERVER_PRIO;
+    return 1;
 }
 
 /* Snapshot of the roottask threads already busy at the waiter's priority before
- * it sends, which sg_waiter_queued then ignores.
+ * it sends, which sg_waiter_queued then ignores. A thread is taken as busy only
+ * if it still is after a sleep: the worker that answered one lookup is still
+ * ready, at its base, when the next is made at once, but is on its way back to
+ * receive and may be the one to receive the waiter's read.
  */
 static bool sg_root_before[SG_TIDS];
 
 static bool sg_snapshot(int wprio, const char *what)
 {
     char why[80] = "cannot open roottask in /proc";
-    int fd = test_proc_open(ROOTTASK_PID), n = -1;
+    int fd = test_proc_open(ROOTTASK_PID), rc = -1;
+    procfs_status st;
+    bool busy;
 
     memset(sg_root_before, 0, sizeof sg_root_before);
     if (fd >= 0) {
-        n = sg_root_scan(fd, wprio, sg_root_before, NULL, why, sizeof why);
+        int tid = 1, again = 0; /* the busy thread to look up once more */
+
+        while ((rc = sg_root_thread(fd, tid, wprio, &st, &busy, why, sizeof why)) > 0) {
+            if (busy && again != st.tid) {
+                tid = again = st.tid;
+                sleep_ms(1);
+                continue;
+            }
+            sg_root_before[st.tid] = busy;
+            tid = st.tid + 1;
+        }
         (void) close(fd);
     }
-    if (n < 0) {
+    if (rc < 0) {
         char detail[112];
 
         snprintf(detail, sizeof detail, "fixture: %s", why);
@@ -2509,14 +2517,19 @@ static bool sg_snapshot(int wprio, const char *what)
  * shows the waiter in STATE_REPLY once a roottask worker has received the read,
  * and that worker, idle in receive at the snapshot, runs at the waiter's
  * priority or above until it has queued the read and gone back to wait for the
- * next request: so once the waiter is in STATE_REPLY, no roottask thread busy
- * at that priority but idle at the snapshot means it is queued. A worker based
- * at OBSERVER_PRIO or above is not seen, and if one received the read the post
- * may find it not yet queued.
+ * next request: so once the waiter is in STATE_REPLY, the read is queued when
+ * each roottask thread idle at the snapshot has been seen not busy at that
+ * priority once. A worker based at OBSERVER_PRIO or above is not seen, and if
+ * one received the read the post may find it not yet queued.
+ *
+ * The threads need not all be idle at one time, and may never be seen so: a
+ * worker the pool added for the waiter's read is based at the waiter's
+ * priority, so it looks busy whenever it answered the lookup before (see
+ * sg_root_before). So a busy thread is looked up again by itself, after a sleep
+ * that lets such a worker go back to receive.
  */
 static bool sg_waiter_queued(pthread_t waiter, int wprio, const char *what)
 {
-    static bool now[SG_TIDS];
     char why[80] = "the waiter did not block";
     bool queued = false;
     int fd;
@@ -2524,16 +2537,23 @@ static bool sg_waiter_queued(pthread_t waiter, int wprio, const char *what)
     if (test_thread_blocked(waiter, STATE_REPLY)) {
         snprintf(why, sizeof why, "cannot open roottask in /proc");
         if ((fd = test_proc_open(ROOTTASK_PID)) >= 0) {
-            for (int i = 0; i < POLL_MS && !queued; i++) {
-                int busy = sg_root_scan(fd, wprio, now, sg_root_before, why, sizeof why);
+            uint64_t end = test_mono_ns() + POLL_MS * 1000000ULL;
+            procfs_status st;
+            int tid = 1, rc;
+            bool busy;
 
-                if (busy < 0)
+            while ((rc = sg_root_thread(fd, tid, wprio, &st, &busy, why, sizeof why)) > 0) {
+                if (!busy || sg_root_before[st.tid]) {
+                    tid = st.tid + 1;
+                    continue;
+                }
+                snprintf(why, sizeof why, "roottask tid %d state %d at %d (base %d)", st.tid,
+                         st.state, st.priority, st.real_priority);
+                if (test_mono_ns() >= end)
                     break;
-                if (busy == 0)
-                    queued = true;
-                else
-                    sleep_ms(1);
+                sleep_ms(1);
             }
+            queued = rc == 0;
             (void) close(fd);
         }
     }
