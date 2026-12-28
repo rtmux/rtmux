@@ -6,10 +6,20 @@
  * NVMe FLUSH fails. For a write(), a pwrite() and a native WRITE on an O_SYNC
  * open, an O_DSYNC open and an open given O_DSYNC by F_SETFL, it checks:
  *   - the write is answered after a sync: dev-nvme's FLUSH counter has risen,
- *     and /stats counts one LKL call more than for a plain write;
+ *     and /stats counts one LKL call, as for a plain write: the write itself
+ *     syncs (pwritev2 with RWF_SYNC or RWF_DSYNC);
  *   - a plain write, and one after F_SETFL clears O_DSYNC, causes no FLUSH;
  *   - with "fail", each flagged write fails EIO, its byte stays in the file,
  *     and the descriptor offset has not moved, as on Linux.
+ * Without "fail" it also checks that a flagged pwrite() to a file another
+ * descriptor left with dirty pages syncs only the range it wrote, as Linux
+ * does: the LKL kernel writes no more to the disk for it behind DIRTY_KIB KiB
+ * of dirty pages than behind none, where a sync of the whole file would write
+ * them all under lkl-fsd's admission lock. It prints the time each such write
+ * took, the lock hold it bounds, but does not gate on it under emulation.
+ * And that a flagged pwrite() too large for lkl-fsd's receive buffer, which it
+ * writes a chunk at a time, makes one LKL call per chunk and leaves none of
+ * the chunks dirty.
  * It cannot tell fsync from fdatasync: on this disk an O_SYNC and an O_DSYNC
  * overwrite in place each send one FLUSH, a journal commit included. Nor can it
  * tell a sync after the write from one before it whose result the write passes
@@ -31,6 +41,7 @@
 #include <string.h>
 #include <sys/iomsg.h>
 #include <sys/rtmux-core.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../userland/dev-nvme/nvme-devctl.h"
@@ -175,8 +186,8 @@ static void synced(int fd, enum route r, const char *how)
     }
     check(n == 1, route_name[r], how, (long) n, 1, err);
     check(f0 >= 0 && f1 > f0, "sends a FLUSH", how, (long) (f1 - f0), 1, 0);
-    check(c0 >= 0 && c1 - c0 == 2, "makes two LKL calls", how,
-          (long) (c1 - c0), 2, 0);
+    check(c0 >= 0 && c1 - c0 == 1, "makes one LKL call", how,
+          (long) (c1 - c0), 1, 0);
 }
 
 /* A write through r on fd that must not sync. */
@@ -191,6 +202,128 @@ static void unsynced(int fd, enum route r, const char *how)
     check(f0 >= 0 && f1 == f0, "sends no FLUSH", how, (long) (f1 - f0), 0, 0);
     check(c0 >= 0 && c1 - c0 == 1, "makes one LKL call", how,
           (long) (c1 - c0), 1, 0);
+}
+
+/* The dirty data another descriptor leaves behind a flagged write. It stays
+ * below the LKL kernel's background write-back threshold (its 16 MiB of memory
+ * start that at about 600 KiB), so nothing but the flagged write writes it out:
+ * the test checks that before and after it counts.
+ */
+#define DIRTY_KIB 384
+#define JOURNAL_SLACK (64 * 1024) /* journal blocks a sync may add */
+#define CHUNK 65536 /* lkl-fsd's chunk for a payload past its receive buffer */
+#define DIRTY_AT CHUNK /* past the flagged write's page */
+
+static char dirty_buf[CHUNK];
+
+static long long now_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* A flagged pwrite() of one byte at offset 0, through an open with oflag, of a
+ * file a plain descriptor has just left with kib KiB of dirty pages past it.
+ * Returns the bytes the LKL kernel wrote to the disk meanwhile, or -1.
+ */
+static long long behind_dirty(const char *how, int oflag, size_t kib)
+{
+    const char *name = DIR "sync-dirty.txt";
+    int wfd = open_file(name, 0, false), sfd = -1;
+    long long f0 = flushes(), b0 = stats_value("lkl_block_write_bytes");
+    long long f1, b1, b2 = -1, b3, t0, t1;
+    size_t left = kib * 1024;
+    ssize_t n = 0;
+    int err = 0;
+
+    check(wfd >= 0, "open plain", how, wfd, 0, wfd < 0 ? errno : 0);
+    memset(dirty_buf, 'd', sizeof dirty_buf);
+    for (off_t at = DIRTY_AT; wfd >= 0 && left > 0;) {
+        size_t chunk = left < sizeof dirty_buf ? left : sizeof dirty_buf;
+
+        n = pwrite(wfd, dirty_buf, chunk, at);
+        if (n != (ssize_t) chunk)
+            break;
+        at += (off_t) chunk;
+        left -= chunk;
+    }
+    check(left == 0, "dirties the file", how, (long) left, 0, 0);
+    f1 = flushes();
+    b1 = stats_value("lkl_block_write_bytes");
+    check(f0 >= 0 && b0 >= 0 && f1 == f0 && b1 == b0,
+          "leaves the dirty pages unwritten", how, (long) (b1 - b0), 0, 0);
+    if (wfd >= 0)
+        sfd = open(name, O_RDWR | oflag);
+    check(sfd >= 0, "open flagged", how, sfd, 0, sfd < 0 ? errno : 0);
+    if (sfd >= 0) {
+        t0 = now_us();
+        n = pwrite(sfd, "s", 1, 0);
+        err = n < 0 ? errno : 0;
+        t1 = now_us();
+        b2 = stats_value("lkl_block_write_bytes");
+        check(n == 1, "pwrite() behind dirty pages", how, (long) n, 1, err);
+        printf("  info %s pwrite() behind %zu KiB dirty: %lld bytes to disk, "
+               "%lld us\n",
+               how, kib, b2 - b1, t1 - t0);
+        close(sfd);
+        /* Write-back started meanwhile could still be running: wait for it
+         * to show.
+         */
+        nanosleep(&(struct timespec) {.tv_nsec = 200000000}, NULL);
+        b3 = stats_value("lkl_block_write_bytes");
+        check(b3 == b2, "has no write-back behind it", how, (long) (b3 - b2),
+              0, 0);
+    }
+    if (wfd >= 0)
+        close(wfd);
+    unlink(name); /* drops what is still dirty, unwritten */
+    return n == 1 && b1 >= 0 && b2 >= b1 ? b2 - b1 : -1;
+}
+
+/* A flagged pwrite() of BIG_CHUNKS of lkl-fsd's 64 KiB chunks, which arrive in
+ * pieces: the payload is larger than its receive buffer.
+ */
+#define BIG_CHUNKS 4
+
+static char big_buf[BIG_CHUNKS * CHUNK];
+
+static void big_synced(void)
+{
+    const char *how = "O_DSYNC";
+    int fd = open_file(DIR "sync-big.txt", O_DSYNC, false);
+    long long room = stats_value("msg_max_size");
+    long long f0 = flushes(), c0 = stats_value("write_lkl_calls");
+    long long f1, c1, b1, b2;
+    ssize_t n;
+    int err;
+
+    check(fd >= 0, "open", how, fd, 0, fd < 0 ? errno : 0);
+    if (fd < 0)
+        return;
+    check(room > 0 && room < (long long) sizeof big_buf,
+          "has a receive buffer smaller than the write", how, (long) room,
+          (long) sizeof big_buf, 0);
+    memset(big_buf, 'b', sizeof big_buf);
+    n = pwrite(fd, big_buf, sizeof big_buf, 0);
+    err = n < 0 ? errno : 0;
+    f1 = flushes();
+    c1 = stats_value("write_lkl_calls");
+    check(n == (ssize_t) sizeof big_buf, "pwrite() in chunks", how, (long) n,
+          (long) sizeof big_buf, err);
+    check(f0 >= 0 && f1 > f0, "sends a FLUSH in chunks", how,
+          (long) (f1 - f0), 1, 0);
+    check(c0 >= 0 && c1 - c0 == BIG_CHUNKS, "makes one LKL call a chunk", how,
+          (long) (c1 - c0), BIG_CHUNKS, 0);
+    /* Each chunk synced its range: a sync of the file finds nothing to write.
+     */
+    b1 = stats_value("lkl_block_write_bytes");
+    err = fdatasync(fd) == 0 ? 0 : errno;
+    b2 = stats_value("lkl_block_write_bytes");
+    check(err == 0 && b1 >= 0 && b2 == b1, "leaves no chunk dirty", how,
+          (long) (b2 - b1), 0, err);
+    close(fd);
 }
 
 int main(int argc, char **argv)
@@ -241,6 +374,21 @@ int main(int argc, char **argv)
             unsynced(fd, r, "O_DSYNC cleared");
             close(fd);
         }
+
+        /* Behind DIRTY_KIB KiB the flagged write may add a few blocks of the
+         * journal (the other descriptor's inode updates), not the pages. The
+         * first two opens are O_SYNC and O_DSYNC (the third is F_SETFL's).
+         */
+        for (size_t i = 0; i < 2; i++) {
+            long long base = behind_dirty(opens[i].how, opens[i].oflag, 0);
+            long long more =
+                behind_dirty(opens[i].how, opens[i].oflag, DIRTY_KIB);
+
+            check(base >= 0 && more >= 0 && more - base <= JOURNAL_SLACK,
+                  "writes only its range behind dirty pages", opens[i].how,
+                  (long) (more - base), 0, 0);
+        }
+        big_synced();
     }
     if (fails == 0) {
         printf("lkl-fsd-sync-test: PASS\n");

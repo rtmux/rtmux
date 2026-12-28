@@ -219,7 +219,7 @@ static int lkl_open_flags(unsigned ioflag)
      * and F_SETFL could not turn it off. lklfs_append_pos applies O_APPEND from
      * ocb->ioflag instead. No LKL_O_SYNC or LKL_O_DSYNC either: F_SETFL here
      * sets and clears them, which Linux ignores on an open descriptor, so
-     * lklfs_write_sync syncs after each write from ocb->ioflag.
+     * lklfs_write_flags asks each write to sync from ocb->ioflag.
      */
     return flags | LKL_O_NONBLOCK;
 }
@@ -806,22 +806,19 @@ static int lklfs_append_pos(struct lklfs_ocb *ocb, bool positioned, off_t *pos)
     return EOK;
 }
 
-/* Make a write on an O_SYNC or O_DSYNC open durable before it is answered:
- * fsync for O_SYNC (data and metadata), fdatasync for O_DSYNC alone. The bytes
- * stay written when the sync fails; the write then fails with its error. A
- * write of no bytes syncs nothing.
+/* The pwritev2 flags that sync what a write on this open wrote before it
+ * returns, as Linux does for an O_SYNC or O_DSYNC open (generic_write_sync):
+ * RWF_SYNC (data and metadata) for O_SYNC, RWF_DSYNC for O_DSYNC alone. LKL
+ * then syncs only the range that call wrote, not the dirty pages other writes
+ * left in the file, so the admission lock is not held for those.
  */
-static int lklfs_write_sync(struct lklfs_ocb *ocb, size_t written)
+static lkl_rwf_t lklfs_write_flags(const struct lklfs_ocb *ocb)
 {
-    long ret;
-
-    if (written == 0 || (ocb->ioflag & (O_SYNC | O_DSYNC)) == 0)
-        return EOK;
-    lklfs_count_write_call();
-    ret = (ocb->ioflag & O_SYNC) != 0
-              ? lkl_sys_fsync((unsigned int) ocb->fd)
-              : lkl_sys_fdatasync((unsigned int) ocb->fd);
-    return ret < 0 ? lkl_errno(ret) : EOK;
+    if ((ocb->ioflag & O_SYNC) != 0)
+        return LKL_RWF_SYNC;
+    if ((ocb->ioflag & O_DSYNC) != 0)
+        return LKL_RWF_DSYNC;
+    return 0;
 }
 
 /* Write nbytes of payload, at skip in the client's message, to the file at pos:
@@ -829,6 +826,18 @@ static int lklfs_write_sync(struct lklfs_ocb *ocb, size_t written)
  * the client a chunk at a time. Sets *done to the bytes written, short only at
  * the error returned (EINTR when the client asked to be unblocked between
  * chunks), or EOK.
+ *
+ * On an O_SYNC or O_DSYNC open each LKL write syncs its own range, so a chunk
+ * counts in *done only once it is durable, and a transfer cut short anywhere
+ * reports only synced bytes. That costs a sync per chunk of a payload larger
+ * than the receive buffer, instead of one over the whole payload at its end,
+ * which would need a whole-file sync (the hold this avoids) after a transfer
+ * that stopped early. Each sync is bounded by its chunk, and the block backend
+ * already sends a FLUSH per write request.
+ *
+ * As on Linux, bytes whose sync failed stay in the file but not in *done. The
+ * caller zeroes *done. A zero-byte payload makes no LKL write on either route
+ * (an O_APPEND open still reads the size first, as before).
  */
 static int lklfs_write_payload(ioserv_context_t *ctp,
                                struct lklfs_ocb *ocb,
@@ -837,16 +846,17 @@ static int lklfs_write_payload(ioserv_context_t *ctp,
                                off_t pos,
                                size_t *done)
 {
-    *done = 0;
+    lkl_rwf_t flags = lklfs_write_flags(ocb);
+
     if (nbytes > (size_t) (INT64_MAX - pos)) /* every pos + done fits */
         nbytes = (size_t) (INT64_MAX - pos);
     while (*done < nbytes) {
-        const char *src = lklfs_xfer;
+        struct lkl_iovec iov;
         size_t n = nbytes - *done;
         long ret;
 
         if (nbytes <= lklfs_payload_here(ctp, skip)) {
-            src = (const char *) ctp->msg + ctp->offset + skip + *done;
+            iov.iov_base = (char *) ctp->msg + ctp->offset + skip + *done;
         } else {
             int got;
 
@@ -859,10 +869,16 @@ static int lklfs_write_payload(ioserv_context_t *ctp,
             if (got <= 0)
                 return got < 0 ? errno : EFAULT;
             n = (size_t) got;
+            iov.iov_base = lklfs_xfer;
         }
+        iov.iov_len = n;
         lklfs_count_write_call();
-        ret = lkl_sys_pwrite64((unsigned int) ocb->fd, src, n,
-                               pos + (off_t) *done);
+
+        /* A 64-bit LKL takes the whole offset in pos_l. It is not -1, which
+         * would write at the file position.
+         */
+        ret = lkl_sys_pwritev2((unsigned int) ocb->fd, &iov, 1,
+                               (lkl_ulong_t) (pos + (off_t) *done), 0, flags);
         if (ret < 0)
             return lkl_errno(ret);
         *done += (size_t) ret;
@@ -870,6 +886,27 @@ static int lklfs_write_payload(ioserv_context_t *ctp,
             break;
     }
     return EOK;
+}
+
+/* Count a write request, find where it lands (lklfs_append_pos, *pos updated)
+ * and write its payload there (lklfs_write_payload); the one route of both
+ * write requests.
+ */
+static int lklfs_write_at(ioserv_context_t *ctp,
+                          struct lklfs_ocb *ocb,
+                          size_t skip,
+                          size_t nbytes,
+                          bool positioned,
+                          off_t *pos,
+                          size_t *done)
+{
+    int err;
+
+    *done = 0;
+    atomic_fetch_add_explicit(&lklfs_writes, 1, memory_order_relaxed);
+    if ((err = lklfs_append_pos(ocb, positioned, pos)) != EOK)
+        return err;
+    return lklfs_write_payload(ctp, ocb, skip, nbytes, *pos, done);
 }
 
 static int lklfs_write(ioserv_context_t *ctp,
@@ -881,7 +918,6 @@ static int lklfs_write(ioserv_context_t *ctp,
     size_t skip = sizeof(msg->i), sent, done;
     off_t writepos = ocb->pos, endpos = 0;
     bool positioned;
-    long ret;
     int err;
 
     if (!lklfs_rw)
@@ -919,27 +955,20 @@ static int lklfs_write(ioserv_context_t *ctp,
     /* Message offsets are ints, counted from the start of the whole message. */
     if (nbytes > (size_t) INT_MAX - (size_t) ctp->offset - skip)
         nbytes = (size_t) INT_MAX - (size_t) ctp->offset - skip;
-    atomic_fetch_add_explicit(&lklfs_writes, 1, memory_order_relaxed);
     positioned = (xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE;
-    err = lklfs_append_pos(ocb, positioned, &writepos);
-    if (err != EOK)
-        return err;
 
-    err = lklfs_write_payload(ctp, ocb, skip, nbytes, writepos, &done);
+    /* As on Linux, bytes whose sync failed stay in the file but are not in
+     * done: a write that synced nothing fails and leaves the offset where it
+     * was, and one whose later chunk failed moves it by the synced chunks.
+     */
+    err = lklfs_write_at(ctp, ocb, skip, nbytes, positioned, &writepos, &done);
     if (err != EOK && done == 0)
         return err;
-    ret = (long) done;
-    if (!positioned && seek_add(writepos, (off_t) ret, &endpos) < 0)
+    if (!positioned && seek_add(writepos, (off_t) done, &endpos) < 0)
         return EOVERFLOW;
-
-    /* As on Linux, a write whose sync fails leaves the offset where it was,
-     * though its bytes stay in the file.
-     */
-    if ((err = lklfs_write_sync(ocb, done)) != EOK)
-        return err;
     if (!positioned)
         ocb->pos = endpos;
-    _IO_SET_WRITE_NBYTES(ctp, (size_t) ret);
+    _IO_SET_WRITE_NBYTES(ctp, done);
     return EOK;
 }
 
@@ -1477,7 +1506,6 @@ static int lklfs_msg(ioserv_context_t *ctp,
     }
     case _IO_NATIVE_WRITE: {
         struct _io_native_write *wr = (struct _io_native_write *) (void *) msg;
-        long ret;
 
         if (!lklfs_rw)
             return EROFS;
@@ -1499,19 +1527,15 @@ static int lklfs_msg(ioserv_context_t *ctp,
          * that off.
          */
         off_t pos = (off_t) wr->offset;
+        size_t done;
         int err;
 
-        atomic_fetch_add_explicit(&lklfs_writes, 1, memory_order_relaxed);
-        if ((err = lklfs_append_pos(ocb, false, &pos)) != EOK)
+        /* The payload all arrived in the receive buffer (checked above). */
+        err = lklfs_write_at(ctp, ocb, offsetof(struct _io_native_write, data),
+                             wr->nbytes, false, &pos, &done);
+        if (err != EOK && done == 0)
             return err;
-        lklfs_count_write_call();
-        ret = lkl_sys_pwrite64((unsigned int) ocb->fd, (const char *) wr->data,
-                               wr->nbytes, pos);
-        if (ret < 0)
-            return lkl_errno(ret);
-        if ((err = lklfs_write_sync(ocb, (size_t) ret)) != EOK)
-            return err;
-        _IO_SET_WRITE_NBYTES(ctp, (size_t) ret);
+        _IO_SET_WRITE_NBYTES(ctp, done);
         return EOK;
     }
     case _IO_NATIVE_CTL_WRITE:

@@ -624,8 +624,8 @@ lands at its offset, as POSIX requires (Linux would append it). A plain
 `write()` on an `O_APPEND` open takes the size with `fstat` and writes there,
 one LKL call more than the same write without `O_APPEND`, which is one LKL write
 when its payload arrived in the receive buffer and one per 64 KiB piece
-otherwise, and an `O_SYNC` or `O_DSYNC` open adds one for the sync, all under
-the admission lock. An inode marked
+otherwise (on an `O_SYNC` or `O_DSYNC` open each of those writes syncs its own
+range and adds no call), all under the admission lock. An inode marked
 append-only (`chattr +a`), which refuses a writable open without `O_APPEND`, is
 opened with LKL's `O_APPEND` instead, and Linux then appends every write to it;
 as on Linux, `F_SETFL` cannot clear `O_APPEND` on that open (`EPERM`).
@@ -1090,14 +1090,34 @@ and a `sync()` each do, that no FLUSH fails, and that the disk sees more after
 the guest's last reading, with the shutdown sweep run. Between the two,
 `lkl-fsd-sync-test` checks that a `write()`, a `pwrite()` and a native write on
 an `O_SYNC` open, an `O_DSYNC` open and an open given `O_DSYNC` by `F_SETFL`
-each raise dev-nvme's FLUSH counter and cost one LKL call more in `/stats`, and
-that a plain write, and one after `F_SETFL` clears `O_DSYNC`, raise neither.
-`lkl-fsd` answers such a write only after `fsync` (`O_SYNC`) or `fdatasync`
-(`O_DSYNC` alone) of the LKL file, on both write routes; when that fails the
-write fails with the sync's error, but its bytes stay in the file (whether they
-reached the disk is unknown) and, as on Linux, the descriptor's offset stays
-where it was, also for a plain `write()`; a positioned write (`pwrite()`, the
-native write) leaves the offset alone either way. `lkl-fsd-flush-fail` checks
+each raise dev-nvme's FLUSH counter at one LKL call in `/stats`, the same as a
+plain write; and that a plain write, and one after `F_SETFL` clears `O_DSYNC`,
+raise no FLUSH. Both write routes pass `RWF_SYNC` (`O_SYNC`) or
+`RWF_DSYNC` (`O_DSYNC` alone) to the LKL `pwritev2`, so, as on Linux, each
+write syncs only the range it wrote before it is answered, not the dirty pages
+other descriptors left in the file: the admission lock is not held to write
+those back (the mount runs ext4's default `data=ordered`, so a journal commit
+the sync waits for, as one for a size change does, still writes the ordered
+data of the other inodes in that transaction).
+The test checks that a flagged `pwrite()` to a file another descriptor left
+with 384 KiB of dirty pages writes no more to the disk than to one with none,
+give or take 64 KiB of journal blocks.
+A sync of the whole file writes them all: in one sample (QEMU TCG, one hart,
+2026-12-28) such a write took 340 ms under the lock, against 110 ms behind none
+or with the range sync. A
+payload larger than the receive buffer is written a 64 KiB chunk at a time,
+each chunk syncing its own range, so a transfer cut short reports only synced
+bytes; the test checks one LKL call per chunk and that a sync after it finds
+nothing to write. When the sync of a later chunk fails, the write returns the
+synced chunks before it as a short count (a plain `write()` moves the offset by
+those only), and the failed chunk's bytes stay in the file, so an `O_APPEND`
+caller that writes the rest again appends them a second time; `lkl-fsd-flush-fail`
+fails every FLUSH and so covers only a failure of the first. When a sync fails
+on the first chunk the write fails with its error, but its
+bytes stay in the file (whether they reached the disk is unknown) and, as on
+Linux, the descriptor's offset stays where it was, also for a plain `write()`;
+a positioned write (`pwrite()`, the native write) leaves the offset alone
+either way. `lkl-fsd-flush-fail` checks
 that a failed FLUSH is `EIO` to the client, from `fsync` and from each of those
 flagged writes (`lkl-fsd-sync-test fail`, which also checks the byte and the
 offset).
