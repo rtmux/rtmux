@@ -734,22 +734,6 @@ static size_t lklfs_payload_here(const ioserv_context_t *ctp, size_t skip)
     return (size_t) ctp->size > skip ? (size_t) ctp->size - skip : 0;
 }
 
-/* The bytes of payload the client sent past skip bytes of header: all of its
- * message for a request of its own, which may run past the receive buffer, or
- * only those received for a part of a combined message, which has no rcvid to
- * read the rest with.
- */
-static size_t lklfs_payload_sent(const ioserv_context_t *ctp, size_t skip)
-{
-    size_t here = lklfs_payload_here(ctp, skip);
-    size_t whole = (size_t) ctp->offset + skip;
-
-    if (ctp->rcvid > 0 && ctp->info.srcmsglen > whole &&
-        ctp->info.srcmsglen - whole > here)
-        return ctp->info.srcmsglen - whole;
-    return here;
-}
-
 /* Whether the client of a transfer in pieces asked to be unblocked, by a signal
  * or a timeout, since it was received, or is gone: the transfer then ends with
  * the bytes moved so far instead of keeping the client blocked to its last
@@ -949,7 +933,7 @@ static int lklfs_write(ioserv_context_t *ctp,
     }
     if (writepos < 0)
         return EINVAL;
-    sent = lklfs_payload_sent(ctp, skip);
+    sent = ioserv_payload_sent(ctp, skip);
     if (nbytes > sent)
         nbytes = sent;
     /* Message offsets are ints, counted from the start of the whole message. */

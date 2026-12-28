@@ -5131,7 +5131,9 @@ fi
 # 8009 after ten, and 8010 never reads. 8011 reads a stream's ID line, then the
 # stream to its end, and records its length and whether a FIN or a reset ended
 # it; 8012 reads an ID and sends that stream's record, waiting up to 30 s for
-# it (lkl-netd-close-test.c).
+# it (lkl-netd-close-test.c). UDP 8013 sends each datagram back as it came,
+# except "?max", which it answers with the length of the largest datagram it got
+# since the last "?max" (lkl-netd-block-test.c).
 if mode_has poll-helper; then
     "$PYTHON" - <<'PY' >/tmp/rtmux-lkl-poll.log 2>&1 &
 import socket
@@ -5239,13 +5241,28 @@ for port, delay, action in ((8004, 0, "idle"), (8005, 1, "send"),
                             (8012, 0, "report")):
     threading.Thread(target=serve, args=(listener(port), delay, action),
                      daemon=True).start()
+
+def echo_udp(s):
+    largest = 0
+    while True:
+        data, addr = s.recvfrom(65535)
+        if data == b"?max":
+            s.sendto(b"%d" % largest, addr)
+            largest = 0
+            continue
+        largest = max(largest, len(data))
+        s.sendto(data, addr)
+
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.bind(("127.0.0.1", 8013))
+threading.Thread(target=echo_udp, args=(u,), daemon=True).start()
 while True:
     time.sleep(3600)
 PY
     poll_pid=$!
     sleep 1
     if ! kill -0 "$poll_pid" 2>/dev/null; then
-        echo "qemu-regress: failed to start poll helper on 127.0.0.1:8004-8012" >&2
+        echo "qemu-regress: failed to start poll helper on 127.0.0.1:8004-8013" >&2
         cat /tmp/rtmux-lkl-poll.log >&2
         exit 1
     fi

@@ -958,9 +958,26 @@ has no deadline of its own (the 3 s `SO_RCVTIMEO` it used to have returned
 `EAGAIN` to a blocking client): the toolbox DNS exchange and `nc -u` wait for a
 UDP reply with `poll()` for 3 s instead. A parked request is finished by the
 parker thread at its own priority, not the client's.
+A request arrives in a receive buffer of `msg_max_size` bytes (about 1.5 KiB),
+but a UDP datagram is read and written whole, up to 65507 bytes (the IPv4
+limit), through a buffer of each handler thread's own: a read gets the whole
+datagram that fits its buffer, as on Linux, and a larger write fails `EMSGSIZE`
+without sending anything. (A read or write that is a part of a combined message,
+which has no client to read the rest from, keeps to the receive buffer: such a
+read gets at most that much, and such a write that does not carry all of its
+datagram fails `EINVAL`.) A blocking TCP write is carried whole too, in 16 KiB
+pieces read from the reply-blocked client: one request reads at most one piece
+more under the admission lock, then parks the rest, which the parker carries a
+piece per pass while the socket has room, stopping for a signal or timeout with
+the count so far. A non-blocking TCP write still sends at most
+what arrived in the receive buffer, and a TCP read at most that much, as POSIX
+lets a socket transfer less.
 `lkl-netd-block-test` (in `--mode lkl-netd-poll`) checks a read that blocks ten
 seconds and then gets the host's bytes, with `/net/stats`, a second connection
-and an `O_NONBLOCK` read answering within 50 ms meanwhile.
+and an `O_NONBLOCK` read answering within 50 ms meanwhile, and echoes datagrams
+of 512, 1500, 4096 and 65507 bytes whole through a host UDP peer, with one of
+65508 refused unsent; `lkl-netd-close-test` also checks that each of its 64 KiB
+blocking writes returns whole.
 `nc -u` does the same for connected UDP slots.  `nc --probe-clones` proves the
 fixed four-slot TCP and UDP clone allocators hand out distinct IDs.  Both `nc`
 paths send the slot `close` command after the transfer.  Each clone slot records

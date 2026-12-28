@@ -37,6 +37,7 @@
 
 static struct test_counts counts;
 static char payload[64 * 1024];
+static int short_writes; /* blocking writes that returned other than asked */
 
 struct sock {
     int ctl;
@@ -170,6 +171,8 @@ static long send_and_close(const char *idline)
         if (n > (size_t) (STREAM - sent))
             n = (size_t) (STREAM - sent);
         got = write(s.data, payload, n);
+        if (got < 0 || (size_t) got != n)
+            short_writes++;
         if (got <= 0)
             break;
         sent += got;
@@ -252,6 +255,13 @@ int main(void)
         }
     }
     printf("  INFO %d of %d streams arrived whole with a FIN\n", clean, RUNS);
+    if (short_writes == 0) {
+        tc_ok(&counts, "blocking-write-whole");
+    } else {
+        snprintf(line, sizeof line, "%d writes of 64 KiB failed or returned short",
+                 short_writes);
+        tc_fail(&counts, "blocking-write-whole", line);
+    }
     tc_summary(&counts);
     if (tc_status(&counts, 1)) {
         printf("lkl-netd-close-test: FAIL\n");
