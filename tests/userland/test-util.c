@@ -40,6 +40,12 @@ uint64_t test_mono_ns(void)
     return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
+void test_nap_ns(uint64_t ns)
+{
+    (void) __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_NANOSLEEP, NULL,
+                             &ns, NULL);
+}
+
 long ms_since(const struct timespec *start)
 {
     struct timespec now;

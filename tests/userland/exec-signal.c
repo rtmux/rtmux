@@ -30,7 +30,9 @@
  * - start_stop_then_cont and start_stop_cont_discarded: SIGTSTP sent as soon as
  *   the child is spawned, likely before it has a channel, stops it before main;
  *   SIGCONT then lets it run to its end. Sent with a SIGCONT straight after,
- *   the stop is discarded and the child never stops.
+ *   the stop is discarded and the child never stops. The child has a group of
+ *   its own, which this process keeps from being orphaned: a SIGTSTP to an
+ *   orphaned group is discarded.
  *
  * A child that survives exits with a status of its own, and a child that is
  * not reaped in XSIG_GIVE_UP_MS fails the case; it is then killed until it
@@ -167,11 +169,21 @@ static int xsig_reap(pid_t pid, int *status)
 
 /* Spawn a child of this binary with the two arguments. Returns 0 or an errno.
  */
-static int xsig_spawn(pid_t *pid, const char *mode, const char *arg)
+static int xsig_spawn(pid_t *pid, const char *mode, const char *arg,
+                      bool own_group)
 {
     char *argv[] = {"syscall_testing", (char *) mode, (char *) arg, NULL};
+    posix_spawnattr_t attr;
+    int rc;
 
-    return posix_spawn(pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    (void) posix_spawnattr_init(&attr);
+    if (own_group) {
+        (void) posix_spawnattr_setpgroup(&attr, 0);
+        (void) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    }
+    rc = posix_spawn(pid, "/bin/syscall_testing", NULL, &attr, argv, NULL);
+    (void) posix_spawnattr_destroy(&attr);
+    return rc;
 }
 
 /* Describe how a child ended, for a failure. */
@@ -195,7 +207,7 @@ static void xsig_usr1_case(const char *name, const char *what, int send_after_ms
     int status = 0, reaped, rc, ready = 0;
     pid_t pid;
 
-    if ((rc = xsig_spawn(&pid, "--xsig-child", what)) != 0) {
+    if ((rc = xsig_spawn(&pid, "--xsig-child", what, false)) != 0) {
         (void) snprintf(detail, sizeof detail, "spawn failed, errno %d", rc);
         test_fail(name, detail);
         return;
@@ -245,7 +257,7 @@ static void xsig_loop_case(void)
         int status = 0, reaped, rc;
         pid_t pid;
 
-        if ((rc = xsig_spawn(&pid, "--xsig-loop", XSIG_LOOP_MAX)) != 0) {
+        if ((rc = xsig_spawn(&pid, "--xsig-loop", XSIG_LOOP_MAX, false)) != 0) {
             errors++;
             if (!first_errno)
                 first_errno = rc;
@@ -285,7 +297,7 @@ static void xsig_stop_case(const char *name, bool cont_at_once)
     int status = 0, stopped = 0, reaped, rc;
     pid_t pid;
 
-    if ((rc = xsig_spawn(&pid, "--xsig-chain", "0")) != 0) {
+    if ((rc = xsig_spawn(&pid, "--xsig-chain", "0", true)) != 0) {
         (void) snprintf(detail, sizeof detail, "spawn failed, errno %d", rc);
         test_fail(name, detail);
         return;
