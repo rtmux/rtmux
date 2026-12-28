@@ -279,8 +279,9 @@ def load_stalls(path):
     c.after - d at the latest: [c.after - d, p.before] is proven wait. A
     shorter wait has no such place.
 
-    The second gives [(p.before, c.after, d)], every growth of the counter, from
-    which charged_ns bounds the wait inside a window without placing it.
+    The second gives a list for each thread of that name (QEMU's workers share
+    one) of [(p.before, c.after, d)], every growth of its counter, from which
+    charged_ns bounds the wait inside a window without placing it.
     """
     names = {}
     main_tid = None
@@ -306,7 +307,8 @@ def load_stalls(path):
     for tid, series in polls.items():
         name = "main" if tid == main_tid else names.get(tid, tid)
         proven = stalls.setdefault(name, [])
-        charged = charges.setdefault(name, [])
+        charged = []
+        charges.setdefault(name, []).append(charged)
         for prev, cur in zip(series, series[1:]):
             grew = cur[2] - prev[2]
             if grew > cur[1] - prev[0]:
@@ -345,7 +347,11 @@ def wait_ns(names, stalls, charges, lo, hi):
     up: it is the union of the placed waits, or the largest sum of one thread.
     """
     placed = [iv for name in names for iv in stalls.get(name, ())]
-    sums = [charged_ns(charges.get(name, ()), lo, hi) for name in names]
+    sums = [
+        charged_ns(charged, lo, hi)
+        for name in names
+        for charged in charges.get(name, ())
+    ]
     return max([union_ns(placed, lo, hi)] + sums)
 
 
