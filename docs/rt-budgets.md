@@ -1872,7 +1872,10 @@ and prints each miss (up to 512) as an `rt-abuse-wake: critical over-bound` line
 with the ticks around its clock read. `scripts/vcpu-steal.py audit` places each
 miss on the host clock and counts the run-queue wait of the QEMU threads inside
 that wake's own window (the sampler polls every 10 ms, every millisecond once
-the beacons start, since a wait shorter than the poll period cannot be proven).
+the beacons start). When a thread's wait grew by more than the time measured
+between two polls, it was already waiting at the first, and that part is placed.
+Any other growth is counted by thread, less the part that may be from before the
+window, so waits in short turns add up.
 The critical task is not pinned, so no hart is named for a wake: a miss that
 some thread's wait covers, over the budget, makes the run invalid (exit 3, not
 counted, repeated by `--repeat`), and one that no wait covers leaves the failure.
@@ -1884,8 +1887,8 @@ quiet host's few tens of ms of wait over the run can excuse a miss. The sum of
 the lateness over periods is not used: a stall makes every following period late
 by its backlog, so the misses of one stall are consecutive and each is audited.
 Measured with QEMU pinned to three cores beside two busy loops: with the 10 ms
-poll alone every miss of a run was a failure (waits shorter than the poll cannot
-be proven), with the 1 ms poll the same run was invalid (23 undecided misses,
+poll alone every miss of a run was a failure (the audit then counted no wait
+shorter than the poll), with the 1 ms poll the same run was invalid (23 undecided misses,
 the host's wait covering 8 to 21 ms of each). The beacons are two device writes
 every eighth period, after the wake is measured. The sample files are kept as
 the `runtime-logs-rt-abuse` artifact for 14 days when the leg fails, so the

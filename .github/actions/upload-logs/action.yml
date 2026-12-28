@@ -25,6 +25,7 @@ runs:
           build/**/*.log
           build/lkl-logs/*.dump
           build/lkl-logs/*.steal-sched
+          build/lkl-logs/*.steal-trace
           /tmp/rtmux-*
           ${{ inputs.extra }}
         if-no-files-found: ${{ inputs.if-no-files-found }}
