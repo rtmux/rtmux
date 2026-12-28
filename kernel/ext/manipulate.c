@@ -211,6 +211,41 @@ int pte_span_snapshot(struct _pte_span_stats *out, int reset)
     kspinlock_unlock(&as_slock);
     return EOK;
 }
+
+/* The longest as_slock hold of a call that then shot down other harts' TLBs,
+ * per hart, for RTMUX_TCTL_SHOOTDOWN_SPAN; the waits themselves are timed in
+ * arch/riscv/cpu-pte.c.
+ */
+static uint64_t shootdown_hold_max[PROCESSORS_MAX];
+extern uint64_t tlb_ack_calls[PROCESSORS_MAX], tlb_ack_max[PROCESSORS_MAX];
+
+static void shootdown_hold_note(unsigned sent, uint64_t ticks)
+{
+    if (sent)
+        span_raise(&shootdown_hold_max[get_cpunum()], ticks);
+}
+
+int shootdown_span_snapshot(struct _shootdown_span_stats *out, int reset)
+{
+    uint64_t cps = qtimeptr->cycles_per_sec ? qtimeptr->cycles_per_sec : 1;
+    unsigned harts = num_processors < _SHOOTDOWN_SPAN_HARTS
+                         ? (unsigned) num_processors
+                         : _SHOOTDOWN_SPAN_HARTS;
+
+    out->harts = harts;
+    for (unsigned c = 0; c < _SHOOTDOWN_SPAN_HARTS; c++) {
+        if (c >= harts) {
+            out->calls[c] = out->hold_max_ns[c] = out->ack_max_ns[c] = 0;
+            continue;
+        }
+        out->calls[c] = span_take(&tlb_ack_calls[c], reset);
+        out->hold_max_ns[c] =
+            cycles_to_ns(span_take(&shootdown_hold_max[c], reset), cps);
+        out->ack_max_ns[c] =
+            cycles_to_ns(span_take(&tlb_ack_max[c], reset), cps);
+    }
+    return EOK;
+}
 #else
 #define pte_range_note(adp, start, end, op, began, t0, reserve, complete) \
     ((void) (began))
@@ -246,6 +281,19 @@ static inline void pte_span_note(uint64_t t0,
 }
 
 int pte_span_snapshot(struct _pte_span_stats *out, int reset)
+{
+    (void) out;
+    (void) reset;
+    return ENOTSUP;
+}
+
+static inline void shootdown_hold_note(unsigned sent, uint64_t ticks)
+{
+    (void) sent;
+    (void) ticks;
+}
+
+int shootdown_span_snapshot(struct _shootdown_span_stats *out, int reset)
 {
     (void) out;
     (void) reset;
@@ -295,7 +343,7 @@ void ksys_manipulate(void *data)
     unsigned flush_pending, need;
     unsigned sent = 0;
     const uintptr_t start = manip->data.start;
-    uint64_t t0, began;
+    uint64_t t0, began, held;
     bool defer = false, joined = false;
     int r;
 
@@ -365,6 +413,8 @@ void ksys_manipulate(void *data)
                 adp->load_icache_owed = 1;
         }
     }
+    /* The same interval as pte_span_note's, before the range probe's note. */
+    held = pte_span_begin() - t0;
     pte_span_note(t0, manip->data.op, start, manip->data.end);
     pte_range_note(adp, start, manip->data.end, manip->data.op, began, t0,
                    false, r == EOK && manip->mapped == manip->data.end + 1);
@@ -387,6 +437,7 @@ void ksys_manipulate(void *data)
         else
             sent = cpu_tlb_flush_adp(adp);
     }
+    shootdown_hold_note(sent, held);
     if (joined)
         load_leave(adp, sent ? 1 : 0, 0);
     manip->data.tlb_flush_pending = defer ? TLB_FLUSH_LOAD_DEFERRED : 0;

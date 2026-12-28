@@ -56,12 +56,13 @@ void kprintf_rl_print(unsigned long seen,
             kprintf_rl_print(kprintf_rl_seen_, kprintf_rl_last_, fmt, \
                              ##__VA_ARGS__);                          \
     } while (0)
-#ifdef CONFIG_STALL_DETECTOR
+
 /* kprintf that parks the line (flushed by this CPU's next kprintf) instead of
- * spinning for ever on a busy console lock. Interrupt-context callers only.
+ * spinning for ever on a busy console lock. Callers with interrupts off only.
  */
 int kprintf_bounded(unsigned spins, const char *fmt, ...);
 void kprintf_flush_parked(unsigned spins);
+#ifdef CONFIG_STALL_DETECTOR
 
 /* kprintf_bounded() whose fallback is a lock-free console write, not a parked
  * line: for a report that must come out while the console owner is wedged.

@@ -75,6 +75,7 @@ void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
 int teardown_span_snapshot(struct _teardown_span_stats *out, int reset);
 int pte_range_snapshot(process_t *prp, struct _pte_range_stats *out);
 int pte_span_snapshot(struct _pte_span_stats *out, int reset);
+int shootdown_span_snapshot(struct _shootdown_span_stats *out, int reset);
 
 /* Clock cycles to ns at cps cycles a second without forming cyc * 1e9, which
  * wraps past about 1.8e10 cycles: whole seconds first, then the remainder,
@@ -83,6 +84,16 @@ int pte_span_snapshot(struct _pte_span_stats *out, int reset);
 static inline uint64_t cycles_to_ns(uint64_t cyc, uint64_t cps)
 {
     return cyc / cps * 1000000000ULL + cyc % cps * 1000000000ULL / cps;
+}
+
+/* At least ms milliseconds as clock cycles at cps cycles a second, counted from
+ * a sampled start: rounded up, plus the cycle the start may have been read at
+ * the end of, so even a 1 Hz clock waits out a whole cycle. ms * cps is split
+ * as above so that it does not wrap.
+ */
+static inline uint64_t ms_to_cycles_min(uint64_t ms, uint64_t cps)
+{
+    return cps / 1000U * ms + (cps % 1000U * ms + 999U) / 1000U + 1U;
 }
 
 void global_channel_gate_open(global_channel_t *gcp, process_t *creator);

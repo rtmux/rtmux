@@ -245,6 +245,25 @@ if test "$rtmux_run" = "crash-inject-shutdown"; then
     exec /bin/sh -i
 fi
 
+if test "$rtmux_run" = "tlb-shootdown-late"; then
+    echo "RTMux tlb-shootdown-late: BEGIN"
+
+    # A 64 KiB debug print on hart 2 while hart 3 unmaps pages, each unmap
+    # shooting the printing hart down: the print answers between its chunks.
+    # Then hold hart 1 with interrupts off across a TLB shootdown, for half the
+    # report limit (250 ms), which must not be reported (tried again when the
+    # wait still took 250 ms), and for 1 s, which must be reported and waited
+    # out. The harness checks the reports.
+    if /bin/inject tlb-print 3 2 64 && /bin/inject tlb-held 1 125 250 &&
+        /bin/inject tlb-held 1 1000; then
+        echo "RTMux tlb-shootdown-late: PASS"
+    else
+        echo "RTMux tlb-shootdown-late: FAIL"
+    fi
+    sleep 100000
+    exec /bin/sh -i
+fi
+
 if test "$rtmux_run" = "hang-inject"; then
     echo "RTMux hang-inject: BEGIN"
 
@@ -286,6 +305,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # Starts once the stall is over: the test's own cross-hart traffic would
     # otherwise trip the kernel's spin watchdog on the stalled hart.
     stage sleep 4
+    # A TLB shootdown that meets a hart held with interrupts off must wait the
+    # hold out.
+    stage /bin/inject tlb-held 2 125
     stage suite --disconnect-alloc-failure
     # A thread's create must give back what it took when its thread, timeout
     # timer or FP save area cannot be had.

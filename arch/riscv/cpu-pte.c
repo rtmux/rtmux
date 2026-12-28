@@ -72,15 +72,76 @@ _Atomic uint64_t tlb_remote_shootdowns;
 /* kstat tlb.remote_extra_targets: harts beyond the first of each. */
 _Atomic uint64_t tlb_remote_extra_targets;
 
+#if defined(CONFIG_INSTRUMENTATION)
+/* Per sending hart, for RTMUX_TCTL_SHOOTDOWN_SPAN: the remote shootdowns it
+ * sent, and the longest wait it saw out for their answers, in time-CSR ticks.
+ */
+uint64_t tlb_ack_calls[PROCESSORS_MAX], tlb_ack_max[PROCESSORS_MAX];
+#endif
+
+#if defined(CONFIG_INSTRUMENTATION) && CONFIG_PROCESSORS_MAX > 1
+static void tlb_ack_note(unsigned self, uint64_t ticks)
+{
+    uint64_t cur = __atomic_load_n(&tlb_ack_max[self], __ATOMIC_RELAXED);
+
+    while (ticks > cur &&
+           !__atomic_compare_exchange_n(&tlb_ack_max[self], &cur, ticks, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+#endif
+
+/* How a wait in tlb_flush_harts may end early, or speak. With has_deadline it
+ * ends at deadline (r_time) with late set, the harts not yet seen to flush
+ * answering later. With what, a hart that has not answered in TLB_ACK_REPORT_MS
+ * is reported once, naming the wrapper what and its caller from, and the wait
+ * goes on.
+ */
+struct tlb_wait {
+    uint64_t deadline;
+    bool has_deadline, late;
+    const char *what;
+    const void *from;
+#ifdef CONFIG_DEBUG_INJECT
+    /* INJECT_OP_TLB_FLUSH_HELD: with probe, the ticket posted probe_cpu and
+     * when (r_time; 0 if none).
+     */
+    bool probe;
+    unsigned probe_cpu, probe_ticket;
+    uint64_t probe_posted_at;
+#endif
+};
+
+#if CONFIG_PROCESSORS_MAX > 1
+/* Report, never give up: nothing the old entries name is reused before the
+ * answer, so waiting is safe, and a guest cannot tell a dead hart from one its
+ * host has not run (docs/smp-contract.md). Legitimate answers have taken 42 ms
+ * on a loaded QEMU TCG host (docs/rt-budgets.md).
+ */
+#define TLB_ACK_REPORT_MS 250u
+
+/* Whether hart cpu has answered ticket. */
+static bool tlb_acked(unsigned cpu, unsigned ticket)
+{
+    return (int) (atomic_load_explicit(&pcpu_array[cpu].pc_tlb_flush_done,
+                                       memory_order_acquire) -
+                  ticket) >= 0;
+}
+
+static unsigned long tlb_us(uint64_t ticks)
+{
+    return (unsigned long) (cycles_to_ns(ticks, qtimeptr->cycles_per_sec) /
+                            1000U);
+}
+#endif
+
 /* Flush this hart's TLB and the other online harts' (all, or those on process
- * only or address space only_adp), wait, and return how many were sent it. With
- * deadline (r_time) not 0 the wait ends there, with *late set: the harts not
- * yet seen to flush answer later, and may still use the old entries until then.
+ * only or address space only_adp), wait as w says, and return how many were
+ * sent it.
  */
 static unsigned tlb_flush_harts(const process_t *only,
                                 const void *only_adp,
-                                uint64_t deadline,
-                                bool *late)
+                                struct tlb_wait *w)
 {
     unsigned sent = 0;
 
@@ -142,31 +203,72 @@ static unsigned tlb_flush_harts(const process_t *only,
             atomic_fetch_add_explicit(&pcpu_array[cpu].pc_tlb_flush_req, 1,
                                       memory_order_release) +
             1;
+#ifdef CONFIG_DEBUG_INJECT
+        if (w->probe && cpu == w->probe_cpu) {
+            w->probe_ticket = ticket[hi];
+            w->probe_posted_at = r_time();
+        }
+#endif
         SENDIPI(cpu, IPI_TLB_FLUSH);
         sent++;
     }
-    if (sent) {
-        atomic_fetch_add_explicit(&tlb_remote_shootdowns, 1,
-                                  memory_order_relaxed);
-        atomic_fetch_add_explicit(&tlb_remote_extra_targets, sent - 1,
-                                  memory_order_relaxed);
-    }
+    if (!sent)
+        return 0;
+    atomic_fetch_add_explicit(&tlb_remote_shootdowns, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&tlb_remote_extra_targets, sent - 1,
+                              memory_order_relaxed);
+#if defined(CONFIG_INSTRUMENTATION)
+    __atomic_fetch_add(&tlb_ack_calls[self], 1, __ATOMIC_RELAXED);
+#endif
+
+    /* Before kernel init sets qtimeptr no other hart is online to wait for. */
+    uint64_t start = r_time();
+    bool report = w->what && qtimeptr, reported = false, last_offline = false;
+    uint64_t report_at =
+        report ? start + ms_to_cycles_min(TLB_ACK_REPORT_MS,
+                                          qtimeptr->cycles_per_sec)
+               : 0;
+    unsigned last_cpu = 0; /* the last hart waited for, if any */
+    uint64_t last_end = start;
 
     for (int hi = 0; hi < num_processors; hi++) {
         unsigned cpu = (unsigned) hi;
         unsigned spins = 0;
 
-        if (!wait[hi])
+        /* A hart that has answered by now needs no wait, and answered before
+         * every hart this one still waits for after it.
+         */
+        if (!wait[hi] || tlb_acked(cpu, ticket[hi]))
             continue;
-        while ((int) (atomic_load_explicit(&pcpu_array[cpu].pc_tlb_flush_done,
-                                           memory_order_acquire) -
-                      ticket[hi]) < 0) {
+        while (!tlb_acked(cpu, ticket[hi])) {
             interrupt_enable();
             interrupt_disable();
-            if (deadline && (spins & 0x3f) == 0 &&
-                (int64_t) (r_time() - deadline) >= 0) {
-                *late = true;
-                return sent;
+            if ((spins & 0x3f) == 0) {
+                uint64_t now = r_time();
+
+                if (w->has_deadline && (int64_t) (now - w->deadline) >= 0) {
+                    w->late = true;
+                    return sent;
+                }
+                /* Read the ticket again, in case this hart was away. The line
+                 * is written only if the console lock is free, else parked
+                 * (kprintf_bounded) and written at a later look that finds it
+                 * free: this hart may be asked for a shootdown meanwhile, and
+                 * must not spin behind another hart's print.
+                 */
+                if (reported)
+                    kprintf_flush_parked(0);
+                else if (report && (int64_t) (now - report_at) >= 0 &&
+                         !tlb_acked(cpu, ticket[hi])) {
+                    reported = true;
+                    kprintf_bounded(0,
+                                    "TLB shootdown: hart %u has not "
+                                    "acknowledged in %u ms (%lu us), by %s "
+                                    "from %lx; still waiting\n",
+                                    cpu, TLB_ACK_REPORT_MS, tlb_us(now - start),
+                                    w->what,
+                                    (unsigned long) (uintptr_t) w->from);
+                }
             }
             if ((++spins & 0x3ff) == 0) {
                 if (!cpu_online(cpu))
@@ -174,12 +276,26 @@ static unsigned tlb_flush_harts(const process_t *only,
                 SENDIPI(cpu, IPI_TLB_FLUSH);
             }
         }
+
+        /* The last hart waited for is the last to answer. */
+        last_cpu = cpu;
+        last_end = r_time();
+        last_offline = !tlb_acked(cpu, ticket[hi]);
     }
+#if defined(CONFIG_INSTRUMENTATION)
+    tlb_ack_note(self, r_time() - start);
+#endif
+    if (reported)
+        kprintf_bounded(0,
+                        "TLB shootdown: the last hart to answer, hart %u, %s "
+                        "after %lu us, by %s\n",
+                        last_cpu,
+                        last_offline ? "went offline" : "acknowledged",
+                        tlb_us(last_end - start), w->what);
 #endif
     (void) only;
     (void) only_adp;
-    (void) deadline;
-    (void) late;
+    (void) w;
     return sent;
 }
 
@@ -209,12 +325,16 @@ void cpu_tlb_flush_poll(void)
 
 unsigned cpu_tlb_flush_complete(void)
 {
-    return tlb_flush_harts(NULL, NULL, 0, NULL);
+    struct tlb_wait w = {.what = __func__, .from = __builtin_return_address(0)};
+
+    return tlb_flush_harts(NULL, NULL, &w);
 }
 
 unsigned cpu_tlb_flush_as(const process_t *prp)
 {
-    return tlb_flush_harts(prp, NULL, 0, NULL);
+    struct tlb_wait w = {.what = __func__, .from = __builtin_return_address(0)};
+
+    return tlb_flush_harts(prp, NULL, &w);
 }
 
 /* Once this returns no hart can use an entry changed in adp: a hart on another
@@ -222,18 +342,41 @@ unsigned cpu_tlb_flush_as(const process_t *prp)
  */
 unsigned cpu_tlb_flush_adp(const void *adp)
 {
-    return tlb_flush_harts(NULL, adp, 0, NULL);
+    struct tlb_wait w = {.what = __func__, .from = __builtin_return_address(0)};
+
+    return tlb_flush_harts(NULL, adp, &w);
 }
 
-/* As cpu_tlb_flush_adp, waiting until deadline (r_time) at most: false if a
- * hart had not flushed by then, and may still use the old entries.
+#ifdef CONFIG_DEBUG_INJECT
+/* cpu_tlb_flush_complete that also gives the ticket it posted hart and when
+ * (r_time, 0 if none), for INJECT_OP_TLB_FLUSH_HELD.
+ */
+unsigned cpu_tlb_flush_complete_probe(unsigned hart,
+                                      unsigned *ticket,
+                                      uint64_t *posted_at)
+{
+    struct tlb_wait w = {.what = __func__,
+                         .from = __builtin_return_address(0),
+                         .probe = true,
+                         .probe_cpu = hart};
+    unsigned sent = tlb_flush_harts(NULL, NULL, &w);
+
+    *ticket = w.probe_ticket;
+    *posted_at = w.probe_posted_at;
+    return sent;
+}
+#endif
+
+/* As cpu_tlb_flush_adp, waiting until deadline (r_time) at most, with no
+ * report: false if a hart had not flushed by then, and may still use the old
+ * entries.
  */
 bool cpu_tlb_flush_adp_by(const void *adp, uint64_t deadline)
 {
-    bool late = false;
+    struct tlb_wait w = {.deadline = deadline, .has_deadline = true};
 
-    (void) tlb_flush_harts(NULL, adp, deadline, &late);
-    return !late;
+    (void) tlb_flush_harts(NULL, adp, &w);
+    return !w.late;
 }
 
 /* Zeroed table from pa_alloc(), marked PTE_SW_PA so cpu_pgdir_free returns it

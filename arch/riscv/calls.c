@@ -11,12 +11,18 @@
 
 #define _RTMUX_NO_SYSCALL_PROTOS
 #include <core/globals.h>
+#include <page-refresh.h> /* cpu_tlb_flush_poll */
 #include "sbi.h"
+#ifdef CONFIG_DEBUG_INJECT
+#include <private/inject.h> /* inject_dbgprint_polled */
+#endif
 
 /* __KSYS_DBGPRINT: print a user buffer to the console. SBI DBCN cannot
  * translate a user VA, so the bytes stream through a kernel buffer in chunks,
  * each copied fault-guarded (a bad pointer stops the write). Kernel code uses
- * kprintf instead.
+ * kprintf instead. Any process can ask, for any length, and the call runs with
+ * interrupts off, so it answers TLB shootdowns between chunks: another hart's
+ * waits on it for one chunk's write at most, not the whole buffer.
  */
 int kdecl ksys_dbgprint(thread_t *act, struct kcall_args_dbgprint *kap)
 {
@@ -43,6 +49,13 @@ int kdecl ksys_dbgprint(thread_t *act, struct kcall_args_dbgprint *kap)
         if (xfer_memcpy(buf, str, chunk) != 0)
             break;
         sbi_dbcn_write(buf, chunk);
+#ifdef CONFIG_DEBUG_INJECT
+        unsigned done = inject_tlb_done_now();
+#endif
+        cpu_tlb_flush_poll();
+#ifdef CONFIG_DEBUG_INJECT
+        inject_dbgprint_polled(done);
+#endif
         str += chunk;
         len -= chunk;
     }

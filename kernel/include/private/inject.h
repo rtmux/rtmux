@@ -967,6 +967,20 @@ enum inject_site {
 #define INJECT_OP_DEFER_EXIT 90
 #define INJECT_OP_EXIT_STATUS 91
 
+/* TLB_FLUSH_HELD(hart, ms): stall hart as SPIN_IRQOFF does and, once it is
+ * inside the stall, shoot down every other hart's TLB: past the report limit
+ * the wait reports hart. ret is the wait in microseconds, or -EAGAIN when the
+ * ticket this call posted hart was not posted inside the stall, not answered,
+ * or the call returned before the stall ended; -ETIMEDOUT when the stall never
+ * began, -EINVAL as SPIN_IRQOFF.
+ */
+#define INJECT_OP_TLB_FLUSH_HELD 92
+
+/* DBGPRINT_POLLS(hart): how many times ksys_dbgprint on hart has answered a TLB
+ * flush request between its chunks, since boot (low 31 bits).
+ */
+#define INJECT_OP_DBGPRINT_POLLS 93
+
 #define INJECT_SPIN_MAX_MS 10000
 
 /* Injected interrupts-off spins, so intrevent_flush()'s spin watchdog does not
@@ -975,6 +989,15 @@ enum inject_site {
  * the token or any began or ended since.
  */
 extern atomic_ullong inject_spin_state;
+
+/* The time (r_time) each hart last began and ended an IPI_DEBUG_SPIN stall. */
+extern _Atomic uint64_t inject_spin_began[], inject_spin_ended[];
+
+/* For DBGPRINT_POLLS: ksys_dbgprint takes this hart's pc_tlb_flush_done before
+ * its cpu_tlb_flush_poll() and passes it after, which counts a change.
+ */
+unsigned inject_tlb_done_now(void);
+void inject_dbgprint_polled(unsigned done_before);
 
 static inline void inject_spin_begin(void)
 {
