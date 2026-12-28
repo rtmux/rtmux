@@ -2669,6 +2669,129 @@ static void test_posix_sem_timedwait(void)
     (void) sem_destroy(&sem);
 }
 
+/* A wait on an empty semaphore, unnamed or named, in a thread of its own so a
+ * wait that never ends is posted to rather than hung on.
+ */
+/* 18446744074 s is past what 64-bit nanoseconds hold, wrapping to 290448384 ns
+ * after the epoch, a time long past.
+ */
+#define FAR_SEC ((time_t) 18446744074LL)
+
+struct far_wait {
+    sem_t *sem;
+    struct timespec at;
+    int rc;
+    int err;
+    atomic_int done;
+};
+
+static void *far_waiter(void *arg)
+{
+    struct far_wait *fw = arg;
+
+    errno = 0;
+    fw->rc = sem_timedwait(fw->sem, &fw->at);
+    fw->err = errno;
+    atomic_store(&fw->done, 1);
+    return NULL;
+}
+
+/* sem_timedwait on sem at an absolute tv_sec: with expect_block, blocked (in
+ * state) and still so 100 ms later, then taking a post; otherwise ETIMEDOUT at
+ * once (within 2 s, after which a post ends a wait that would not). A token a
+ * late timeout left behind is taken back, so the next case starts empty. A
+ * waiter that a post does not end within 2 s is left, detached, on fw, which is
+ * static for that reason, and false is returned: the caller then runs no other
+ * case, which would reuse fw and the semaphore under that waiter.
+ */
+static bool far_sem_case(sem_t *sem, time_t sec, bool expect_block, int state,
+                         const char *name)
+{
+    static struct far_wait fw;
+    pthread_t t;
+    char detail[112];
+    bool early, blocked = false;
+
+    fw = (struct far_wait){.sem = sem, .at = {.tv_sec = sec}};
+    if (pthread_create(&t, NULL, far_waiter, &fw) != 0) {
+        test_fail(name, "pthread_create failed");
+        return true;
+    }
+    if (expect_block)
+        blocked = test_thread_blocked(t, state);
+    early = test_wait_flag(&fw.done, 1, expect_block ? 100 : 2000);
+    if (!early && (sem_post(sem) != 0 || !test_wait_flag(&fw.done, 1, 2000))) {
+        test_fail(name, "fixture: a post did not end the wait; waiter left");
+        (void) pthread_detach(t);
+        return false;
+    }
+    (void) pthread_join(t, NULL);
+    while (sem_trywait(sem) == 0)
+        ;
+    snprintf(detail, sizeof detail, "rc=%d errno=%d %s blocked=%d", fw.rc,
+             fw.err, early ? "returned early" : "still waiting", (int) blocked);
+    if (expect_block)
+        check(blocked && !early && fw.rc == 0, name, detail);
+    else
+        check(early && fw.rc == -1 && fw.err == ETIMEDOUT, name, detail);
+    return true;
+}
+
+/* A deadline past what 64-bit nanoseconds hold waits as if for ever, rather
+ * than wrap to a time long past: 18446744074 s is 290448384 ns after wrapping.
+ * One before the epoch has passed, rather than wrap to one far ahead.
+ */
+static void test_sem_timedwait_far_deadline(void)
+{
+    static const char named[] = "/rtmux-sync-far";
+    static const struct {
+        time_t sec;
+        bool block;
+        const char *what;
+    } cases[] = {
+        {FAR_SEC, true, "past 64-bit ns"},
+        {(time_t) INT64_MAX, true, "tv_sec LONG_MAX"},
+        {-1, false, "before the epoch"},
+    };
+    /* static: a waiter far_sem_case leaves behind still waits on it */
+    static sem_t sem;
+    char name[96];
+    sem_t *nsem;
+
+    if (sem_init(&sem, 0, 0) != 0) {
+        test_fail("sem_timedwait far deadline prerequisite", strerror(errno));
+        return;
+    }
+    (void) sem_unlink(named);
+    nsem = sem_open(named, O_CREAT | O_EXCL, 0600, 0U);
+    if (nsem == SEM_FAILED)
+        test_fail("named sem_timedwait far deadline prerequisite",
+                  strerror(errno));
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const struct {
+            sem_t *sem;
+            int state;
+            const char *prefix;
+        } kinds[] = {{&sem, STATE_SEM, ""}, {nsem, STATE_REPLY, "named "}};
+
+        for (size_t k = 0; k < 2; k++) {
+            if (kinds[k].sem == SEM_FAILED)
+                continue;
+            snprintf(name, sizeof name, "%ssem_timedwait %s %s",
+                     kinds[k].prefix, cases[i].what,
+                     cases[i].block ? "waits" : "times out at once");
+            if (!far_sem_case(kinds[k].sem, cases[i].sec, cases[i].block,
+                              kinds[k].state, name))
+                return; /* a waiter is left on the semaphore and fw: keep both */
+        }
+    }
+    if (nsem != SEM_FAILED) {
+        (void) sem_close(nsem);
+        (void) sem_unlink(named);
+    }
+    (void) sem_destroy(&sem);
+}
+
 static void test_posix_named_sem_open_close_unlink(void)
 {
     sem_t *sem;
@@ -6428,6 +6551,7 @@ void test_sync(void)
     test_posix_sem_init_post_wait();
     test_posix_sem_invalid_args();
     test_posix_sem_timedwait();
+    test_sem_timedwait_far_deadline();
     test_posix_named_sem_open_close_unlink();
     test_posix_named_sem_timedwait();
     test_posix_named_sem_trywait_beside_wait();

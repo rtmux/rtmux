@@ -195,7 +195,7 @@ static void test_posix_timer_getoverrun(void)
 static void test_posix_clock_edges(void)
 {
     struct timespec zero = {.tv_sec = 0, .tv_nsec = 0};
-    struct timespec ts;
+    struct timespec ts, rem;
     clockid_t clock_id;
     int rc;
     char detail[96];
@@ -313,6 +313,14 @@ static void test_posix_clock_edges(void)
     rc = nanosleep(&zero, NULL);
     snprintf(detail, sizeof detail, "rc=%d errno=%d", rc, errno);
     check(rc == -1 && errno == EINVAL, "nanosleep(negative sec)", detail);
+
+    zero = (struct timespec){.tv_sec = 1};
+    rem = (struct timespec){.tv_sec = 77, .tv_nsec = 77};
+    rc = clock_nanosleep(99, 0, &zero, &rem);
+    snprintf(detail, sizeof detail, "rc=%d", rc);
+    check(rc == EINVAL && rem.tv_sec == 77 && rem.tv_nsec == 77,
+          "clock_nanosleep on an unknown clock is EINVAL, rmtp unchanged",
+          detail);
 }
 
 /* __timer_create — success cases */
@@ -717,6 +725,153 @@ out:
         (void) destroy_timer(tid);
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
+}
+
+/* 18446744074 s is past what 64-bit nanoseconds hold, wrapping to 290448384 ns
+ * after the epoch; a value kept rather than wrapped stays above FAR_KEPT_SEC.
+ */
+#define FAR_SEC ((time_t) 18446744074LL)
+#define FAR_KEPT_SEC ((time_t) (1LL << 33))
+
+/* A relative timer value, or an interval, past 64-bit nanoseconds is kept as
+ * far as the clock goes, not wrapped to a fraction of a second.
+ */
+static void test_timer_far_value(void)
+{
+    static const char name[] = "timer_settime past 64-bit ns stays armed far ahead";
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec set = {.it_value = {.tv_sec = FAR_SEC},
+                             .it_interval = {.tv_sec = FAR_SEC}};
+    struct itimerspec got;
+    char detail[96];
+    timer_t tm;
+
+    if (timer_create(CLOCK_MONOTONIC, &ev, &tm) != 0) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    if (timer_settime(tm, 0, &set, NULL) != 0 || timer_gettime(tm, &got) != 0) {
+        test_fail(name, strerror(errno));
+    } else {
+        snprintf(detail, sizeof detail, "remaining %lld s, interval %lld s",
+                 (long long) got.it_value.tv_sec,
+                 (long long) got.it_interval.tv_sec);
+        check(got.it_value.tv_sec > FAR_KEPT_SEC &&
+                  got.it_interval.tv_sec > FAR_KEPT_SEC,
+              name, detail);
+    }
+    (void) timer_delete(tm);
+}
+
+/* clock_settime refuses a time the clock cannot hold. A call that wrongly
+ * succeeds is undone at once, to the saved time plus what the monotonic clock
+ * says has passed, so the cases after it keep their clock.
+ */
+static void test_clock_settime_out_of_range(void)
+{
+    static const time_t secs[] = {-1, FAR_SEC, (time_t) INT64_MAX};
+    char name[96], detail[64];
+    struct timespec saved;
+    uint64_t mono0 = test_mono_ns();
+
+    if (clock_gettime(CLOCK_REALTIME, &saved) != 0) {
+        test_fail("clock_settime out of range prerequisite", strerror(errno));
+        return;
+    }
+    for (size_t i = 0; i < sizeof secs / sizeof secs[0]; i++) {
+        struct timespec ts = {.tv_sec = secs[i]};
+        int rc, err;
+
+        errno = 0;
+        rc = clock_settime(CLOCK_REALTIME, &ts);
+        err = errno;
+        if (rc == 0) {
+            struct timespec back = saved;
+            uint64_t ns = test_mono_ns() - mono0 + (uint64_t) saved.tv_nsec;
+
+            back.tv_sec += (time_t) (ns / 1000000000ULL);
+            back.tv_nsec = (long) (ns % 1000000000ULL);
+            if (clock_settime(CLOCK_REALTIME, &back) != 0)
+                test_fail("clock_settime out of range: restoring the clock",
+                          strerror(errno));
+        }
+        snprintf(name, sizeof name, "clock_settime(tv_sec %lld) is EINVAL",
+                 (long long) secs[i]);
+        snprintf(detail, sizeof detail, "rc=%d errno=%d", rc, err);
+        check(rc == -1 && err == EINVAL, name, detail);
+    }
+}
+
+static volatile sig_atomic_t far_sleep_caught;
+
+static void far_sleep_handler(int signo)
+{
+    (void) signo;
+    far_sleep_caught++;
+}
+
+struct far_sleep {
+    struct timespec rem;
+    int rc;
+    int err;
+    atomic_int done;
+};
+
+static void *far_sleeper(void *arg)
+{
+    struct far_sleep *fs = arg;
+    struct timespec ts = {.tv_sec = (time_t) (1LL << 35)};
+
+    errno = 0;
+    fs->rc = nanosleep(&ts, &fs->rem);
+    fs->err = errno;
+    atomic_store(&fs->done, 1);
+    return NULL;
+}
+
+/* nanosleep of 2^35 s sleeps (as far as 64-bit nanoseconds go, some 292 years)
+ * until a signal ends it with a remainder that large.
+ */
+static void test_nanosleep_far(void)
+{
+    static const char name[] = "nanosleep of 2^35 s sleeps until a signal";
+    struct sigaction sa = {.sa_handler = far_sleep_handler}, old;
+    static struct far_sleep fs; /* a sleeper left running still points here */
+    pthread_t t;
+    char detail[128];
+    bool early;
+
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, &old) != 0) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    far_sleep_caught = 0;
+    fs = (struct far_sleep){.rc = 0};
+    if (pthread_create(&t, NULL, far_sleeper, &fs) != 0) {
+        test_fail(name, "pthread_create failed");
+        (void) sigaction(SIGUSR1, &old, NULL);
+        return;
+    }
+    early = test_wait_flag(&fs.done, 1, 100);
+    for (int i = 0; i < 200 && !atomic_load(&fs.done); i++) {
+        if (pthread_kill(t, SIGUSR1) != 0)
+            break;
+        (void) test_wait_flag(&fs.done, 1, 10);
+    }
+    if (!atomic_load(&fs.done)) {
+        test_fail(name, "the sleeper did not wake on a signal; left running");
+        (void) pthread_detach(t);
+        return; /* the handler stays: the sleeper may still take a signal */
+    }
+    (void) pthread_join(t, NULL);
+    (void) sigaction(SIGUSR1, &old, NULL);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d rem=%lld s caught=%d %s",
+             fs.rc, fs.err, (long long) fs.rem.tv_sec, (int) far_sleep_caught,
+             early ? "returned early" : "slept");
+    check(!early && fs.rc == -1 && fs.err == EINTR && far_sleep_caught >= 1 &&
+              fs.rem.tv_sec > FAR_KEPT_SEC,
+          name, detail);
 }
 
 /* A period near UINT64_MAX saturates the rearmed deadline too. Wrapped, the
@@ -2869,6 +3024,9 @@ void test_timers(void)
     test_timer_create_signal_event_rejected();
     test_timer_timeout_undeliverable_event();
     test_timer_relative_max_saturates();
+    test_timer_far_value();
+    test_clock_settime_out_of_range();
+    test_nanosleep_far();
     test_timer_period_max_saturates();
     test_timer_create_notification_bad_coid();
 

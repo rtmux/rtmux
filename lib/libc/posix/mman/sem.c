@@ -27,6 +27,7 @@
 #include "rtmux-libc-local.h"
 #include "signal-state.h"
 #include "timeout-arm.h"
+#include "time-util.h"
 
 #define SEM_PREFIX "/dev/sem"
 
@@ -277,7 +278,7 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
         ret = sem_trywait(sem);
         if (ret == 0 || errno != EAGAIN)
             return ret;
-        timeout = timespec2nsec(abs_timeout);
+        timeout = __rtmux_timespec2nsec(abs_timeout);
 
         /* Register before arming (see signal-state.h), then make sem_wait's
          * zero-byte read with _readx, which does not register again.
@@ -317,7 +318,7 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
     if (ret != -EAGAIN)
         return sem_ret(ret);
 
-    timeout = timespec2nsec(abs_timeout);
+    timeout = __rtmux_timespec2nsec(abs_timeout);
 
     /* Register before arming (see signal-state.h). */
     __libc_wait_enter(&w);
