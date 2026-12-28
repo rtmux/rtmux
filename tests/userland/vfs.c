@@ -1055,10 +1055,20 @@ static int poll_steal_written;
 static bool poll_steal_did_raise;
 static struct timespec poll_steal_raised;
 
+/* A descriptor whose readiness, once the wait sees it, raises SIGUSR1 once
+ * (and takes nothing); -1 for none.
+ */
+static int poll_hup_fd = -1;
+
 void __rtmux_test_poll_ready(struct pollfd *fds, nfds_t nfds)
 {
     char c;
 
+    if (poll_hup_fd >= 0 && nfds == 1 && fds[0].fd == poll_hup_fd) {
+        __atomic_store_n(&poll_hup_fd, -1, __ATOMIC_RELEASE);
+        (void) raise(SIGUSR1);
+        return;
+    }
     if (poll_steal_fd < 0 || nfds != 1 || fds[0].fd != poll_steal_fd)
         return;
     if (read(poll_steal_fd, &c, 1) != 1)
@@ -1247,6 +1257,84 @@ static void test_poll_signal_in_window(void)
     }
 }
 
+struct select_hup_close {
+    pthread_t selector;
+    int fd;
+    bool blocked;
+};
+
+static void *select_hup_closer(void *arg)
+{
+    struct select_hup_close *c = arg;
+
+    c->blocked = test_thread_blocked(c->selector, STATE_RECEIVE);
+    (void) close(c->fd);
+    return NULL;
+}
+
+/* select without a mask waits in pieces, and a pipe whose writer closed is
+ * ready only with POLLHUP, which an exception set does not take: the first
+ * piece ends on it and the rest of the timeout is waited without that pipe. A
+ * signal caught as that piece saw the hangup must end the next with EINTR, not
+ * be lost until the timeout runs out.
+ */
+static void test_select_signal_between_pieces(void)
+{
+    static const char name[] =
+        "select ends with EINTR on a signal caught between its waits";
+    struct sigaction sa = {.sa_handler = poll_window_handler}, old;
+    struct select_hup_close c;
+    struct timespec t0;
+    struct timeval tv = {.tv_sec = 5};
+    pthread_t tid;
+    fd_set ex;
+    char detail[128];
+    long ms;
+    int fds[2], rc, err;
+
+    if (pipe(fds) != 0) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, &old) != 0) {
+        test_fail(name, strerror(errno));
+        (void) close(fds[1]);
+        goto out;
+    }
+    poll_window_caught = 0;
+    poll_hup_fd = fds[0];
+    c = (struct select_hup_close){.selector = pthread_self(), .fd = fds[1]};
+    if (pthread_create(&tid, NULL, select_hup_closer, &c) != 0) {
+        test_fail(name, "pthread_create failed");
+        (void) sigaction(SIGUSR1, &old, NULL);
+        (void) close(fds[1]);
+        goto out;
+    }
+    FD_ZERO(&ex);
+    FD_SET(fds[0], &ex);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    errno = 0;
+    /* The timeout only bounds a broken wait. */
+    rc = select(fds[0] + 1, NULL, NULL, &ex, &tv);
+    err = errno;
+    ms = ms_since(&t0);
+    (void) pthread_join(tid, NULL);
+    (void) sigaction(SIGUSR1, &old, NULL);
+    snprintf(detail, sizeof detail,
+             "rc=%d errno=%d caught=%d raised=%d after %ld ms", rc, err,
+             (int) poll_window_caught, poll_hup_fd == -1, ms);
+    if (!c.blocked) /* a first scan may have taken the hangup unhooked */
+        test_fail(name, "fixture: select did not block before the close");
+    else
+        check(rc == -1 && err == EINTR && poll_window_caught == 1 &&
+                  poll_hup_fd == -1 && ms < 2500,
+              name, detail);
+out:
+    poll_hup_fd = -1;
+    (void) close(fds[0]);
+}
+
 /* A regular file whose service has no readiness notification (sysfs) is
  * never ready for POLLPRI: poll waits out its timeout and returns 0, as the
  * scan that ends a wait reports it, rather than arming it as an error.
@@ -1288,6 +1376,7 @@ static void test_posix_stubs_fail_closed(void)
     test_poll_negative_timeout();
     test_poll_consumed_readiness();
     test_poll_signal_in_window();
+    test_select_signal_between_pieces();
     test_poll_unnotified_pri();
 
     /* tcflush, tcdrain, tcsendbreak, and tcflow are backed by the terminal
