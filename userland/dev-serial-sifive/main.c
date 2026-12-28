@@ -236,5 +236,5 @@ int main(int argc, char *argv[])
      */
     uart_hw_init(baud, pclk_hz, set_baud && pclk_hz != 0);
 
-    return serial_serve("dev-serial-sifive", PLIC_VECTOR_BASE + irq);
+    return serial_serve("dev-serial-sifive", PLIC_VECTOR_BASE + irq, false);
 }

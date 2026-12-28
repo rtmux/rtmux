@@ -6,7 +6,7 @@
  */
 
 #include <core/globals.h>
-#include <cpu-inline.h> /* r_satp() — diagnostic */
+#include <cpu-inline.h> /* cpu_page_table_root() — diagnostic */
 
 /* Normalize per-CPU cycle offsets, start the clock and launch roottask. Runs on
  * the boot CPU's idle thread, which must not destroy itself afterwards.

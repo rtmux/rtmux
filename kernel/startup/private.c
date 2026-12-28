@@ -28,7 +28,8 @@ void init_system_private()
     }
 
     unsigned mem = as_find(AS_NULL_OFF, "cpu_addr_space", NULL);
-    as_add((paddr_t) _start, (paddr_t) _end - 1, AS_ATTR_RAM, "kernel", mem);
+    as_add(STARTUP_V2P(_start), STARTUP_V2P(_end) - 1, AS_ATTR_RAM, "kernel",
+           mem);
 
     /* An entry ends with its last byte, not one past it. */
     if (fdt_size)

@@ -912,7 +912,7 @@ static pid_t sr_spawn(const char *what)
     return posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) == 0 ? pid : -1;
 }
 
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
 /* A maximum-size synthetic tree exercises the actual AVL primitive without
  * exhausting roottask's fixed heap. Its 248-byte stride approximates today's
  * fd-backed object; this fixture cannot assert the target-private object size.
@@ -957,7 +957,11 @@ static uint64_t scan_max_ticks(void)
 {
     uint64_t ticks;
 
+#ifdef __aarch64__
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
+#else
     __asm__ volatile("rdtime %0" : "=r"(ticks) :: "memory");
+#endif
     return ticks;
 }
 
@@ -1166,7 +1170,7 @@ static int fdmem_scan_sample(int fd, const char *const *keys, long *out)
  * and soak. The second server has no mapping object when each probe starts. */
 static void fdmem_scan_occupancy(unsigned target, bool saturation)
 {
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
     const int drain_ms = saturation ? 30000 : 5000;
     /* The vector can grow by a large allocation between samples; keep a
      * margin above the hard stop for that cliff and the next few maps. */

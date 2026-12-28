@@ -555,9 +555,17 @@ int main(int argc, char **argv)
         struct timespec mono;
         uint64_t before, after;
 
+#ifdef __aarch64__
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(before));
+#else
         __asm__ volatile("rdtime %0" : "=r"(before));
+#endif
         int rc = clock_gettime(CLOCK_MONOTONIC, &mono);
+#ifdef __aarch64__
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(after));
+#else
         __asm__ volatile("rdtime %0" : "=r"(after));
+#endif
         if (rc != 0) {
             puts("tracelogger: FAIL monotonic clock anchor");
             (void) trace_stop_and_free();

@@ -9,9 +9,9 @@
  */
 
 #include <core/globals.h>
-#include "as.h"          /* address_t, pagetable_t, pte_t, paddr_t */
-#include <limits.h>      /* INT_MAX */
-#include <sv39-lookup.h> /* cpu_pte_lookup, sv39_leaf_paddr, PGSIZE */
+#include "as.h"       /* address_t, pagetable_t, pte_t, paddr_t */
+#include <limits.h>   /* INT_MAX */
+#include <pte-walk.h> /* cpu_pte_lookup, pte_walk_leaf_paddr, PGSIZE */
 #include <page-refresh.h>
 #include <unistd.h> /* iov_t, GETIOVBASE / GETIOVLEN / SETIOV */
 
@@ -29,13 +29,13 @@
 #endif
 
 /* PA backing va and the bytes left in its leaf; (paddr_t)-1 on a miss, which is
- * exactly where the hardware would fault (shared walk in sv39-lookup.h).
+ * exactly where the hardware would fault (shared walk in pte-walk.h).
  */
 /*@ requires contig == \null || \valid(contig); */
-static paddr_t sv39_va_to_pa(pagetable_t pgdir,
-                             uintptr_t va,
-                             size_t *contig,
-                             pte_t *ep)
+static paddr_t pte_walk_va_to_pa(pagetable_t pgdir,
+                                 uintptr_t va,
+                                 size_t *contig,
+                                 pte_t *ep)
 {
     int level;
     pte_t e;
@@ -44,7 +44,7 @@ static paddr_t sv39_va_to_pa(pagetable_t pgdir,
         return (paddr_t) -1;
     if (ep)
         *ep = e;
-    return (paddr_t) sv39_leaf_paddr(e, level, va, contig);
+    return (paddr_t) pte_walk_leaf_paddr(e, level, va, contig);
 }
 
 /* Copy one iov_t out of prp's address space. With xlate, the entry is at a user
@@ -88,7 +88,7 @@ static int fetch_iov(pagetable_t pgdir,
         if (page == *cache_va) {
             pa = *cache_pa + pgoff;
         } else {
-            pa = sv39_va_to_pa(pgdir, uva, NULL, NULL);
+            pa = pte_walk_va_to_pa(pgdir, uva, NULL, NULL);
             if (pa == (paddr_t) -1)
                 return -1;
             *cache_va = page;
@@ -247,7 +247,7 @@ int mm_map_xfer(process_t *actprp,
         if (addr < KERNEL_VIRT_BASE) {
             size_t contig = 0;
             pte_t te;
-            paddr_t pa = sv39_va_to_pa(pgdir, addr, &contig, &te);
+            paddr_t pa = pte_walk_va_to_pa(pgdir, addr, &contig, &te);
 
             /* The step is marked before the entry is read again: a refresh that
              * takes the access after this read waits for the step.
@@ -256,7 +256,7 @@ int mm_map_xfer(process_t *actprp,
                 (te & PTE_SW_TRK) && !step_marked) {
                 xfer_write_step_begin();
                 step_marked = true;
-                pa = sv39_va_to_pa(pgdir, addr, &contig, &te);
+                pa = pte_walk_va_to_pa(pgdir, addr, &contig, &te);
             }
             if (pa == (paddr_t) -1)
                 return -1;
@@ -267,7 +267,7 @@ int mm_map_xfer(process_t *actprp,
              * mark, as it reaches the part (xferiov_walk): the part ends at the
              * page's end, so one break covers it.
              */
-            if ((flags & MAPADDR_FLAGS_WRITE) && !(te & PTE_W)) {
+            if ((flags & MAPADDR_FLAGS_WRITE) && !(cpu_pte_prot(te) & PTE_W)) {
                 if (!(te & PTE_SW_WP) || !pmarked || !uva ||
                     nparts >= XFER_MARKED_MAX)
                     return -1;
@@ -344,13 +344,11 @@ static void xfer_stored_locked(process_t *prp,
         first = va & ~(uintptr_t) (PGSIZE - 1);
         for (va = first; va <= last; va += PGSIZE) {
             pte_t e;
-            pte_t *pte = sv39_track_slot(pgdir, va, &e);
-            const pte_t want = PTE_V | PTE_U | PTE_SW_TRK;
+            pte_t *pte = pte_walk_track_slot(pgdir, va, &e);
 
-            if (pte && (e & PTE_SW_WP) && (e & want) == want &&
-                PTE2PA(e) == pa + (va - first))
+            if (pte && pte_refresh_marked(e) && PTE2PA(e) == pa + (va - first))
                 e = page_refresh_break(pte, PTE_W | PTE_D);
-            while (pte && (e & want) == want &&
+            while (pte && (e & PTE_SW_TRK) && pte_walk_is_user_page(e) &&
                    PTE2PA(e) == pa + (va - first) && !(e & PTE_D) &&
                    !__atomic_compare_exchange_n(pte, &e, e | PTE_D, 0,
                                                 __ATOMIC_ACQ_REL,
@@ -367,7 +365,7 @@ static void xfer_stored_locked(process_t *prp,
  * Only the first bytes bytes count: an unreached page written back would
  * clobber another writer. It runs after the copy, or a collection clearing the
  * bit before the copy would leave data in a clean-looking page. The entry is
- * changed only while still valid and tracked (whatever its write permission).
+ * changed only while still a tracked user page, even after PROT_NONE.
  *
  * With no tracked page (nearly every transfer) it takes no lock or fence.
  * Otherwise it runs under as_slock, which mm_mdestroy takes before freeing the

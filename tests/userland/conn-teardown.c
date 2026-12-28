@@ -926,7 +926,7 @@ out:
  * descriptor still counted, which is a kernel crash.
  *
  * The child's thread makes the call from a page of its own, and the child
- * replaces the ecall there once the coid is hidden. Messages on b: 'r' ready
+ * replaces the trap once the coid is hidden. Messages on b: 'r' ready
  * for the hold, 'p' patched, then 'd' from the thread (never answered), or 'n'
  * if its call was made again after all.
  */
@@ -951,7 +951,12 @@ static void *detach_divert_thread(void *arg)
 
 int detach_divert_child(const char *pid_arg, const char *chid_arg)
 {
+#ifdef __aarch64__
+    /* Move the eighth argument to the syscall register before svc #0. */
+    static const uint32_t code[] = {0xaa0703e8, 0xd4000001, 0xd65f03c0};
+#else
     static const uint32_t code[] = {0x00000073, 0x00008067}; /* ecall; ret */
+#endif
     pid_t srv = (pid_t) atoi(pid_arg);
     int chid = atoi(chid_arg);
     size_t len = (size_t) sysconf(_SC_PAGESIZE);
@@ -967,7 +972,13 @@ int detach_divert_child(const char *pid_arg, const char *chid_arg)
     if (page == MAP_FAILED)
         return 3;
     memcpy(page, code, sizeof code);
+#ifdef __aarch64__
+    /* Use the loader's write-to-execute transition to sync all CPUs. */
+    if (mprotect(page, len, PROT_READ | PROT_EXEC) != 0)
+        return 3;
+#else
     __asm__ volatile("fence.i");
+#endif
     divert.call = (long (*)(long, long, long, long, long, long, long,
                             long)) (uintptr_t) page;
     divert.b = connect_attach(0, srv, chid, 0, RTMUX_FLG_COF_NOSHARE);
@@ -983,8 +994,16 @@ int detach_divert_child(const char *pid_arg, const char *chid_arg)
             return 6;
         sleep_ms(1);
     }
+#ifdef __aarch64__
+    if (mprotect(page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        return 7;
+    __atomic_store_n(page + 1, 0xd503201f, __ATOMIC_SEQ_CST); /* nop */
+    if (mprotect(page, len, PROT_READ | PROT_EXEC) != 0)
+        return 7;
+#else
     __atomic_store_n(page, 0x00000013, __ATOMIC_SEQ_CST); /* nop */
     __asm__ volatile("fence.i");
+#endif
     req = 'p';
     if (msg_send(divert.b, &req, 1, &rep, 1) != 0)
         return 7;

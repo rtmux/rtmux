@@ -569,7 +569,11 @@ static inline void expiry_count_others(void)
 
 static inline uint64_t expiry_instret(void)
 {
+#ifdef __riscv
     return cpu_icount_boot ? r_instret() : 0;
+#else
+    return 0; /* No retired-instruction counter on this port. */
+#endif
 }
 
 #define EXPIRY_REC_STORE(field, v) \

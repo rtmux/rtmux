@@ -403,8 +403,8 @@ The containment contract, in dependency order:
    ceiling.  `lkl-netd` uses this hardware-MMIO path only through the typed
    delegation flow: parent `--serve-net`, child `--delegated-virtio`,
    `/dev/virtio-mmio` delegation to the child pid, then seal before serving.
-   The native UART
-   drivers now consume the same typed boot records from `/dev/virtio-mmio`: the
+   The native 8250, SiFive and Pi3 PL011 UART
+   drivers consume the same typed boot records from `/dev/virtio-mmio`: the
    service claims the selected UART MMIO range for the driver pid, the driver
    validates the returned owner/device handle, and only then maps the MMIO
    window.  pci-server records

@@ -213,7 +213,11 @@ static uint64_t rta_ticks(void)
 {
     uint64_t t;
 
+#ifdef __aarch64__
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+#else
     __asm__ volatile("rdtime %0" : "=r"(t));
+#endif
     return t;
 }
 

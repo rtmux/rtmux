@@ -48,7 +48,7 @@ static size_t ram_list_size;
  */
 static paddr_t boot_stack_top(void)
 {
-    return (paddr_t) (uintptr_t) _end + BOOT_STACK_SIZE;
+    return STARTUP_V2P(_end) + BOOT_STACK_SIZE;
 }
 
 static void ws_init(void)
@@ -70,7 +70,7 @@ static void ws_init(void)
     ram_list->size = 0;
     ram_list_size = sizeof(struct ram_entry);
 
-    avoid_ram((paddr_t) (uintptr_t) _end, BOOT_STACK_SIZE);
+    avoid_ram(STARTUP_V2P(_end), BOOT_STACK_SIZE);
 
 #ifdef CPU_MEM_AVOID_START
     avoid_ram(CPU_MEM_AVOID_START, CPU_MEM_AVOID_SIZE);
@@ -366,19 +366,19 @@ void boot_layout_check(void)
     ws_start = (paddr_t) (uintptr_t) avoid_list - STARTUP_PADDR_BIAS;
     if (ws_start < boot_stack_top())
         crash("boot workspace %lx overlaps the startup stack [%lx..%lx)\n",
-              (unsigned long) ws_start, (unsigned long) (uintptr_t) _end,
+              (unsigned long) ws_start, (unsigned long) STARTUP_V2P(_end),
               (unsigned long) boot_stack_top());
     while (untouched < BOOT_STACK_SIZE / sizeof lo[0] &&
            lo[untouched] == BOOT_STACK_FILL)
         untouched++;
     if (untouched * sizeof lo[0] < BOOT_STACK_GUARD)
         crash("startup stack [%lx..%lx) overflowed\n",
-              (unsigned long) (uintptr_t) _end,
+              (unsigned long) STARTUP_V2P(_end),
               (unsigned long) boot_stack_top());
     kprintf(
         "boot: stack [%lx..%lx) used %lu of %u bytes, workspace "
         "[%lx..%lx) disjoint\n",
-        (unsigned long) (uintptr_t) _end, (unsigned long) boot_stack_top(),
+        (unsigned long) STARTUP_V2P(_end), (unsigned long) boot_stack_top(),
         (unsigned long) (BOOT_STACK_SIZE - untouched * sizeof lo[0]),
         BOOT_STACK_SIZE, (unsigned long) ws_start,
         (unsigned long) ws_early_next);

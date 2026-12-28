@@ -20,9 +20,14 @@ PROBES = timer-jitter pi-inversion-xfail lkl-gate lkl-measure lkl-native-test \
          sporadic-budget logger-restart preempt-latency mutex-wake \
          mutex-uncontended icount-gate ipc-contention ist-drain-load \
          teardown-span pte-span irq-latency gpio-latency timer-coupling
+# The instruction-count gate and its spawn fixtures need RISC-V instret.
+ifeq ($(ARCH),aarch64)
+PROBES := $(filter-out icount-gate,$(PROBES))
+else
 # icount-gate's spawn fixtures: one source built with no bss pad and with 8
 # MiB of it, so the two programs differ in untouched bss alone.
 SPAWN_BSS = spawn-bss-0 spawn-bss-8m
+endif
 PROGS = $(BUILD_BASE)/rt-latency $(PROBES:%=$(BUILD_BASE)/%) \
         $(SPAWN_BSS:%=$(BUILD_BASE)/%)
 SRCS = latency.c $(PROBES:%=%.c)

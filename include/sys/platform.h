@@ -2,8 +2,7 @@
  * RTMux is freely redistributable under the Apache License. See the file
  * "LICENSE" for information on usage and redistribution of this file.
  *
- * RTMux targets little-endian RV64 LP64 only. Little-endian only. No 32-bit, no
- * big-endian.
+ * RTMux targets little-endian RV64 and AArch64 LP64. No 32-bit or big-endian.
  *
  * SPDX-License-Identifier: Apache-2.0
  */

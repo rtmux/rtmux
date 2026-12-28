@@ -189,7 +189,7 @@ static void ksys_start_roottask_umode(void)
     /* crt0 takes its stack from a0 ("mv sp, a0"), not sp; the zero-filled stack
      * gives argc=0 and empty argv/envp.
      */
-    thp->reg.gpr[RISCV_REG_A0] = (uintptr_t) server_m->user_sp;
+    CPU_REG_ARG(&thp->reg, 0) = (uintptr_t) server_m->user_sp;
 
     /* The scheduler picks nothing until the SMP dispatch gate is open, and
      * roottask cannot open it before it runs; its own SMP bring-up later wakes

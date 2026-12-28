@@ -66,5 +66,5 @@ void mm_roottask_view_remove(process_t *target_prp)
     /* Cheap insurance: only the loader thread uses this as, and it is about to
      * switch away, but no stale roottask entry may survive.
      */
-    __asm__ volatile("sfence.vma" ::: "memory");
+    cpu_tlb_flush();
 }
