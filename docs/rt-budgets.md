@@ -6095,9 +6095,10 @@ The rows below are the segments gated so far:
   period, so most of its samples take no clock interrupt (one in five reads
   347 above the rest); at 1 MiB the map took 1.07 ms and every sample
   held an interrupt, so its lowest count was not the path alone. It fell by
-  58025 when roottask came to clear new pages more cheaply. Every
-  sample maps the range the
-  sample before it unmapped, outside the bracket; with a new 2 MiB region for
+  58025 when roottask came to clear new pages more cheaply. With the message
+  queue row in the same run, the map fell from 136363 to 132249 and the
+  unmap from 65584 to 62833. Every sample maps the range the sample before
+  it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
   one sample to the next (537311 to 538775 over forty) and never settled, so a
   map into a region that needs a new page table is not this row's. With these
@@ -6125,9 +6126,9 @@ The rows below are the segments gated so far:
   grow with the armed count (909 with 1 other armed, 921 with 16, 128 and
   1024); disarming a timer behind the others walks nothing and costs 832 at
   any load. The arm rows put a timer in the middle of the others, which the
-  sorted insert reaches by a walk from the slot's ends, so they grow (1028,
-  1064, 1316, 3278), and all four are gated. The wheel has four slots and
-  never grows, so the insert walk is linear in the armed count. The wheel
+  sorted insert reaches by a walk from the slot's ends. With the message
+  queue row, each arm fell by one instruction (1027, 1063, 1315, 3277).
+  The wheel has four slots, so the walk is linear in the armed count. It
   picks a deadline's slot by its nanosecond bits from the clock period's bit
   length up (a slot of 1048576 ns here), so the rows fix their deadlines in a
   period of four slots: the far-behind timers count from a first deadline on a
@@ -6692,12 +6693,12 @@ compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
+opensbi: OpenSBI v1.7 (fw_dynamic.bin)
 kernel-git-sha: unknown
 samples: 10
-max-count: 136363
-p99-count: 136363
-budget-count: 136363
+max-count: 132249
+p99-count: 132249
+budget-count: 132249
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6711,12 +6712,12 @@ compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
+opensbi: OpenSBI v1.7 (fw_dynamic.bin)
 kernel-git-sha: unknown
 samples: 10
-max-count: 65559
-p99-count: 65559
-budget-count: 65559
+max-count: 62833
+p99-count: 62833
+budget-count: 62833
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6842,14 +6843,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:2d37cbec23e7d05d4a1a8d623561563037c8b4f179e7efb9c631b556c3e61665
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
+opensbi: OpenSBI v1.7 (fw_dynamic.bin)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1028
-p99-count: 1028
-budget-count: 1028
+max-count: 1027
+p99-count: 1027
+budget-count: 1027
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6861,14 +6862,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:2d37cbec23e7d05d4a1a8d623561563037c8b4f179e7efb9c631b556c3e61665
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
+opensbi: OpenSBI v1.7 (fw_dynamic.bin)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1064
-p99-count: 1064
-budget-count: 1064
+max-count: 1063
+p99-count: 1063
+budget-count: 1063
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6880,14 +6881,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:2d37cbec23e7d05d4a1a8d623561563037c8b4f179e7efb9c631b556c3e61665
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
+opensbi: OpenSBI v1.7 (fw_dynamic.bin)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1316
-p99-count: 1316
-budget-count: 1316
+max-count: 1315
+p99-count: 1315
+budget-count: 1315
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6899,14 +6900,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:2d37cbec23e7d05d4a1a8d623561563037c8b4f179e7efb9c631b556c3e61665
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
-opensbi: QEMU bundled default (-bios default)
+opensbi: OpenSBI v1.7 (fw_dynamic.bin)
 kernel-git-sha: unknown
 samples: 10
-max-count: 3278
-p99-count: 3278
-budget-count: 3278
+max-count: 3277
+p99-count: 3277
+budget-count: 3277
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
