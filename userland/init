@@ -527,6 +527,8 @@ if test "$rtmux_run" = "debug-inject"; then
     # An exit's destroy pass that holds the process lock must keep the kernel's
     # process, which it goes through, from the reap.
     stage suite --exit-reap-race
+    # An image whose system thread cannot start must exit 127 before main.
+    stage suite --syschan-start-failure
     # A SIGKILL while a thread create is held between publishing the thread and
     # its first run must reap the victim.
     stage suite --create-kill

@@ -237,6 +237,8 @@ int exit_hold_child(void);
 int test_exit_unmap_failure(void);
 int query_reap_race(void);
 int exit_reap_race(void);
+int syschan_start_failure(void);
+int syschan_exec_child(void);
 int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);

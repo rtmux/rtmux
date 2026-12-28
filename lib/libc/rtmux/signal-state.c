@@ -915,19 +915,16 @@ void __libc_signal_carried(uint64_t sigs, pid_t sender)
 }
 
 /* Wait until a stop __libc_signal_carried left has taken effect, now that the
- * system thread was created (started), or drop it if it was not. The system
- * thread takes the stop and holds the other threads under the lock, which it
- * keeps until SIGCONT: a stop_req read as 0 under the lock is one that took
- * effect, the process since continued.
+ * system thread was created. The system thread takes the stop and holds the
+ * other threads under the lock, which it keeps until SIGCONT: a stop_req read
+ * as 0 under the lock is one that took effect, the process since continued.
  */
-void __libc_signal_carried_wait(bool started)
+void __libc_signal_carried_wait(void)
 {
     for (;;) {
         int left;
 
         pthread_mutex_lock(&state.lock);
-        if (!started)
-            state.stop_req = 0;
         left = state.stop_req;
         pthread_mutex_unlock(&state.lock);
         if (!left)
