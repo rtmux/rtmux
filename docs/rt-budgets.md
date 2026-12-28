@@ -6125,8 +6125,8 @@ The rows below are the segments gated so far:
   grow with the armed count (909 with 1 other armed, 921 with 16, 128 and
   1024); disarming a timer behind the others walks nothing and costs 832 at
   any load. The arm rows put a timer in the middle of the others, which the
-  sorted insert reaches by a walk from the slot's ends, so they grow (1028,
-  1064, 1316, 3278), and all four are gated. The wheel has four slots and
+  sorted insert reaches by a walk from the slot's ends, so they grow (1027,
+  1063, 1315, 3277), and all four are gated. The wheel has four slots and
   never grows, so the insert walk is linear in the armed count. The wheel
   picks a deadline's slot by its nanosecond bits from the clock period's bit
   length up (a slot of 1048576 ns here), so the rows fix their deadlines in a
@@ -6157,7 +6157,7 @@ The rows below are the segments gated so far:
   the middle of 1024 others that all share its slot (their deadlines a wheel
   period apart), the longest sorted insert at the most timers the gate arms:
   the search runs from both ends of the slot and meets in its middle, about
-  512 steps. It costs 10238, against 3278 for the same 1024 spread over the
+  512 steps. It costs 10238, against 3277 for the same 1024 spread over the
   four slots (`timer-arm-middle-1024`).
 - timer expiry rows: the three segments of the clock interrupt's `timer_expiry`,
   all with interrupts off, each gated on its own. The kernel reads `instret`
@@ -6691,9 +6691,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 136363
-p99-count: 136363
-budget-count: 136363
+max-count: 132249
+p99-count: 132249
+budget-count: 132249
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6710,9 +6710,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 65559
-p99-count: 65559
-budget-count: 65559
+max-count: 62833
+p99-count: 62833
+budget-count: 62833
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6843,9 +6843,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1028
-p99-count: 1028
-budget-count: 1028
+max-count: 1027
+p99-count: 1027
+budget-count: 1027
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6862,9 +6862,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1064
-p99-count: 1064
-budget-count: 1064
+max-count: 1063
+p99-count: 1063
+budget-count: 1063
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6881,9 +6881,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1316
-p99-count: 1316
-budget-count: 1316
+max-count: 1315
+p99-count: 1315
+budget-count: 1315
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6900,9 +6900,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 3278
-p99-count: 3278
-budget-count: 3278
+max-count: 3277
+p99-count: 3277
+budget-count: 3277
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7125,7 +7125,7 @@ slots, whatever the armed count:
 | --- | --- | --- | --- | --- |
 | Disarm of the earliest timer | 909 | 921 | 921 | 921 |
 | The walk alone | 77 | 89 | 89 | 89 |
-| Arm into the middle | 1028 | 1064 | 1316 | 3278 |
+| Arm into the middle | 1027 | 1063 | 1315 | 3277 |
 | Clock interrupt that fires a timer (lowest of 40, not gated) | 1825 | 1837 | 1837 | 1837 |
 
 The walk no longer grows with the armed count: 77 instructions with 1 other
