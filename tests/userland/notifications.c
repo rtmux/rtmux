@@ -95,8 +95,8 @@ static void expect_no_notification(int chid, const char *name)
     char detail[96];
     int rc, err;
 
-    /* Every send before this has queued or been received: nothing is still
-     * on its way, so the receive need not wait.
+    /* Every send before this has queued or been received: nothing is still on
+     * its way, so the receive need not wait.
      */
     test_receive_within(1);
     errno = 0;
@@ -465,9 +465,8 @@ int inject_run(const char *a1, const char *a2, const char *a3)
 }
 
 /* The RCU-sched waits on hart that found a hart held in an injected stall
- * (INJECT_OP_RCU_STALL_WAITS), at most 254, or -1 on an error; reset clears
- * the count after reading. Spawns a helper, so never call it while a hart is
- * held.
+ * (INJECT_OP_RCU_STALL_WAITS), at most 254, or -1 on an error; reset clears the
+ * count after reading. Spawns a helper, so never call it while a hart is held.
  */
 int inject_rcu_stall_waits(int hart, bool reset)
 {
@@ -498,8 +497,9 @@ int inject_rcu_stall_waits_all(bool reset)
     return sum;
 }
 
-/* A channel of this process and a side-channel connection to it. Returns
- * nonzero when both exist.
+/* A channel of this process and a side-channel connection to it.
+ *
+ * Returns nonzero when both exist.
  */
 int test_chan_open(unsigned flags, int *chid, int *coid)
 {
@@ -732,8 +732,9 @@ int kstats_wait(int fd, const char *key, long want, int at_least, long *v)
     }
 }
 
-/* Keep the observer alive through the injected window: reaping it can wait
- * for an RCU grace period on the stalled hart. */
+/* Keep the observer alive through the injected window: reaping it can wait for
+ * an RCU grace period on the stalled hart.
+ */
 static int stall_watch_start_cmd(struct stall_watch *watch,
                                  const char *cmd,
                                  const char *site)
@@ -898,8 +899,8 @@ static void disc_kill(pid_t pid)
     (void) waitpid(pid, &st, 0);
 }
 
-/* Wait for one quiet snapshot matching the campaign baseline. A failed
- * read (including a census overlap) cannot replace the last valid sample.
+/* Wait for one quiet snapshot matching the campaign baseline. A failed read
+ * (including a census overlap) cannot replace the last valid sample.
  */
 static const char *disc_wait_restore(const long *base, int got, char *detail, size_t dsz)
 {
@@ -940,11 +941,11 @@ static const char *disc_wait_restore(const long *base, int got, char *detail, si
     return got == DISC_CONNS ? "gauges did not return to baseline" : "missing disconnect notice";
 }
 
-/* The baseline of disc_keys into base: a sample that has held for
- * DISC_STILL samples with no more processes than procs, the count before the
- * case spawned anything. A helper that waitpid has already returned can still
- * hold its process soul and a reserved notification, which a baseline must not
- * count. -1 if no such sample came by the deadline.
+/* The baseline of disc_keys into base: a sample that has held for DISC_STILL
+ * samples with no more processes than procs, the count before the case spawned
+ * anything. A helper that waitpid has already returned can still hold its
+ * process soul and a reserved notification, which a baseline must not count. -1
+ * if no such sample came by the deadline.
  */
 #define DISC_STILL 25 /* half a second of unchanged samples */
 
@@ -1142,8 +1143,8 @@ static void *disc_exit_above_ceiling(void *arg)
     return NULL;
 }
 
-/* Child: connect to the parent's channel, send it one message, then park
- * until killed.
+/* Child: connect to the parent's channel, send it one message, then park until
+ * killed.
  */
 int client_info_child(const char *pid_arg, const char *chid_arg)
 {
@@ -1170,14 +1171,15 @@ int client_loan_child(const char *pid_arg, const char *chid_arg)
     return client_info_child(pid_arg, chid_arg);
 }
 
-/* The receive ID of the message the last disc_spawn_client got, for a test
- * that tries a key call on it once the client is gone.
+/* The receive ID of the message the last disc_spawn_client got, for a test that
+ * tries a key call on it once the client is gone.
  */
 static int disc_client_rcvid;
 
 /* Spawn this binary as mode, a child that connects to chid and sends one
- * message, and reply to it. info describes the message. Returns the child, or
- * -1 with name failed and the child gone.
+ * message, and reply to it. info describes the message.
+ *
+ * Returns the child, or -1 with name failed and the child gone.
  */
 static pid_t disc_spawn_client(const char *name, char *mode, int chid, struct _msg_info *info)
 {
@@ -1210,9 +1212,9 @@ static pid_t disc_spawn_client(const char *name, char *mode, int chid, struct _m
     return pid;
 }
 
-/* client_info_child, after two thread destroys whose priorities must not
- * become the termination priority: one above the ceiling of a caller without
- * the scheduling capability, then one naming no thread.
+/* client_info_child, after two thread destroys whose priorities must not become
+ * the termination priority: one above the ceiling of a caller without the
+ * scheduling capability, then one naming no thread.
  */
 int client_destroy_child(const char *pid_arg, const char *chid_arg)
 {
@@ -1230,9 +1232,9 @@ int client_destroy_child(const char *pid_arg, const char *chid_arg)
 }
 
 /* A CHF_DISCONNECT server asks ConnectClientInfo about a scoid whose client was
- * killed: after the disconnect notice and before the server detaches the
- * scoid, the connection names no client, and the call fails with ESRCH instead
- * of reading through the cleared client pointer.
+ * killed: after the disconnect notice and before the server detaches the scoid,
+ * the connection names no client, and the call fails with ESRCH instead of
+ * reading through the cleared client pointer.
  */
 static void test_client_info_after_disconnect(void)
 {
@@ -1294,8 +1296,8 @@ static void test_client_info_after_disconnect(void)
         check(rc == -1 && err == ESRCH && rc2 == -1 && err2 == ESRCH,
               "client_info_after_disconnect gone client gives ESRCH", detail);
 
-        /* The rcvid of the client's message names no client either: a key
-         * call on it fails as the other rcvid calls do.
+        /* The rcvid of the client's message names no client either: a key call
+         * on it fails as the other rcvid calls do.
          */
         {
             uint32_t out = 0xdeadbeef;
@@ -1368,21 +1370,21 @@ out:
         (void) __sched_set(0, 0, policy, &saved);
 }
 
-/* Two connect attaches racing for the last connection RLIMIT_NOFILE allows:
- * one gets it and the other EMFILE, and the count is back where it was once
- * the winner closes. The limit was checked on entry, before the client's
- * vec_slock, so both could pass it and both publish, leaving the process one
- * connection over its limit. The child reads its limit, fills its table with
- * side-channel connections to its own channel until EMFILE, closes one, and
- * races two threads on separate harts for it.
+/* Two connect attaches racing for the last connection RLIMIT_NOFILE allows: one
+ * gets it and the other EMFILE, and the count is back where it was once the
+ * winner closes. The limit was checked on entry, before the client's vec_slock,
+ * so both could pass it and both publish, leaving the process one connection
+ * over its limit. The child reads its limit, fills its table with side-channel
+ * connections to its own channel until EMFILE, closes one, and races two
+ * threads on separate harts for it.
  *
- * In side mode it does that NFDS_RACE_ROUNDS times with side channels. In
- * grow mode it races once for descriptors at the two highest indices the
- * limit allows: a fresh process holds only its few low descriptors, so the
- * fd vector is short of both and each attach has to grow it, drop every lock
- * and attach again. A grown vector stays grown, so every grow round is a
- * fresh child. Exits 0, NFDS_RACE_SKIP when the descriptor limit is out of
- * the range it handles, or 1 after printing what went wrong.
+ * In side mode it does that NFDS_RACE_ROUNDS times with side channels. In grow
+ * mode it races once for descriptors at the two highest indices the limit
+ * allows: a fresh process holds only its few low descriptors, so the fd vector
+ * is short of both and each attach has to grow it, drop every lock and attach
+ * again. A grown vector stays grown, so every grow round is a fresh child.
+ * Exits 0, NFDS_RACE_SKIP when the descriptor limit is out of the range it
+ * handles, or 1 after printing what went wrong.
  */
 #define NFDS_RACE_ROUNDS 48
 #define NFDS_RACE_GROW_ROUNDS 16
@@ -1609,8 +1611,8 @@ static void test_notification_global_channel(void)
         check(rc == -1 && err == EINVAL,
               "timer event to a global channel is refused with EINVAL", detail);
 
-        /* A refused timeout must leave the one already armed alone: arm a
-         * reply timeout, try the global one, then read the flags back.
+        /* A refused timeout must leave the one already armed alone: arm a reply
+         * timeout, try the global one, then read the flags back.
          */
         int prev;
 
@@ -1685,8 +1687,8 @@ static void *zero_receiver_main(void *arg)
     return NULL;
 }
 
-/* Priority 0 is refused for a notification whether it would be queued or
- * handed straight to a receiver that is waiting.
+/* Priority 0 is refused for a notification whether it would be queued or handed
+ * straight to a receiver that is waiting.
  */
 static void test_notification_priority_zero(void)
 {
@@ -1728,8 +1730,8 @@ static void test_notification_priority_zero(void)
     (void) channel_destroy(chid);
 }
 
-/* How many notifications another process's sends may keep queued on one
- * channel (CHANNEL_FOREIGN_NOTIFICATIONS_MAX in the kernel).
+/* How many notifications another process's sends may keep queued on one channel
+ * (CHANNEL_FOREIGN_NOTIFICATIONS_MAX in the kernel).
  */
 #define FLOOD_CAP 256
 #define FLOOD_PRIO 10
@@ -1744,8 +1746,8 @@ static bool flood_refused(int coid, int prio, int value)
            errno == EAGAIN;
 }
 
-/* Mean ns of FLOOD_TIMED IF_UNIQUE sends of fresh values at prio, each of
- * which the cap refuses with EAGAIN after the walk; 0 if one did otherwise.
+/* Mean ns of FLOOD_TIMED IF_UNIQUE sends of fresh values at prio, each of which
+ * the cap refuses with EAGAIN after the walk; 0 if one did otherwise.
  */
 static uint64_t flood_time_refused(int coid, int prio)
 {
@@ -1774,11 +1776,12 @@ static void *event_code_client(void *arg)
 }
 
 /* --notification-flood event: a sigevent over coid, a connection to another
- * process's channel, may not carry a code outside the user range, whether it
- * is registered with timer_create or timer_timeout, checked with
- * msg_verify_event or delivered with msg_deliver_event; the user range's top
- * and a negative code to the child's own channel are accepted. Returns 0, or
- * 30 plus a bitmask of the checks that failed.
+ * process's channel, may not carry a code outside the user range, whether it is
+ * registered with timer_create or timer_timeout, checked with msg_verify_event
+ * or delivered with msg_deliver_event; the user range's top and a negative code
+ * to the child's own channel are accepted.
+ *
+ * Returns 0, or 30 plus a bitmask of the checks that failed.
  */
 static int flood_event_codes(int coid)
 {
@@ -1841,9 +1844,9 @@ static int flood_event_codes(int coid)
 /* Child: connect to the parent's channel and send. "fill" queues FLOOD_CAP
  * distinct IF_UNIQUE notifications, checks the cap refuses one more and lets
  * the sends that queue nothing new through, and times the refused walk; "one"
- * expects room for exactly one more; "code" checks codes outside the user
- * range are refused and queues the two at its ends. The exit status names the
- * first step that failed.
+ * expects room for exactly one more; "code" checks codes outside the user range
+ * are refused and queues the two at its ends. The exit status names the first
+ * step that failed.
  */
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg)
@@ -1892,8 +1895,9 @@ int notification_flood_child(const char *mode, const char *pid_arg,
         return 6;
     if (!flood_refused(coid, FLOOD_PRIO - 1, 0))
         return 7;
-    /* At the cap: a duplicate is dropped, a REPLACE overwrites the first
-     * entry, and a plain send equal to the last entry folds into it.
+
+    /* At the cap: a duplicate is dropped, a REPLACE overwrites the first entry,
+     * and a plain send equal to the last entry folds into it.
      */
     if (msg_send_notification(coid, FLOOD_PRIO | u, FLOOD_CODE, 7) != EOK)
         return 8;
@@ -1931,10 +1935,10 @@ static int flood_run(const char *mode, int chid)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
-/* Another process may send only codes in the user range: the negative ones
- * are the kernel's (unblock, signal, ...) and the channel owner's, and a code
- * past the range would wrap into them in the 8 bits a notification keeps. The
- * owner itself may still send a negative code, as libc's dispatch unblock and
+/* Another process may send only codes in the user range: the negative ones are
+ * the kernel's (unblock, signal, ...) and the channel owner's, and a code past
+ * the range would wrap into them in the 8 bits a notification keeps. The owner
+ * itself may still send a negative code, as libc's dispatch unblock and
  * roottask's process events do.
  */
 static void test_notification_foreign_code(void)
@@ -1995,8 +1999,8 @@ static void test_sigevent_foreign_code(void)
 /* Another process's sends may keep at most FLOOD_CAP notifications queued on a
  * channel: a send that would queue one more fails with EAGAIN, a receive gives
  * the place back, and the channel's own process is not held to it. The cap is
- * what bounds the walk a REPLACE or IF_UNIQUE send makes over its priority
- * with the channel lock held.
+ * what bounds the walk a REPLACE or IF_UNIQUE send makes over its priority with
+ * the channel lock held.
  */
 static void test_notification_foreign_cap(void)
 {
@@ -2022,6 +2026,7 @@ static void test_notification_foreign_cap(void)
              "then %d queued (want %d) first %d",
              fill, own, rc, rc == 0 ? n.value.sival_int : 0, one, got,
              FLOOD_CAP + 2, first);
+
     /* Left: FLOOD_CAP - 1 entries of the fill, the last of them folded twice,
      * the owner's and the second child's.
      */
@@ -2039,15 +2044,15 @@ static void test_notification_foreign_cap(void)
  *
  * A CONFIG_DEBUG_INJECT kernel holds the send between its unlock and its lend
  * (STALL_NOTIFICATION_LEND). Inside the hold the server thread takes the
- * notification and waits again, and a SchedSet on a second thread that
- * received on the channel before (the bystander) reads its pending loan from
- * the now empty queue again. A lend made after that raises the bystander to
- * the notification's priority with nothing queued, and nothing but its own
- * next receive or SchedSet ends it. (The server itself keeps the
- * notification's loan until its next receive either way, so it shows
- * nothing.) The hold spins in the kernel, so the test does not spawn while it
- * lasts: the sender times its own call, which shows it was held, and the
- * server is seen waiting again well before the hold can end.
+ * notification and waits again, and a SchedSet on a second thread that received
+ * on the channel before (the bystander) reads its pending loan from the now
+ * empty queue again. A lend made after that raises the bystander to the
+ * notification's priority with nothing queued, and nothing but its own next
+ * receive or SchedSet ends it. (The server itself keeps the notification's loan
+ * until its next receive either way, so it shows nothing.) The hold spins in
+ * the kernel, so the test does not spawn while it lasts: the sender times its
+ * own call, which shows it was held, and the server is seen waiting again well
+ * before the hold can end.
  * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
  */
 #define LEND_WINDOW_MS 1500
@@ -2199,9 +2204,10 @@ static int lend_window_try(const char *pidarg, bool replace)
         test_fail("notification lend window fixture", "a thread could not be pinned");
         goto out;
     }
-    /* Queued with nobody receiving: it lends LEND_PRIO to both threads, and
-     * the held send replaces it. A held send that queues anew finds the queue
-     * empty instead, and nothing lent.
+
+    /* Queued with nobody receiving: it lends LEND_PRIO to both threads, and the
+     * held send replaces it. A held send that queues anew finds the queue empty
+     * instead, and nothing lent.
      */
     if (replace) {
         if (msg_send_notification(w.coid, LEND_PRIO, LEND_CODE, 1) != EOK) {
@@ -2226,6 +2232,7 @@ static int lend_window_try(const char *pidarg, bool replace)
         goto out;
     }
     have_sender = true;
+
     /* The send is in its hold before the server may take: a try whose send
      * never got there missed the window.
      */
@@ -2234,6 +2241,7 @@ static int lend_window_try(const char *pidarg, bool replace)
         goto out;
     }
     atomic_store(&w.go, 1);
+
     /* The server has taken the notification and waits again, both while the
      * send is still held: only a lend made after that can raise it.
      */
@@ -2273,12 +2281,13 @@ static int lend_window_try(const char *pidarg, bool replace)
              lent, replace ? LEND_PRIO : -1, reset, stale, LEND_BASE);
     printf("  INFO  notification lend window (%s): %s\n",
            replace ? "replace" : "new entry", detail);
+
     /* The hold was taken, and the server was seen waiting again and the
      * bystander reset before it could end: nothing releases it early, and it
      * ends LEND_WINDOW_MS after the call entered the kernel, which is after
      * send_start_ns. A reset after the hold reads the queue past any late lend
-     * and would pass whatever the lend did. A take of the first value means
-     * the REPLACE came after it, as a new entry: that try missed too.
+     * and would pass whatever the lend did. A take of the first value means the
+     * REPLACE came after it, as a new entry: that try missed too.
      */
     if (!held || (w.take_rc == 0 && w.take_value == 1) || !waiting_ns || !reset_ns || !w.send_start_ns ||
         !w.send_end_ns ||
@@ -2357,17 +2366,19 @@ int notification_lend_window(void)
  * A CONFIG_DEBUG_INJECT kernel holds the send once it has taken the server off
  * the receive queue and dropped the channel lock, before the server runs
  * (STALL_SEND_HANDOFF). Inside the hold the observer queues a notification at
- * LEND_PRIO, which lends that priority to the server as the thread that
- * last received on the channel. A send that cleared the server's pending loan
- * after the hold left it serving the request at the client's priority with the
+ * LEND_PRIO, which lends that priority to the server as the thread that last
+ * received on the channel. A send that cleared the server's pending loan after
+ * the hold left it serving the request at the client's priority with the
  * notification still queued. As in the lend window case, nothing spawns while
  * the hold spins: the watch on the hold is started before the client, which
  * times its own call.
  *
- * The hand-off has two branches: with no timeout on either side the send
- * stores the server's priority itself, otherwise it settles it through the
- * scheduler. One try takes each: the timed one bounds both calls, and the
- * untimed one ends a send or receive left waiting by destroying the channel.
+ * The hand-off has two branches: with no timeout on either side the send stores
+ * the server's priority itself, otherwise it settles it through the scheduler.
+ * A try takes each: the timed one bounds both calls, and the untimed one ends a
+ * send or receive left waiting by destroying the channel. A try whose send did
+ * not reach the hold missed the fixture, and is made again, up to
+ * LEND_WINDOW_TRIES times; with none that reached it the fixture failed.
  * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
  */
 #define HANDOFF_CLIENT_PRIO 15
@@ -2377,7 +2388,7 @@ struct handoff_window {
     int chid, coid;
     bool timed; /* timeouts on the send and the receive */
     atomic_int took, done, returned;
-    atomic_int unpinned;
+    atomic_int unpinned, ready;
     int rcvid, send_rc;
     uint64_t send_start_ns, send_end_ns;
     struct stall_watch *watch;
@@ -2411,15 +2422,11 @@ static void *handoff_client(void *arg)
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
         atomic_store(&w->returned, 1);
-        stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) set_self_fifo(HANDOFF_CLIENT_PRIO);
-    if (stall_watch_go(w->watch) != 0) {
-        stall_watch_release(w->watch);
-        atomic_store(&w->returned, 1);
-        return NULL;
-    }
+    atomic_store(&w->ready, 1);
+
     /* Bounded, so a send that missed the server (the notification took its
      * receive) fails the fixture instead of hanging the stage.
      */
@@ -2434,7 +2441,12 @@ static void *handoff_client(void *arg)
     return NULL;
 }
 
-static void handoff_window_try(const char *pidarg, bool timed)
+/* One try of the hand-off on one branch.
+ *
+ * Returns 0 when the send did not reach the hold (a miss of the fixture, which
+ * may be tried again), else 1: the try was judged, or its failure reported.
+ */
+static int handoff_window_try(const char *pidarg, bool timed)
 {
     struct stall_watch watch = {.pid = -1};
     struct handoff_window w;
@@ -2442,7 +2454,7 @@ static void handoff_window_try(const char *pidarg, bool timed)
     char msarg[16], detail[256], name[96];
     pthread_t server, client;
     bool have_server = false, have_client = false, held = false;
-    bool destroyed = false;
+    bool destroyed = false, missed = false;
     int notify_rc = -1, served_prio = -1;
     uint64_t notify_ns = 0;
 
@@ -2475,12 +2487,28 @@ static void handoff_window_try(const char *pidarg, bool timed)
         goto out;
     }
     have_client = true;
+
     /* The send is in its hold, so the server's receive is already taken: a
-     * pause timed from the client's start let a client that a loaded host
-     * held off find the notification first, or come after the hold.
+     * pause timed from the client's start let a client that a loaded host held
+     * off find the notification first, or come after the hold.
+     *
+     * The watcher's poll spins at this thread's priority on this hart, and
+     * keeps off it, until the poll ends, whatever else needs the hart: the
+     * client, until it has moved to its own hart, and the pipe server that
+     * carries the go byte. A client that wrote that byte itself, or that was
+     * still here when the poll started, sent only once the poll had given up.
+     * So the poll starts from here once the client is on its hart at its
+     * priority, from where its send needs nothing of this hart; the hold that
+     * send takes is recorded until the next arm, so a send before the poll
+     * starts is still seen.
      */
-    if (!stall_watch_entered(&watch)) {
-        test_fail("send handoff window fixture", "the send did not reach the hold");
+    for (int ms = 0; ms < 10000 && !atomic_load(&w.ready) && !atomic_load(&w.returned); ms++)
+        sleep_ms(1);
+    if (!atomic_load(&w.ready) || stall_watch_go(&watch) != 0 ||
+        !stall_watch_entered(&watch)) {
+        printf("  INFO  send handoff window (%s): the send did not reach the hold\n",
+               branch);
+        missed = true;
         goto out;
     }
     /* No receiver waits while the send is held, so this is queued. */
@@ -2530,6 +2558,7 @@ static void handoff_window_try(const char *pidarg, bool timed)
                                     "the notification queued in the handoff");
 out:
     atomic_store(&w.done, 1);
+
     /* Without timeouts a send or receive that missed the other side waits for
      * good: the destroy ends it.
      */
@@ -2550,6 +2579,7 @@ out:
         (void) __connect_detach((uint64_t) w.coid);
     if (w.chid != -1 && !destroyed)
         (void) channel_destroy(w.chid);
+    return missed ? 0 : 1;
 }
 
 int send_handoff_window(void)
@@ -2567,8 +2597,16 @@ int send_handoff_window(void)
         test_fail("send handoff window fixture", "the observer could not be pinned");
     } else {
         snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
-        handoff_window_try(pidarg, true);
-        handoff_window_try(pidarg, false);
+        for (int timed = 1; timed >= 0; timed--) {
+            int r = 0;
+
+            for (int i = 0; i < LEND_WINDOW_TRIES && r == 0; i++)
+                r = handoff_window_try(pidarg, timed);
+            if (r == 0)
+                test_fail("send handoff window fixture",
+                          timed ? "no try with timeouts reached the hold"
+                                : "no inline try reached the hold");
+        }
     }
     (void) test_pin_mask(~0U);
     if (policy != -1)
@@ -2576,20 +2614,20 @@ int send_handoff_window(void)
     return 0;
 }
 
-/* --send-lend-window: a message send whose queued request is received before
- * it lends must not lend its priority after that.
+/* --send-lend-window: a message send whose queued request is received before it
+ * lends must not lend its priority after that.
  *
  * A send that finds no receiver queues itself, blocks, and then raises the
  * pending loan of the threads that last received on the channel. A
- * CONFIG_DEBUG_INJECT kernel holds it between the two (STALL_SEND_LEND).
- * Inside the hold the server takes the request, and the bystander, a second
- * thread that received on the channel before, is seen at its base priority
- * (the SchedSet to the same parameters only reads it; nothing has been lent
- * yet). A lend made after that raises the bystander to the client's priority
- * with nothing queued, and nothing but its own next receive ends it. The server
- * replies only once the hold is over, so the client is not made ready while
- * its call still spins. As in the lend window case, nothing spawns while the
- * hold spins.
+ * CONFIG_DEBUG_INJECT kernel holds it between the two (STALL_SEND_LEND). Inside
+ * the hold the server takes the request, and the bystander, a second thread
+ * that received on the channel before, is seen at its base priority (the
+ * SchedSet to the same parameters only reads it; nothing has been lent yet). A
+ * lend made after that raises the bystander to the client's priority with
+ * nothing queued, and nothing but its own next receive ends it. The server
+ * replies only once the hold is over, so the client is not made ready while its
+ * call still spins. As in the lend window case, nothing spawns while the hold
+ * spins.
  * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
  */
 #define SEND_LEND_CLIENT_PRIO 20
@@ -2695,6 +2733,7 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     have_client = true;
+
     /* The send is in its hold before the server may take: a try whose send
      * never got there missed the window.
      */
@@ -2703,6 +2742,7 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     atomic_store(&w.go, 1);
+
     /* The server has taken the request while the send is still held: only a
      * lend made after that can raise the bystander.
      */
@@ -2711,6 +2751,7 @@ static int send_lend_try(const char *pidarg)
         reset = cur_prio_of(w.bystander);
         reset_ns = test_mono_ns();
     }
+
     /* The take shows the send was queued, so the hold began before it: reply
      * only once the hold has surely ended.
      */
@@ -2739,6 +2780,7 @@ static int send_lend_try(const char *pidarg)
                       : -1LL,
              stale, LEND_BASE);
     printf("  INFO  send lend window: %s\n", detail);
+
     /* The take and the reset count only well inside the hold, which ends
      * LEND_WINDOW_MS after the call entered the kernel.
      */
@@ -2798,8 +2840,8 @@ int send_lend_window(void)
     return 0;
 }
 
-/* A pending loan belongs to the channel it was lent for. The thread serves A
- * (a timed-out receive names it), a notification queued there lends it its
+/* A pending loan belongs to the channel it was lent for. The thread serves A (a
+ * timed-out receive names it), a notification queued there lends it its
  * priority, and a receive on B, which times out with nothing queued, must end
  * that loan: B's queue is empty, so nothing is left to lend.
  */
@@ -3425,7 +3467,9 @@ static int clamp_wait(pid_t pid)
 }
 
 /* Receive one notification, recording by code the priority it ran this thread
- * at in seen[]. Returns its value, or -1 when none came.
+ * at in seen[].
+ *
+ * Returns its value, or -1 when none came.
  */
 static int clamp_take(int chid, int *seen)
 {
@@ -3651,8 +3695,8 @@ restore:
 }
 
 /* A census page left odd by a supervisor that died mid-sample must not stall
- * every gauge read: kstats_quiet treats it as absent at once, while a page
- * with a live owner still waits. Skipped when a real soak is running.
+ * every gauge read: kstats_quiet treats it as absent at once, while a page with
+ * a live owner still waits. Skipped when a real soak is running.
  */
 static void test_kstats_stale_census(void)
 {
