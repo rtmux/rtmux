@@ -2702,6 +2702,7 @@ static const struct mode modes[] = {
     CHILD2("--shared-text-child", shared_text_child),
     CHILD1("--stdio-exit-child", stdio_exit_child),
     CHILD0("--rlimit-cpu-child", rlimit_cpu_child),
+    CHILD2("--rlimit-cpu-gated-child", rlimit_cpu_gated_child),
     CHILD0("--thread-exit-child", thread_exit_child),
     CASE("--jobctl-stop-continue", NULL, test_jobctl_stop_continue),
     CASE("--thread-exit", NULL, test_thread_exit),
