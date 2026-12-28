@@ -46,6 +46,7 @@ int proc_snapshot(pid_t pid, struct proc_snap *s)
     s->flags = qinfo.flags;
     s->tty_hold = __atomic_load_n(&root_proc(pid)->tty_hold, __ATOMIC_RELAXED);
     s->orphan_gone = root_proc(pid)->orphan_gone;
+    s->jc_stopping = root_proc(pid)->jc_stopping;
     root_proc_unlock(pid);
     return EOK;
 }
@@ -158,14 +159,10 @@ static int jc_signal_group(pid_t pgrp, pid_t sid, int signo, pid_t sender)
 {
     int n = 0;
 
-    /* POSIX 2.4.3: the stop signals never stop an orphaned group, whose members
-     * nobody is left to continue. Say it was handled, as a deliverable signal
-     * that is then ignored would be.
+    /* A stop signal is posted to an orphaned group too: a member that catches
+     * it runs its handler, and one left to the default action is refused the
+     * stop when it reports it (jc_stopping), as POSIX 2.4.3 discards it.
      */
-    if ((signo == SIGTSTP || signo == SIGTTIN || signo == SIGTTOU) &&
-        jc_orphaned(pgrp, sid))
-        return 1;
-
     for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
         pid_t pid = root_slot_pid(i), g;
 
@@ -279,7 +276,8 @@ void proc_jobctl_orphan_exit(pid_t pid)
         if (!jc_in_session(mpid, sid, &g) || !(e = jc_cand_find(g, u)) ||
             !jc_link_snapshot(mpid, &m))
             continue;
-        if ((m.flags & RTMUX_FLG_PROC_STOPPED) && !(m.flags & JC_DEAD))
+        if ((m.flags & RTMUX_FLG_PROC_STOPPED || m.jc_stopping) &&
+            !(m.flags & JC_DEAD))
             e->stopped = 1;
 
         /* pid itself is no link any more (orphan_gone). */
@@ -483,6 +481,48 @@ static void jc_notify_parent(pid_t pid)
     }
 }
 
+/* pid is about to stop on signo (_JOBCTL_STOPPING), with its threads still
+ * running. Under pgrp_mutex, which an exit holds to find the groups it orphans,
+ * so the two are ordered: an exit counted before this has already orphaned the
+ * group, and a terminal stop then is refused (POSIX 2.4.3), whether the
+ * terminal or kill() sent it; an exit counted after it sees the stop coming
+ * (jc_stopping) and sends the group SIGHUP and SIGCONT, which reach the process
+ * once it has stopped. The stop takes effect, as far as the groups are
+ * concerned, when it is accepted here: the process holds its threads straight
+ * after the reply. A setsid() another of its threads makes in between can still
+ * move it into an orphaned group, as one a thread makes during a group stop can
+ * on Linux. SIGSTOP is never refused.
+ *
+ * The group and session are read from roottask's own slot, exact under
+ * pgrp_mutex (jc_in_session); the mark is set under the process lock too, with
+ * the liveness check, so it never lands in a slot since given to another
+ * process.
+ *
+ * Returns EOK to go ahead, ECANCELED to stay running, or ESRCH.
+ */
+static int jc_stopping(pid_t pid, int signo)
+{
+    root_proc_info_t qinfo;
+    pid_t sid = 0, pgrp = 0;
+    int rc = ESRCH;
+
+    proc_pgrp_lock();
+    root_process_ids(pid, &sid, &pgrp);
+    if ((signo == SIGTSTP || signo == SIGTTIN || signo == SIGTTOU) && sid > 0 &&
+        jc_orphaned(pgrp, sid)) {
+        rc = ECANCELED;
+    } else if (root_proc_lock(pid)) {
+        if (process_query_info(pid, &qinfo) == EOK &&
+            !(qinfo.flags & JC_DEAD)) {
+            root_proc(pid)->jc_stopping = 1;
+            rc = EOK;
+        }
+        root_proc_unlock(pid);
+    }
+    proc_pgrp_unlock();
+    return rc;
+}
+
 /* Record a stop or continue the process reported about itself, then wake the
  * parent's waiters (WUNTRACED / WCONTINUED) through the PROC_CODE_STOP/CONT
  * notification handler.
@@ -519,6 +559,8 @@ static int jc_state(pid_t pid, int event, int arg)
     else
         (void) ProcessFlagsOp(pid, RTMUX_FLG_PROC_CONTINUED,
                               RTMUX_FLG_PROC_STOPPED);
+    if (!stopped)
+        tmp->jc_stopping = 0;
     root_proc_unlock(pid);
     (void) msg_send_notification(
         ROOTTASK_COID, -1, stopped ? PROC_CODE_STOP : PROC_CODE_CONT, pid);
@@ -573,6 +615,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
     switch (msg->i.subtype) {
     case _PROC_JOBCTL_STATE:
         switch (arg) {
+        case _JOBCTL_STOPPING:
+            return jc_stopping(caller, arg2);
         case _JOBCTL_STOPPED:
         case _JOBCTL_CONTINUED:
             return jc_state(caller, arg, arg2);

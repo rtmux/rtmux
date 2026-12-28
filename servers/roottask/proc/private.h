@@ -55,6 +55,7 @@ struct proc_snap {
     unsigned flags;
     unsigned tty_hold; /* root_process_t.tty_hold, read with the rest */
     bool orphan_gone;  /* root_process_t.orphan_gone, read with the rest */
+    bool jc_stopping;  /* root_process_t.jc_stopping, likewise */
 };
 
 int proc_snapshot(pid_t pid, struct proc_snap *s);

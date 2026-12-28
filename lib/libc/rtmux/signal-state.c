@@ -190,18 +190,18 @@ static int default_is_exit(int signo)
  * waitpid() and for the terminal servers; there is nothing to do when it is
  * unreachable, and roottask itself has no one to tell.
  */
-static void jobctl_report(int event, int arg2)
+static int jobctl_report(int event, int arg2)
 {
     struct _proc_jobctl msg;
 
     if (getpid() == ROOTTASK_PID)
-        return;
+        return 0;
     memset(&msg, 0, sizeof msg);
     msg.type = _PROC_JOBCTL;
     msg.subtype = _PROC_JOBCTL_STATE;
     msg.arg = event;
     msg.arg2 = arg2;
-    (void) msg_sendnc(ROOTTASK_COID, &msg, sizeof msg, 0, 0);
+    return msg_sendnc(ROOTTASK_COID, &msg, sizeof msg, 0, 0);
 }
 
 /* Send signo to this process through roottask, as a kill of another process
@@ -229,13 +229,28 @@ static int post_via_roottask(int signo)
  * waitpid(WUNTRACED) sees the stop only once it has taken effect. Runs on the
  * system thread with state.lock held, which it keeps until the process is
  * continued (see the comment on `stopped`): no other thread can be inside the
- * table when held, and those waiting for the lock are stopped waiting.
+ * table when held, and those waiting for the lock are stopped waiting. The
+ * syscall-testing fixture defines this to hold a stop between taking effect and
+ * its report; a program without it pays one test.
  */
-static void jobctl_stop_locked(int signo)
+extern void __rtmux_test_jobctl_held(int signo) __attribute__((weak));
+
+static int jobctl_stop_locked(int signo)
 {
+    /* Roottask takes note of the stop before the threads are held, under the
+     * lock an exit takes to find the groups it orphans: either that exit counts
+     * this process as stopped and continues its group, or the stop comes after
+     * it, into an orphaned group, where roottask refuses a terminal stop
+     * (ECANCELED). Any other failure lets the stop go ahead, as before.
+     */
+    if (jobctl_report(_JOBCTL_STOPPING, signo) == -1 && errno == ECANCELED)
+        return 0;
     state.stopped = 1;
     (void) thread_ctl_r(RTMUX_TCTL_THREADS_HOLD, NULL);
-    jobctl_report(_JOBCTL_STOPPED, signo);
+    if (__rtmux_test_jobctl_held)
+        __rtmux_test_jobctl_held(signo);
+    (void) jobctl_report(_JOBCTL_STOPPED, signo);
+    return 1;
 }
 
 /* Continue a stopped process and release state.lock, which the stop kept.
@@ -244,7 +259,7 @@ static void jobctl_stop_locked(int signo)
  */
 static void jobctl_cont_locked(void)
 {
-    jobctl_report(_JOBCTL_CONTINUED, SIGCONT);
+    (void) jobctl_report(_JOBCTL_CONTINUED, SIGCONT);
     (void) thread_ctl_r(RTMUX_TCTL_THREADS_CONT, NULL);
     state.stopped = 0;
     pthread_mutex_unlock(&state.lock);
@@ -598,8 +613,7 @@ static int take_stop_req_locked(void)
     if (!sig)
         return 0;
     state.stop_req = 0;
-    jobctl_stop_locked(sig);
-    return 1;
+    return jobctl_stop_locked(sig);
 }
 
 /* The system thread calls this before every receive on the system channel. */
@@ -946,7 +960,8 @@ void __libc_signal_notification_recv(int signo, pid_t sender)
     } else if (signo == SIGSTOP) {
         /* SIGSTOP acts whatever the mask and dispositions say. */
         pthread_mutex_lock(&state.lock);
-        jobctl_stop_locked(signo);
+        if (!jobctl_stop_locked(signo))
+            pthread_mutex_unlock(&state.lock);
         return;
     }
 

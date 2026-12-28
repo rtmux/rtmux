@@ -898,7 +898,8 @@ static void jc_sems_drop(void)
 
 /* Stop and continue a process that has no terminal: waitpid reports both once,
  * the stopped process runs nothing, and SIGSTOP/SIGCONT act whatever the mask
- * and dispositions say.
+ * and dispositions say. The child has a group of its own, which this process
+ * keeps from being orphaned: a SIGTSTP to an orphaned group is discarded.
  */
 static void test_jobctl_stop(const char *mode, const char *name, int signo)
 {
@@ -907,7 +908,7 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
     sem_t *tick = SEM_FAILED;
 
     jc_sems_create();
-    pid = jc_spawn(mode, 0);
+    pid = jc_spawn(mode, 1);
     if (pid < 0 || !kill_wait_sem("jcready", JC_IDX, JC_WAIT_MS)) {
         test_fail(name, "child did not start");
         goto out;
@@ -2730,12 +2731,6 @@ static uint64_t tl_now_ms(void)
     return test_mono_ns() / 1000000u;
 }
 
-/* Sleep without libc's nanosleep, which would register as a waiter. */
-static void tl_nap(uint64_t ns)
-{
-    (void) __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_NANOSLEEP, NULL,
-                             &ns, NULL);
-}
 
 static void *tl_hammer(void *arg)
 {
@@ -2785,7 +2780,7 @@ static void *tl_waiter(void *arg)
     for (int i = 0; i < TL_ROUNDS && !tl.stop; i++) {
         uint64_t t0;
 
-        tl_nap(20000u + (uint64_t) (i % 7) * 13000u);
+        test_nap_ns(20000u + (uint64_t) (i % 7) * 13000u);
         tl.contended += tl.in_sigaction;
         t0 = tl_now_ms();
         __atomic_store_n(&tl.start_ms, t0, __ATOMIC_RELEASE);
@@ -2861,7 +2856,7 @@ static void test_timed_wait_lock_held_kind(int kind)
     while (!tl.done) {
         uint64_t start, now;
 
-        tl_nap(50000000u);
+        test_nap_ns(50000000u);
         start = __atomic_load_n(&tl.start_ms, __ATOMIC_ACQUIRE);
         now = tl_now_ms();
         if (hung || (start != 0 && now > start + TL_LIMIT_MS)) {

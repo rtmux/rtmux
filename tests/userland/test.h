@@ -220,6 +220,10 @@ int test_jobctl_debug(unsigned arg, int arg2);
 void test_receive_within(uint64_t ns);
 /* CLOCK_MONOTONIC in ns. */
 uint64_t test_mono_ns(void);
+/* Sleep ns without libc's nanosleep, which would register as a signal waiter
+ * (and take libc's signal lock to do so).
+ */
+void test_nap_ns(uint64_t ns);
 /* One zeroed page of shared memory by name, mapped read-write: created afresh
  * (a stale one removed first) when create, else opened. NULL on failure.
  */

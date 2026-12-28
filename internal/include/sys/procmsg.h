@@ -740,8 +740,17 @@ enum {
 #define PGRP_WRITE_FAIL_COPY 2    /* its copy from the client, EFAULT */
 #define PGRP_WRITE_FAIL_DEST 3    /* its destination mapping, ENOMEM */
 
-/* _PROC_JOBCTL_STATE events (arg) */
-enum { _JOBCTL_STOPPED, _JOBCTL_CONTINUED, _JOBCTL_TTYMASK };
+/* _PROC_JOBCTL_STATE events (arg). A process about to stop reports
+ * _JOBCTL_STOPPING first, and stops only if roottask accepts it: roottask
+ * answers ECANCELED for SIGTSTP, SIGTTIN or SIGTTOU in an orphaned group (POSIX
+ * 2.4.3). It reports _JOBCTL_STOPPED once its threads are held.
+ */
+enum {
+    _JOBCTL_STOPPED,
+    _JOBCTL_CONTINUED,
+    _JOBCTL_TTYMASK,
+    _JOBCTL_STOPPING
+};
 
 /* _PROC_JOBCTL_STATE _JOBCTL_TTYMASK bits (arg2), and QUERY reply flags */
 #define _JOBCTL_HOLD_TTIN 0x01U /* SIGTTIN is blocked or ignored */

@@ -147,6 +147,15 @@ typedef struct root_process_entry {
      */
     unsigned char orphan_gone;
 
+    /* A stop it reported it was about to take (_JOBCTL_STOPPING) and has not
+     * yet continued from: proc_jobctl_orphan_exit counts it as stopped even
+     * before the stop takes effect. Read under the process lock; set under it
+     * and pgrp_mutex, which orders the stop against an exit's orphan pass, and
+     * cleared by the continue under the process lock alone (an exit that still
+     * sees it hangs up a process just continued, which is harmless).
+     */
+    unsigned char jc_stopping;
+
     /* Address-space content (the user-VA mm_map list, anon backing object,
      * rlimit accounting, temp-map scratch). These fields used to live in struct
      * mm_as (kernel-allocated address_t), where the kernel never read them —
