@@ -357,6 +357,7 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
             if (in_kernel_context() || !pcpu_array[cpu].pc_alive)
                 arch_timer_reload(qtimeptr);
             else {
+                intr_context_mark(cpu, outer.depth + 1, 0, NULL);
                 for (interrupt_t *itp = interrupt_level[0].queue; itp;
                      itp = itp->next) {
                     itp->fire_count++;
