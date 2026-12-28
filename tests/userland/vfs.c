@@ -15680,6 +15680,57 @@ static long mq_blocked_cpu_us(pthread_t tid)
                    (b.tv_nsec - a.tv_nsec) / 1000L);
 }
 
+/* A descriptor closed while another thread is blocked receiving on it stays
+ * mapped for that receive, which still takes a message sent through another
+ * descriptor of the queue: the close must not pull the queue from under it.
+ */
+static void test_mqueue_close_while_blocked(void)
+{
+    const char *name = "/rtmux-mqclose";
+    const char *label = "mq_close while another thread is blocked in mq_receive";
+    struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 16};
+    static struct mq_peer p; /* a thread left blocked must not use a stack */
+    char detail[128];
+    mqd_t wo = (mqd_t) -1;
+    bool blocked, closed, sent;
+    pthread_t t;
+
+    memset(&p, 0, sizeof p);
+    p.timed = 1;
+    (void) mq_unlink(name);
+    p.mq = mq_open(name, O_CREAT | O_RDWR, 0600, &attr);
+    if (p.mq == (mqd_t) -1) {
+        test_fail(label, strerror(errno));
+        return;
+    }
+    if ((wo = mq_open(name, O_WRONLY)) == (mqd_t) -1) {
+        test_fail(label, strerror(errno));
+        (void) mq_close(p.mq);
+        goto out;
+    }
+    if (pthread_create(&t, NULL, mq_peer_once, &p) != 0) {
+        test_fail(label, "pthread_create");
+        (void) mq_close(p.mq);
+        goto out;
+    }
+    blocked = test_thread_blocked(t, STATE_CONDVAR);
+    closed = mq_close(p.mq) == 0;
+    sent = mq_send(wo, "y", 1, 0) == 0;
+    if (!mq_reap(t)) {
+        test_fail(label, "the blocked receive was never woken");
+        goto out;
+    }
+    snprintf(detail, sizeof detail,
+             "blocked=%d closed=%d sent=%d received=%d byte=%c err=%d", blocked,
+             closed, sent, p.moved, p.got ? p.got : '-', p.err);
+    check(blocked && closed && sent && p.moved == 1 && p.got == 'y', label,
+          detail);
+out:
+    if (wo != (mqd_t) -1)
+        (void) mq_close(wo);
+    (void) mq_unlink(name);
+}
+
 /* A caller blocked on an empty (or full) queue spends 100 ms asleep. */
 static void mq_blocked_asleep(const char *label, int sender)
 {
@@ -16991,6 +17042,7 @@ void test_vfs(void)
     test_mqueue_lifecycle();
     test_mqueue_transfer();
     test_mqueue_blocking();
+    test_mqueue_close_while_blocked();
     test_mqueue_sleeps();
     test_pipe_read_write_transport();
     test_native_file_io();
