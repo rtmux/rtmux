@@ -564,12 +564,13 @@ static int sem_service_read(ioserv_context_t *ctp,
  *
  * At equal priority that would queue the waiter ahead of the poster, and a
  * running SCHED_FIFO poster must not lose its hart to a thread it wakes, so the
- * poster is answered first. A worker based at or above the pair keeps running
- * after the loan ends, as before: only a tick between the two replies could put
- * it behind the poster. A worker based below holds its hart through both
+ * poster is answered first. A worker based above the pair keeps running after
+ * the loan ends. One based at the pair or below holds its hart through both
  * replies on a SCHED_FIFO base one above the pair, which the end of the loan
- * leaves in force and no tick rotates, then restores its own scheduling. A
- * SCHED_SPORADIC worker is never raised, as a policy change would reset its
+ * leaves in force and no tick rotates, then restores its own scheduling: left
+ * at the pair's priority, a round robin worker that a tick rotates between the
+ * two replies would wait behind a SCHED_FIFO poster for as long as that spins.
+ * A SCHED_SPORADIC worker is never raised, as a policy change would reset its
  * budget; it answers the waiter first, as does a pair at priority 255.
  *
  * The order is chosen from the priorities each client sent at, so a pair at 255
@@ -587,7 +588,7 @@ static void reply_post_and_waiter(int poster,
 
     if (wpri == ppri && (policy = __sched_get(0, 0, &saved)) != -1 &&
         policy != SCHED_SPORADIC) {
-        if ((unsigned) saved.sched_priority >= ppri) {
+        if ((unsigned) saved.sched_priority > ppri) {
             msg_reply(poster, 0, NULL, 0);
             msg_reply(waiter, 0, NULL, 0);
             return;
