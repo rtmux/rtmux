@@ -182,6 +182,7 @@ void rdecl kcall_err(thread_t *thp, int err);
 int rdecl ksched_ok(thread_t *thp, int policy, const struct sched_param *param);
 void ksys_start(void);
 void sync_mutex_lock(thread_t *act, sync_t *sync, int flags);
+int sync_probe(thread_t *act, sync_t *sync);
 void rdecl thread_specret(thread_t *thp);
 
 /* Notification-based replacement for SIGCHLD — implemented in roottask */

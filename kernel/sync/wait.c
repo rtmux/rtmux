@@ -1224,7 +1224,7 @@ static inline bool sync_straddles_page(uintptr_t va)
 }
 
 /* Validate the user pointer and fault in the sync_t; returns 0 or an errno. */
-static int sync_probe(thread_t *act, sync_t *sync)
+int sync_probe(thread_t *act, sync_t *sync)
 {
     /* A misaligned amoor.w traps unrecoverably in S-mode, and the mutex paths
      * use lr.d/sc.d on whole longs, so require sync_t alignment.

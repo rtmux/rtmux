@@ -23,7 +23,7 @@ int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex)
     pthread_testcancel();
     __libc_wait_enter(&w);
     ret = sync_condvar_wait_r((sync_t *) cond, (sync_t *) mutex);
-    __ulock_debug_cond_return(mutex); /* before a tracked lock is taken */
+    __ulock_debug_cond_return(mutex, -ret); /* before a tracked lock is taken */
     __libc_wait_exit(&w);
     /* _r variant returns -errno on error, 0 on success */
     if (ret == -EINTR || ret == EOK)

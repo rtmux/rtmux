@@ -27,19 +27,24 @@ void __ulock_debug_acquire_try(const void *lock, const void *pc);
 void __ulock_debug_release(const void *lock);
 void __ulock_debug_thread_exit(void);
 
-/* After a condition wait on mutex m: a wait can return without m (an
- * inconsistent robust mutex comes back ENOTRECOVERABLE, released), and the
- * checker must not keep it held.
+/* After a condition wait on mutex m that returned err (an errno or 0): a wait
+ * can return without m (an inconsistent robust mutex comes back
+ * ENOTRECOVERABLE, released), and the checker must not keep it held. EFAULT can
+ * mean m was unmapped during the wait, so m is not read; it can also mean the
+ * condvar was invalid and m is still held, which reading m cannot tell apart
+ * without faulting. Both are uses of an invalid object, and the checker drops m
+ * in either case.
  */
-#define __ulock_debug_cond_return(m)                                   \
+#define __ulock_debug_cond_return(m, err)                              \
     do {                                                               \
-        if (((m)->owner & ~RTMUX_SYNC_WAITING) != LIBC_TLS()->__owner) \
+        if ((err) == EFAULT ||                                         \
+            ((m)->owner & ~RTMUX_SYNC_WAITING) != LIBC_TLS()->__owner) \
             __ulock_debug_release(m);                                  \
     } while (0)
 
 #else
 
-#define __ulock_debug_cond_return(m) ((void) 0)
+#define __ulock_debug_cond_return(m, err) ((void) 0)
 #define __ulock_debug_acquire(lock, pc) ((void) 0)
 #define __ulock_debug_acquire_try(lock, pc) ((void) 0)
 #define __ulock_debug_release(lock) ((void) 0)
