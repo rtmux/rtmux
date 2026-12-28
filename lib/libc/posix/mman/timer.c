@@ -22,8 +22,8 @@ static bool itimerspec_valid(const struct itimerspec *spec)
 static void itimerspec_to_itimer(const struct itimerspec *src,
                                  struct _itimer *dst)
 {
-    dst->nsec = timespec2nsec(&src->it_value);
-    dst->interval_nsec = timespec2nsec(&src->it_interval);
+    dst->nsec = __rtmux_timespec2nsec(&src->it_value);
+    dst->interval_nsec = __rtmux_timespec2nsec(&src->it_interval);
 }
 
 static void itimer_to_itimerspec(const struct _itimer *src,

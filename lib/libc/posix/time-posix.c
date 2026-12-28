@@ -31,11 +31,16 @@ int clock_settime(clockid_t clock_id, const struct timespec *tp)
 {
     uint64_t nsec;
 
-    if (!tp || tp->tv_nsec < 0 || tp->tv_nsec >= 1000000000L) {
+    /* A time the clock cannot hold is out of its range (EINVAL), not one to
+     * saturate or wrap: before the epoch, or past what signed 64-bit
+     * nanoseconds hold.
+     */
+    if (!tp || !TIMESPEC_VALID(tp) || tp->tv_sec < 0 ||
+        !__rtmux_timespec_fits_nsec(tp)) {
         errno = EINVAL;
         return -1;
     }
-    nsec = timespec2nsec(tp);
+    nsec = __rtmux_timespec2nsec(tp);
     return __clock_time(clock_id, &nsec, NULL);
 }
 

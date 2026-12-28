@@ -5942,7 +5942,8 @@ The rows below are the segments gated so far:
   is not in these rows, nor is a slot's run of leading CLOCK_SOFTTIME entries,
   which the recompute still walks. Both gated rows fell from 9300 to 9299
   when `sem_timedwait` came to read the arm's result through
-  `__libc_timeout_arm`;
+  `__libc_timeout_arm`, and rose to 9307 when it came to saturate its deadline
+  (a negative check and two bound compares) rather than wrap a far one;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -6387,9 +6388,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9299
-p99-count: 9299
-budget-count: 9299
+max-count: 9307
+p99-count: 9307
+budget-count: 9307
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6406,9 +6407,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9299
-p99-count: 9299
-budget-count: 9299
+max-count: 9307
+p99-count: 9307
+budget-count: 9307
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
