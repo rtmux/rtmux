@@ -11,6 +11,10 @@
 
 #define _RTMUX_NO_SYSCALL_PROTOS
 #include <core/globals.h>
+#include <page-refresh.h>
+#ifdef CONFIG_DEBUG_INJECT
+#include <private/inject.h>
+#endif
 
 /* ksys_dbgprint — kcall handler for __KSYS_DBGPRINT (slot 3).
  *
@@ -65,7 +69,18 @@ int kdecl ksys_dbgprint(thread_t *act, struct kcall_args_dbgprint *kap)
          */
         if (xfer_memcpy(buf, str, chunk) != 0)
             break;
+        /* Answer flushes before restoring IRQs after each UART write. */
+        unsigned long flags = interrupt_save();
+
         cpu_console_write(buf, chunk);
+#ifdef CONFIG_DEBUG_INJECT
+        unsigned done = inject_tlb_done_now();
+#endif
+        cpu_tlb_flush_poll();
+#ifdef CONFIG_DEBUG_INJECT
+        inject_dbgprint_polled(done);
+#endif
+        interrupt_restore(flags);
         str += chunk;
         len -= chunk;
     }

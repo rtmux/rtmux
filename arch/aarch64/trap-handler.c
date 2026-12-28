@@ -326,16 +326,20 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
         if (cmds & IPI_DEBUG_SPIN) {
             uint32_t ms = pcpu_array[cpu].pc_inject_spin_ms;
             uint64_t end =
-                r_time() + (uint64_t) ms * (qtimeptr->cycles_per_sec / 1000);
+                r_time() + ms_to_cycles_min(ms, qtimeptr->cycles_per_sec);
 
             inject_spin_begin();
             inject_spin_stalls(true);
+            atomic_store_explicit(&inject_spin_began[cpu], r_time(),
+                                  memory_order_release);
             if (pcpu_array[cpu].pc_inject_hold_console) {
                 kprintf_inject_hold(ms);
             } else {
                 while (ms == UINT32_MAX || r_time() < end)
                     ;
             }
+            atomic_store_explicit(&inject_spin_ended[cpu], r_time(),
+                                  memory_order_release);
             inject_spin_stalls(false);
             inject_spin_end();
         }
