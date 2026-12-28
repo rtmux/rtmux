@@ -338,33 +338,23 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
     if (get_cpunum() == boot_cpunum) {
         uint64_t now = arch_timer_now_ns(qtp);
         timer_next_deadline(&next);
-
-        /* Trim the next interrupt down to an upcoming deadline, but only when
-         * it is still in the future. Do NOT special-case an overdue deadline
-         * with a near-zero delta to "fire immediately": clock_handler() rearms
-         * the timer at its top, before the in_kernel_context() bailout, so when
-         * the boot CPU is mid-kernel-call (timer_expiry deferred) a ~1-cycle
-         * delta re-fires before the interrupted call can advance — a livelock.
-         * An overdue timer instead falls back to nsec_inc and fires at the next
-         * tick that finds the CPU outside the kernel (<= one period late). The
-         * trim-down path is self-limiting: as `now` reaches `next` it stops
-         * trimming and reverts to nsec_inc.
+        /* Trim to a deadline only while it is in the future. Do NOT arm a
+         * near-zero delta for an overdue one: clock_handler() rearms before
+         * its in_kernel_context() bailout, so mid-kernel-call it would re-fire
+         * before the call advances (a livelock). An overdue deadline met
+         * inside a kernel call is instead expired at the call's exit
+         * (clock_catch_up). Met outside one (an IPI_CLOCK_LOAD taken in user
+         * mode, which also clears a pending tick), it gets the bounded short
+         * delta the idle path uses, not a whole tick.
          */
         if (next != ~(uint64_t) 0 && next > now && next - now < delta_ns)
             delta_ns = next - now;
-
-        /* An overdue deadline met inside a kernel call (a tick or an
-         * IPI_CLOCK_LOAD taken there) is expired at the call's exit
-         * (clock_catch_up), not a tick later.
-         */
         if (next != ~(uint64_t) 0 && next <= now && in_kernel_context() &&
             qtp->timer_scale == -9)
             atomic_store_explicit(&clock_boot_missed, 1, memory_order_release);
-
-        /* A backlog from the fire cap: come back in TIMER_BACKLOG_DELTA_NS to
-         * drain the rest, rather than waiting a full tick. Bounded, so no
-         * re-entry livelock if this fires mid-kernel-call.
-         */
+        else if (next != ~(uint64_t) 0 && next <= now && qtp->timer_scale == -9 &&
+                 delta_ns > TIMER_BACKLOG_DELTA_NS)
+            delta_ns = TIMER_BACKLOG_DELTA_NS;
         if (timer_backlog && delta_ns > TIMER_BACKLOG_DELTA_NS)
             delta_ns = TIMER_BACKLOG_DELTA_NS;
     }
@@ -489,10 +479,10 @@ void cpu_idle(unsigned cpu)
                     pcpu_array[cpu].pc_idle_thp->state = STATE_READY;
                 pcpu_array[cpu].pc_active_prp = pre->process;
                 pre->runcpu = cpu;
-                if (!kopt.disable_timer)
-                    arch_timer_reload(qtimeptr);
                 in_kcall_inc();
                 in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+                if (!kopt.disable_timer)
+                    arch_timer_reload(qtimeptr);
                 kernel_exit();
                 /* not reached — kernel_exit decrements in_kcall. */
             }
@@ -524,11 +514,10 @@ void cpu_idle(unsigned cpu)
                 pcpu_array[cpu].pc_idle_thp->state = STATE_READY;
             pcpu_array[cpu].pc_active_prp = thp->process;
 
-            if (!kopt.disable_timer)
-                arch_timer_reload(qtimeptr);
-
             in_kcall_inc();
             in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+            if (!kopt.disable_timer)
+                arch_timer_reload(qtimeptr);
             kernel_exit();
 
             /* kernel_exit never returns — the thread resumes from its saved
@@ -701,10 +690,10 @@ void cpu_idle(unsigned cpu)
                     if (pcpu_array[cpu].pc_idle_thp)
                         pcpu_array[cpu].pc_idle_thp->state = STATE_READY;
                     pcpu_array[cpu].pc_active_prp = late->process;
-                    if (!kopt.disable_timer)
-                        arch_timer_reload(qtimeptr);
                     in_kcall_inc();
                     in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+                    if (!kopt.disable_timer)
+                        arch_timer_reload(qtimeptr);
                     kernel_exit(); /* not reached */
                 }
             }
