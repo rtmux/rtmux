@@ -2313,6 +2313,96 @@ static void cv_timeout_release(struct sync_case *c)
         (void) pthread_mutex_destroy(&t->mutex);
 }
 
+/* A condvar wait whose mutex is unmapped while it sleeps: the wake must fail
+ * the wait with EFAULT, not fault the kernel re-locking the mutex.
+ */
+static struct {
+    pthread_cond_t cond;
+    pthread_mutex_t *mutex;
+    _Atomic int done;
+    int ret;
+} cv_unmapped;
+
+static void *cv_unmapped_waiter(void *arg)
+{
+    (void) arg;
+    if (pthread_mutex_lock(cv_unmapped.mutex) != EOK) {
+        cv_unmapped.ret = -1; /* reported as ret=-1: the lock failed */
+    } else {
+        cv_unmapped.ret =
+            pthread_cond_wait(&cv_unmapped.cond, cv_unmapped.mutex);
+    }
+    atomic_store_explicit(&cv_unmapped.done, 1, memory_order_release);
+    return NULL;
+}
+
+/* With the mutex still mapped, wake the waiter (it may not be waiting yet) and
+ * reap it; true when it was reaped, and the page and condvar can go.
+ */
+static bool cv_unmapped_reap(pthread_t t)
+{
+    for (int i = 0; i < 200; i++) {
+        (void) pthread_cond_signal(&cv_unmapped.cond);
+        if (test_wait_flag(&cv_unmapped.done, 1, 10)) {
+            (void) pthread_join(t, NULL);
+            return true;
+        }
+    }
+    (void) pthread_detach(t);
+    return false;
+}
+
+static void test_condvar_wait_mutex_unmapped(void)
+{
+    const char *label = "condvar wait fails EFAULT when its mutex is unmapped";
+    size_t len = (size_t) sysconf(_SC_PAGESIZE);
+    char detail[96];
+    pthread_t t;
+    void *page;
+
+    page = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1,
+                0);
+    if (page == MAP_FAILED) {
+        test_fail(label, strerror(errno));
+        return;
+    }
+    memset(&cv_unmapped, 0, sizeof cv_unmapped);
+    cv_unmapped.mutex = page;
+    if (pthread_mutex_init(cv_unmapped.mutex, NULL) != EOK ||
+        pthread_cond_init(&cv_unmapped.cond, NULL) != EOK ||
+        pthread_create(&t, NULL, cv_unmapped_waiter, NULL) != EOK) {
+        test_fail(label, "setup failed");
+        (void) munmap(page, len);
+        return;
+    }
+    if (!test_thread_blocked(t, STATE_CONDVAR)) {
+        test_fail(label, "the waiter never blocked on the condvar");
+        goto reap; /* the mutex is still mapped */
+    }
+    if (munmap(page, len) != 0) {
+        test_fail(label, strerror(errno));
+        goto reap;
+    }
+    (void) pthread_cond_signal(&cv_unmapped.cond);
+    if (!test_wait_flag(&cv_unmapped.done, 1, 2000)) {
+        /* Nothing safe is left to do for a waiter on an unmapped mutex. */
+        test_fail(label, "the waiter was not woken within 2 s");
+        (void) pthread_detach(t);
+        return;
+    }
+    (void) pthread_join(t, NULL);
+    snprintf(detail, sizeof detail, "ret=%d (%s)", cv_unmapped.ret,
+             cv_unmapped.ret > 0 ? strerror(cv_unmapped.ret) : "-");
+    check(cv_unmapped.ret == EFAULT, label, detail);
+    (void) pthread_cond_destroy(&cv_unmapped.cond);
+    return;
+reap:
+    if (cv_unmapped_reap(t)) {
+        (void) pthread_cond_destroy(&cv_unmapped.cond);
+        (void) munmap(page, len);
+    }
+}
+
 static void test_condvar_timeout_removes_waiter(void)
 {
     struct cv_timeout_case *t = calloc(1, sizeof *t);
@@ -6329,6 +6419,7 @@ void test_sync(void)
     test_condvar_wait_loan_drop_with_ready_thread();
     test_condvar_wait_errorcheck_type_preserved();
     test_condvar_timeout_removes_waiter();
+    test_condvar_wait_mutex_unmapped();
     test_sync_waiter_bound();
     test_mutex_owner_death();
 

@@ -47,7 +47,7 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
 
     ret = __rtmux_pthread_ret(
         sync_condvar_wait_r((sync_t *) cond, (sync_t *) mutex));
-    __ulock_debug_cond_return(mutex); /* before a tracked lock is taken */
+    __ulock_debug_cond_return(mutex, ret); /* before a tracked lock is taken */
     __libc_wait_exit(&w);
 
     if (ret == EINTR)

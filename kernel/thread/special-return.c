@@ -31,6 +31,63 @@ static int detach_settled(thread_t *thp)
     return thp == get_active_thread(get_cpunum());
 }
 
+/* Take a condvar wait's mutex again on the way back to user mode. Kept out of
+ * specialret: inline, its registers made every pass of specialret, on the IPC
+ * and thread paths that never get here, save and restore one more.
+ */
+static __attribute__((noinline)) void specret_acquire_mutex(thread_t *thp)
+{
+    /* Saved: sync_mutex_lock() overwrites it, and a condvar timeout must
+     * survive.
+     */
+    int status = (int) KSTATUS(thp);
+    sync_t *mutex = thp->args.mu.mutex;
+    unsigned long want = SYNC_OWNER(thp);
+    bool faulted = false;
+
+    CRASHCHECK(!mutex);
+
+    /* The mutex is user memory, and another thread may have unmapped it while
+     * the condvar wait slept: probe it as every sync call does, and fail the
+     * wait with EFAULT rather than fault here. On a pass after the lock
+     * blocked, an unlock may already have handed thp the mutex; that ownership
+     * cannot be undone through a mapping that is gone, and stays with thp.
+     */
+    if (sync_probe(thp, mutex) != EOK) {
+        kcall_err(thp, EFAULT);
+        faulted = true;
+    } else if ((mutex->owner & RTMUX_SYNC_OWNER_MASK) != want) {
+        sync_mutex_lock(thp, mutex, 0);
+
+        /* Blocked: thp may already own the mutex and be running on another
+         * hart, whose specialret pass restores the depth and the status. Touch
+         * nothing more.
+         */
+        if (thp != get_active_thread(get_cpunum()))
+            return;
+
+        /* Unmapped since the probe above: the lock's own probe failed it, and
+         * the mutex is not to be read again.
+         */
+        faulted = (int) KSTATUS(thp) == -EFAULT;
+    }
+
+    /* Restore the depth (incr, normally zero, is the condvar wait's saved
+     * depth) only when we own the mutex: a failed lock (KSTATUS set) must not
+     * leave a depth on a mutex held by someone else. Clear the flag either way,
+     * or a lasting error would retry here for ever.
+     */
+    if (!faulted && (mutex->owner & RTMUX_SYNC_OWNER_MASK) == want)
+        mutex->count += thp->args.mu.incr;
+    atomic_clr((volatile unsigned *) &thp->flags, RTMUX_FLG_THR_ACQUIRE_MUTEX);
+
+    /* A timeout overrides a successful lock only: after a failed one the caller
+     * holds no mutex, and ETIMEDOUT would say otherwise.
+     */
+    if (!faulted && status == -ETIMEDOUT && (int) KSTATUS(thp) == EOK)
+        SETKSTATUS(thp, status);
+}
+
 /* Run thp's RTMUX_FLG_THR_SPECRET_MASK work, one bit at a time, with user
  * memory reachable. A pass may fault or be preempted, so the loop rechecks the
  * active thread and the per-CPU pc_in_specret after each; a fault clears the
@@ -187,46 +244,9 @@ void specialret_attr specialret(thread_t *thp)
             thread_specret(thp);
             break;
 
-        case RTMUX_FLG_THR_ACQUIRE_MUTEX: {
-            /* Saved: sync_mutex_lock() overwrites it, and a condvar timeout
-             * must survive.
-             */
-            int status = (int) KSTATUS(thp);
-            sync_t *mutex = thp->args.mu.mutex;
-            unsigned long want = SYNC_OWNER(thp);
-
-            CRASHCHECK(!mutex);
-
-            if ((mutex->owner & RTMUX_SYNC_OWNER_MASK) != want) {
-                sync_mutex_lock(thp, mutex, 0);
-
-                /* Blocked: thp may already own the mutex and be running on
-                 * another hart, whose specialret pass restores the depth and
-                 * the status. Touch nothing more.
-                 */
-                if (thp != get_active_thread(get_cpunum()))
-                    break;
-            }
-
-            /* Restore the depth (incr, normally zero, is the condvar wait's
-             * saved depth) only when we own the mutex: a failed lock (KSTATUS
-             * set) must not leave a depth on a mutex held by someone else.
-             * Clear the flag either way, or a lasting error would retry here
-             * for ever.
-             */
-            if ((mutex->owner & RTMUX_SYNC_OWNER_MASK) == want)
-                mutex->count += thp->args.mu.incr;
-            atomic_clr((volatile unsigned *) &thp->flags,
-                       RTMUX_FLG_THR_ACQUIRE_MUTEX);
-
-            /* A timeout overrides a successful lock only: after a failed one
-             * the caller holds no mutex, and ETIMEDOUT would say otherwise.
-             */
-            if (status == -ETIMEDOUT && (int) KSTATUS(thp) == EOK)
-                SETKSTATUS(thp, status);
-
+        case RTMUX_FLG_THR_ACQUIRE_MUTEX:
+            specret_acquire_mutex(thp);
             break;
-        }
 
         case RTMUX_FLG_THR_CANCELSELF:
             if ((settled = detach_settled(thp)) < 0)
