@@ -280,19 +280,19 @@ extern void __rtmux_test_poll_ready(struct pollfd *fds, nfds_t nfds)
  * timeout_ms == -1 blocks indefinitely. With no waitable descriptor (nfds 0 or
  * all negative) it degenerates to a pure timed/indefinite wait.
  *
- * A caught signal reaches the wait one of two ways. A pselect or ppoll wait
- * (intr 0) gets a pulse on coid from the signal's delivery (pselect_coid). A
- * plain poll (intr 1) registers as an interruptible waiter for each receive, as
- * every blocking libc call does, and the delivery breaks the receive with
- * EINTR. poll is never restarted, so it registers with __libc_wait_enter_any: a
- * handler with SA_RESTART ends it too, as it ends pselect and ppoll.
+ * A caught signal reaches the wait one of two ways. A pselect or ppoll wait (w
+ * NULL) gets a pulse on coid from the signal's delivery (pselect_coid). A plain
+ * poll passes the deferred waiter it registered (see poll): a delivery during a
+ * receive breaks it with EINTR, and one while the wait arms or collects, whose
+ * sends must not be broken, makes the next receive fail with EINTR before it
+ * blocks; poll reports one found as the wait ran out.
  */
 static int poll_wait_channel(struct pollfd *fds,
                              nfds_t nfds,
                              int timeout_ms,
                              int chid,
                              int coid,
-                             int intr)
+                             libc_waiter_t *w)
 {
     struct poll_set set = {.fds = fds, .nfds = nfds};
     struct timespec deadline;
@@ -311,7 +311,6 @@ static int poll_wait_channel(struct pollfd *fds,
     pthread_cleanup_push(poll_disarm, &set);
     for (;;) {
         struct _notification pulse;
-        libc_waiter_t w;
         int rc;
 
         pthread_testcancel(); /* a retry below may not reach the receive */
@@ -339,14 +338,22 @@ static int poll_wait_channel(struct pollfd *fds,
                 scanned = 1;
                 break;
             }
+
+            /* A racer that keeps taking the readiness must not hold off a
+             * signal caught meanwhile.
+             */
+            if (w && __libc_wait_caught(w)) {
+                scanned = 1; /* disarmed by the collect; EINTR below */
+                break;
+            }
             continue;
         }
         if (timeout_ms >= 0 && poll_deadline_passed(&deadline))
             break;
 
-        /* Register before arming (see signal-state.h). */
-        if (intr)
-            __libc_wait_enter_any(&w);
+        /* Before arming the timeout (see signal-state.h). */
+        if (w && __libc_wait_block(w))
+            break; /* EINTR below, unless the scan finds one ready */
         if (timeout_ms >= 0) {
             int trc = __libc_timeout_arm(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE,
                                          (uint64_t) timespec2nsec(&deadline));
@@ -356,16 +363,16 @@ static int poll_wait_channel(struct pollfd *fds,
                  * masking it as a spurious timeout.
                  */
                 (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
-                if (intr)
-                    __libc_wait_exit(&w);
+                if (w)
+                    __libc_wait_defer(w);
                 err = trc;
                 ready = -1;
                 break;
             }
         }
         rc = msg_receive(chid, &pulse, sizeof pulse, NULL);
-        if (intr)
-            __libc_wait_exit(&w);
+        if (w)
+            __libc_wait_defer(w);
         (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
 
         if (rc == -1) {
@@ -430,7 +437,10 @@ static int poll_chan_create(struct poll_chan *ch)
     return 0;
 }
 
-static int poll_block(struct pollfd *fds, nfds_t nfds, int timeout_ms)
+static int poll_block(struct pollfd *fds,
+                      nfds_t nfds,
+                      int timeout_ms,
+                      libc_waiter_t *w)
 {
     struct poll_chan ch;
     int ready;
@@ -438,45 +448,65 @@ static int poll_block(struct pollfd *fds, nfds_t nfds, int timeout_ms)
     if (poll_chan_create(&ch) == -1)
         return -1;
     pthread_cleanup_push(poll_chan_release, &ch);
-    ready = poll_wait_channel(fds, nfds, timeout_ms, ch.chid, ch.coid, 1);
+    ready = poll_wait_channel(fds, nfds, timeout_ms, ch.chid, ch.coid, w);
     pthread_cleanup_pop(1);
     return ready;
 }
 
+/* No descriptor to watch and a finite timeout: a plain sleep, which any caught
+ * signal ends as it ends a wait on descriptors. It registers as any sleep does,
+ * so poll does not.
+ */
+static int poll_sleep(struct pollfd *fds, nfds_t nfds, int timeout_ms)
+{
+    int rc;
+
+    (void) poll_scan(fds, nfds); /* clears every revents */
+    rc = __libc_sleep(CLOCK_MONOTONIC, 0, (uint64_t) timeout_ms * 1000000U,
+                      NULL);
+    if (rc != EOK) {
+        errno = rc;
+        return -1;
+    }
+    return 0;
+}
+
+/* A call that may wait on descriptors (or, with none and no timeout, on a
+ * signal alone: poll_block's degenerate wait) registers as a deferred waiter
+ * before its first scan, so a signal caught from then on ends it with EINTR
+ * unless a descriptor is ready: one caught in a receive breaks it, and one
+ * caught as it scans, arms or collects, or as the wait runs out, is found at
+ * the next receive or at its end. poll is never restarted, so the registration
+ * is one any caught signal ends: a handler with SA_RESTART ends it too, as it
+ * ends pselect and ppoll. A cancelled call leaves the registration to
+ * pthread_exit's purge.
+ */
 int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
 {
+    libc_waiter_t w;
     int ready, waitable = 0;
     nfds_t i;
 
     if (timeout_ms < 0) /* POSIX: any negative timeout waits forever */
         timeout_ms = -1;
-
-    ready = poll_scan(fds, nfds);
-    if (ready)
-        return ready;
     if (timeout_ms == 0)
-        return 0;
+        return poll_scan(fds, nfds);
 
     for (i = 0; i < nfds; i++)
         if (fds[i].fd >= 0)
             waitable++;
+    if (waitable == 0 && timeout_ms > 0)
+        return poll_sleep(fds, nfds, timeout_ms);
 
-    /* No descriptor to watch: a finite timeout is a plain sleep, which any
-     * caught signal ends as it ends a wait on descriptors; an infinite one
-     * blocks until a signal (handled by poll_block's degenerate wait).
-     */
-    if (waitable == 0 && timeout_ms >= 0) {
-        int rc = __libc_sleep(CLOCK_MONOTONIC, 0,
-                              (uint64_t) timeout_ms * 1000000U, NULL);
-
-        if (rc != EOK) {
-            errno = rc;
-            return -1;
-        }
-        return 0;
+    __libc_wait_enter_deferred(&w);
+    ready = poll_scan(fds, nfds);
+    if (!ready)
+        ready = poll_block(fds, nfds, timeout_ms, &w);
+    if (__libc_wait_exit_hit(&w) && ready == 0) {
+        errno = EINTR;
+        ready = -1;
     }
-
-    return poll_block(fds, nfds, timeout_ms);
+    return ready;
 }
 
 /* A pselect wait: its channel and the signal mask it replaced. */
@@ -538,7 +568,7 @@ int __poll_pselect(struct pollfd *fds,
         ready = poll_scan(fds, nfds);
         if (ready == 0 && timeout_ms != 0)
             ready = poll_wait_channel(fds, nfds, timeout_ms, ps.ch.chid,
-                                      ps.ch.coid, 0);
+                                      ps.ch.coid, NULL);
         if (ready < 0 || !more)
             break;
         if ((rc = more(fds, nfds, ready, arg, &timeout_ms)) <= 0) {

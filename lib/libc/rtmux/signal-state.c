@@ -30,7 +30,9 @@
  * process-wide, so a blocked signal never reaches deliver_one and interrupts
  * nobody; it does so when unblocked. Only threads already inside a wrapper when
  * the signal is delivered are eligible: a handler installed while a call is
- * already blocked does not interrupt it.
+ * already blocked does not interrupt it. poll registers for its whole wait,
+ * deferred between its receives: a delivery that finds no other waiter then
+ * only marks it, and the next receive fails with EINTR before it blocks.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -307,7 +309,7 @@ static void intr_rearm(void)
  * interrupt its call is installed: one that catches at all for a call any
  * caught signal ends (any), else one without SA_RESTART.
  */
-static void wait_register(libc_waiter_t *w, int any)
+static void wait_register(libc_waiter_t *w, int any, int deferred)
 {
     w->tid = 0;
     if (!__atomic_load_n(any ? &state.catch_armed : &state.intr_armed,
@@ -316,6 +318,7 @@ static void wait_register(libc_waiter_t *w, int any)
 
     w->hit = 0;
     w->any = any;
+    w->deferred = deferred;
     w->tid = (int) pthread_self();
     pthread_mutex_lock(&state.lock);
     w->seq = ++state.wait_seq;
@@ -328,23 +331,82 @@ static void wait_register(libc_waiter_t *w, int any)
 /* Register the calling thread as interruptibly blocked (see signal-state.h). */
 void __libc_wait_enter(libc_waiter_t *w)
 {
-    wait_register(w, 0);
+    wait_register(w, 0, 0);
 }
 
 /* The same, for a call that any caught signal ends, SA_RESTART or not. */
 void __libc_wait_enter_any(libc_waiter_t *w)
 {
-    wait_register(w, 1);
+    wait_register(w, 1, 0);
 }
 
-/* Unregister; after this returns no delivery will touch w. */
-void __libc_wait_exit(libc_waiter_t *w)
+/* The same, deferred, for a call that blocks more than once (see
+ * signal-state.h).
+ */
+void __libc_wait_enter_deferred(libc_waiter_t *w)
 {
-    libc_waiter_t **pp;
+    wait_register(w, 1, 1);
+}
+
+/* Leave the deferred state to block: nonzero if a delivery chose w meanwhile. A
+ * waiter that found no handler to register for does so now, so a handler
+ * installed since the call began can interrupt this block, as it could a call
+ * that registers for each block.
+ */
+int __libc_wait_block(libc_waiter_t *w)
+{
+    int caught;
+
+    if (!w->tid) {
+        wait_register(w, 1, 0);
+        return 0;
+    }
+    pthread_mutex_lock(&state.lock);
+    caught = w->hit;
+    if (!caught)
+        w->deferred = 0;
+    pthread_mutex_unlock(&state.lock);
+    return caught;
+}
+
+/* Whether a delivery chose deferred w: for a call that goes on without
+ * blocking.
+ */
+int __libc_wait_caught(libc_waiter_t *w)
+{
+    int caught;
+
+    if (!w->tid)
+        return 0;
+    pthread_mutex_lock(&state.lock);
+    caught = w->hit;
+    pthread_mutex_unlock(&state.lock);
+    return caught;
+}
+
+/* Back to the deferred state once the block returned. A delivery that chose w
+ * while it blocked leaves it caught (hit): one that has not interrupted it yet,
+ * or one whose interrupt a wake-up that came first made void (the block then
+ * returned without EINTR).
+ */
+void __libc_wait_defer(libc_waiter_t *w)
+{
     int saved_errno;
 
     if (!w->tid)
         return;
+    saved_errno = errno; /* the block's errno must survive */
+    pthread_mutex_lock(&state.lock);
+    w->deferred = 1;
+    pthread_mutex_unlock(&state.lock);
+    errno = saved_errno;
+}
+
+/* Unregister a registered w, returning whether a delivery chose it. */
+static int wait_unregister(libc_waiter_t *w)
+{
+    libc_waiter_t **pp;
+    int saved_errno, hit;
 
     saved_errno = errno; /* the wrapped call's errno must survive */
 
@@ -356,9 +418,26 @@ void __libc_wait_exit(libc_waiter_t *w)
             break;
         }
     }
+    hit = w->hit;
     pthread_mutex_unlock(&state.lock);
     w->tid = 0;
     errno = saved_errno;
+    return hit;
+}
+
+/* Unregister; after this returns no delivery will touch w. */
+void __libc_wait_exit(libc_waiter_t *w)
+{
+    if (w->tid)
+        (void) wait_unregister(w);
+}
+
+/* The same, for a deferred waiter: nonzero if a delivery chose it (only a
+ * deferred waiter can be left so).
+ */
+int __libc_wait_exit_hit(libc_waiter_t *w)
+{
+    return w->tid ? wait_unregister(w) : 0;
 }
 
 /* Drop every registration of a thread that is exiting or was cancelled. tid
@@ -407,14 +486,16 @@ static void signal_nap(uint64_t ns)
 
 /* After a handler ran: break the lowest-tid registered waiter out of its
  * blocked call with EINTR, among those registered with __libc_wait_enter_any
- * only when the handler has SA_RESTART (restart). One waiter per signal. Caller
- * holds state.lock; it is dropped only for the retry pauses and is held on
- * return.
+ * only when the handler has SA_RESTART (restart), and a deferred one only when
+ * no other is eligible. One waiter per signal. Caller holds state.lock; it is
+ * dropped only for the retry pauses and is held on return.
  *
  * The kernel call is made with state.lock held and only while the waiter is
- * still registered. A waiter unregisters under the same lock, so the interrupt
- * can never land after it left the wrapped call and blocked somewhere that does
- * not expect EINTR. thread_ctl never blocks, so holding the lock is bounded.
+ * still registered and not deferred. A waiter unregisters, and defers, under
+ * the same lock, so the interrupt can never land after it left the wrapped call
+ * (or its block) and blocked somewhere that does not expect EINTR. A deferred
+ * waiter is marked caught instead, and fails at its next block. thread_ctl
+ * never blocks, so holding the lock is bounded.
  */
 static void interrupt_one_waiter(int restart)
 {
@@ -422,12 +503,21 @@ static void interrupt_one_waiter(int restart)
     unsigned seq;
     int tid, i;
 
-    for (p = state.waiters; p; p = p->next)
-        if (!p->hit && (p->any || !restart) && (!w || p->tid < w->tid))
+    /* A call blocked now goes before a deferred one, which is between its
+     * blocks and might finish without blocking again.
+     */
+    for (p = state.waiters; p; p = p->next) {
+        if (p->hit || !(p->any || !restart))
+            continue;
+        if (!w || (w->deferred && !p->deferred) ||
+            (w->deferred == p->deferred && p->tid < w->tid))
             w = p;
+    }
     if (!w)
         return;
     w->hit = 1;
+    if (w->deferred)
+        return;
     tid = w->tid;
     seq = w->seq;
 
@@ -443,6 +533,8 @@ static void interrupt_one_waiter(int restart)
         pthread_mutex_lock(&state.lock);
         if (!waiter_present(w, seq))
             return; /* the call ended on its own */
+        if (w->deferred)
+            return; /* its block ended: it fails at the next one */
     }
     /* Gave up: let a later signal choose this waiter again. */
     w->hit = 0;

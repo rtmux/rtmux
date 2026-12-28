@@ -107,11 +107,35 @@ typedef struct libc_waiter {
     unsigned seq; /* identity across a re-registration at the same address */
     int hit;      /* chosen by a delivery; do not choose it again */
     int any;      /* SA_RESTART does not spare it */
+    int deferred; /* between blocks: a delivery records, does not interrupt */
 } libc_waiter_t;
 
 void __libc_wait_enter(libc_waiter_t *w) __hidden;
 void __libc_wait_enter_any(libc_waiter_t *w) __hidden;
 void __libc_wait_exit(libc_waiter_t *w) __hidden;
+
+/* A call that blocks more than once, with work between the blocks that must not
+ * take an interrupt (poll: its arm and collect are sends to the servers),
+ * registers once for the whole call with __libc_wait_enter_deferred, as
+ * __libc_wait_enter_any but deferred. A delivery that chooses a deferred waiter
+ * (one only when no blocked waiter is eligible) only marks it hit. Before each
+ * block the call takes __libc_wait_block: nonzero means a signal was caught
+ * since the call began, and the call fails with EINTR; otherwise the waiter is
+ * interruptible until __libc_wait_defer, which the call takes once the block
+ * returns. Like registering, both take the signal-state lock: a kernel timeout
+ * for the block is armed after __libc_wait_block and disarmed after
+ * __libc_wait_defer. __libc_wait_exit_hit then says whether the waiter was
+ * caught, so a call that ends otherwise (a timeout) can report the signal
+ * instead, and __libc_wait_caught says so for a call that goes round again
+ * without blocking. A call that found no handler installed registers at its
+ * next __libc_wait_block: a signal the new handler catches before then does not
+ * end it, as for any call already under way.
+ */
+void __libc_wait_enter_deferred(libc_waiter_t *w) __hidden;
+int __libc_wait_block(libc_waiter_t *w) __hidden;
+int __libc_wait_caught(libc_waiter_t *w) __hidden;
+int __libc_wait_exit_hit(libc_waiter_t *w) __hidden;
+void __libc_wait_defer(libc_waiter_t *w) __hidden;
 
 /* A nanosleep-style timed sleep, registered with __libc_wait_enter_any: a sleep
  * is never restarted, so any caught signal ends it.
