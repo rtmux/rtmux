@@ -453,26 +453,78 @@ static int poll_block(struct pollfd *fds,
     return ready;
 }
 
-/* No descriptor to watch and a finite timeout: a plain sleep, which any caught
- * signal ends as it ends a wait on descriptors. It registers as any sleep does,
- * so poll does not.
+/* No descriptor to watch and a finite timeout: a sleep under the deferred
+ * waiter w, which any caught signal ends as it ends a wait on descriptors, and
+ * which needs no channel.
+ *
+ * Returns 0 at the timeout, or when a signal caught before it slept is the
+ * caller's to report from w; else -1 with errno set (EINTR when one broke the
+ * sleep).
  */
-static int poll_sleep(struct pollfd *fds, nfds_t nfds, int timeout_ms)
+static int poll_nap(int timeout_ms, libc_waiter_t *w)
 {
+    uint64_t ns = (uint64_t) timeout_ms * 1000000U;
     int rc;
 
-    (void) poll_scan(fds, nfds); /* clears every revents */
-    rc = __libc_sleep(CLOCK_MONOTONIC, 0, (uint64_t) timeout_ms * 1000000U,
-                      NULL);
-    if (rc != EOK) {
-        errno = rc;
-        return -1;
-    }
-    return 0;
+    if (__libc_wait_block(w))
+        return 0;
+    rc = __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_NANOSLEEP, NULL, &ns,
+                           NULL);
+    __libc_wait_defer(w);
+    rc = rc < 0 ? -rc : rc;
+    if (rc == EOK)
+        return 0;
+    errno = rc;
+    return -1;
 }
 
-/* A call that may wait on descriptors (or, with none and no timeout, on a
- * signal alone: poll_block's degenerate wait) registers as a deferred waiter
+/* The descriptors with an event left in revents. */
+static int poll_count(const struct pollfd *fds, nfds_t nfds)
+{
+    int n = 0;
+
+    for (nfds_t i = 0; i < nfds; i++)
+        if (fds[i].revents)
+            n++;
+    return n;
+}
+
+/* One wait under the deferred waiter w its caller registered: a scan (which
+ * also clears every revents), and unless it finds one ready or timeout_ms is 0,
+ * a block on a channel of its own, or a sleep when no descriptor is watched and
+ * the timeout is finite.
+ */
+static int poll_registered(struct pollfd *fds,
+                           nfds_t nfds,
+                           int timeout_ms,
+                           libc_waiter_t *w)
+{
+    int ready = poll_scan(fds, nfds);
+    nfds_t i;
+
+    if (ready || timeout_ms == 0)
+        return ready;
+    for (i = 0; i < nfds && fds[i].fd < 0; i++)
+        ;
+    if (i == nfds && timeout_ms > 0)
+        return poll_nap(timeout_ms, w); /* which checks w before it sleeps */
+    if (__libc_wait_caught(w)) /* EINTR, before a channel can fail it */
+        return 0;
+    return poll_block(fds, nfds, timeout_ms, w); /* negative: no limit */
+}
+
+/* End a registered wait: EINTR for a signal caught with nothing ready. */
+static int poll_leave(libc_waiter_t *w, int ready)
+{
+    if (__libc_wait_exit_hit(w) && ready == 0) {
+        errno = EINTR;
+        return -1;
+    }
+    return ready;
+}
+
+/* A call that may wait on descriptors (or, with none, sleep to its timeout or,
+ * with no timeout, wait for a signal alone) registers as a deferred waiter
  * before its first scan, so a signal caught from then on ends it with EINTR
  * unless a descriptor is ready: one caught in a receive breaks it, and one
  * caught as it scans, arms or collects, or as the wait runs out, is found at
@@ -484,29 +536,16 @@ static int poll_sleep(struct pollfd *fds, nfds_t nfds, int timeout_ms)
 int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
 {
     libc_waiter_t w;
-    int ready, waitable = 0;
-    nfds_t i;
+    int ready;
 
     if (timeout_ms < 0) /* POSIX: any negative timeout waits forever */
         timeout_ms = -1;
     if (timeout_ms == 0)
         return poll_scan(fds, nfds);
 
-    for (i = 0; i < nfds; i++)
-        if (fds[i].fd >= 0)
-            waitable++;
-    if (waitable == 0 && timeout_ms > 0)
-        return poll_sleep(fds, nfds, timeout_ms);
-
     __libc_wait_enter_deferred(&w);
-    ready = poll_scan(fds, nfds);
-    if (!ready)
-        ready = poll_block(fds, nfds, timeout_ms, &w);
-    if (__libc_wait_exit_hit(&w) && ready == 0) {
-        errno = EINTR;
-        ready = -1;
-    }
-    return ready;
+    ready = poll_registered(fds, nfds, timeout_ms, &w);
+    return poll_leave(&w, ready);
 }
 
 /* A pselect wait: its channel and the signal mask it replaced. */
@@ -530,7 +569,9 @@ static void poll_psel_cancel(void *arg)
 /* A poll wait, under sigmask if it is not NULL, that more (if not NULL) may
  * extend by further waits. The mask stays in place across all of them, so a
  * signal it blocks is never taken between two, and one it lets through ends the
- * whole wait.
+ * whole wait. Without a mask the waits share one deferred registration, as a
+ * single poll has, so a signal caught between two ends the next with EINTR
+ * instead of being forgotten by the time it blocks.
  */
 int __poll_pselect(struct pollfd *fds,
                    nfds_t nfds,
@@ -543,13 +584,27 @@ int __poll_pselect(struct pollfd *fds,
     int ready, saved, rc;
 
     if (!sigmask) {
+        libc_waiter_t w;
+
+        if (!more)
+            return poll(fds, nfds, timeout_ms);
+        __libc_wait_enter_deferred(&w);
         for (;;) {
-            ready = poll(fds, nfds, timeout_ms);
-            if (ready < 0 || !more)
-                return ready;
-            if ((rc = more(fds, nfds, ready, arg, &timeout_ms)) <= 0)
-                return rc < 0 ? -1 : ready;
+            ready = poll_registered(fds, nfds, timeout_ms, &w);
+            if (ready < 0 || (ready == 0 && __libc_wait_caught(&w)))
+                break;
+            if ((rc = more(fds, nfds, ready, arg, &timeout_ms)) <= 0) {
+                /* more may have dropped what it does not report: count what is
+                 * left, so a signal caught meanwhile is not hidden.
+                 */
+                if (rc < 0)
+                    ready = -1;
+                else if (ready > 0)
+                    ready = poll_count(fds, nfds);
+                break;
+            }
         }
+        return poll_leave(&w, ready);
     }
     if (timeout_ms < 0)
         timeout_ms = -1;
