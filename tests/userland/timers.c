@@ -1917,6 +1917,18 @@ int rlimit_cpu_child(void)
         ;
 }
 
+/* The spinning child, held until the parent lets it spin: it writes a byte to
+ * descriptor ready once it runs, then waits for one on descriptor go.
+ */
+int rlimit_cpu_gated_child(const char *ready, const char *go)
+{
+    char c = 'r';
+
+    if (write(atoi(ready), &c, 1) != 1 || read(atoi(go), &c, 1) != 1)
+        return 6;
+    return rlimit_cpu_child();
+}
+
 /* Inheritance: a limit set before posix_spawn applies to the new process, which
  * starts with its own CPU clock at 0 and is stopped by the inherited limit. The
  * middle process sets the limit and sleeps (so it is not itself at risk), the
@@ -1984,10 +1996,63 @@ struct rlimit_stop {
     uint64_t user, sys, wall;
 };
 
+/* Spawn the gated child, arm the force_ready stall for it while it waits, then
+ * let it spin. The stall is meant for the kill, not for a force_ready in the
+ * child's startup, so it is armed once the child has started; and the child has
+ * used next to none of its limit then, however long arming takes.
+ */
+static bool rlimit_spawn_stalled(const char *stall_ms, pid_t *child)
+{
+    char ready_fd[12], go_fd[12], pid[12], c = 'g';
+    char *argv[] = {"syscall_testing", "--rlimit-cpu-gated-child", ready_fd, go_fd, NULL};
+    int ready[2], go[2], rc;
+    bool ok = false;
+
+    if (pipe(ready) != 0) {
+        test_fail("rlimit_cpu kill stall", "pipe failed");
+        return false;
+    }
+    if (pipe(go) != 0) {
+        test_fail("rlimit_cpu kill stall", "pipe failed");
+        goto out_ready;
+    }
+    snprintf(ready_fd, sizeof ready_fd, "%d", ready[1]);
+    snprintf(go_fd, sizeof go_fd, "%d", go[0]);
+    rc = posix_spawn(child, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    /* Only the child writes ready now, so its death ends the wait below. */
+    close(ready[1]);
+    ready[1] = -1;
+    if (rc != EOK) {
+        test_fail("rlimit_cpu spawn", strerror(rc));
+        goto out;
+    }
+    snprintf(pid, sizeof pid, "%d", (int) *child);
+    if (!test_read_full(ready[0], &c, 1, 20 * RLIMIT_TEST_SECS * 1000))
+        test_fail("rlimit_cpu kill stall", "the child did not start");
+    else if (inject_run("stall-force-ready", pid, stall_ms) != 0)
+        test_fail("rlimit_cpu kill stall", "cannot arm force-ready");
+    else if (write(go[1], &c, 1) != 1)
+        test_fail("rlimit_cpu kill stall", "cannot release the child");
+    else
+        ok = true;
+    if (!ok) {
+        (void) kill(*child, SIGKILL);
+        (void) waitpid(*child, NULL, 0);
+    }
+out:
+    close(go[0]);
+    close(go[1]);
+out_ready:
+    close(ready[0]);
+    if (ready[1] != -1)
+        close(ready[1]);
+    return ok;
+}
+
 /* Spawn the spinning child, wait for its limit to stop it (killing it at a
- * deadline otherwise) and fill *st; false if it could not be spawned. When
- * stall_ms is set, first arm the force_ready stall for the child once it is
- * spinning, so that waking its blocked thread in the kill takes that long.
+ * deadline otherwise) and fill *st; false if it could not be started. When
+ * stall_ms is set, waking the child's blocked thread in the kill takes that
+ * long.
  */
 static bool rlimit_cpu_run(const char *stall_ms, struct rlimit_stop *st)
 {
@@ -1995,48 +2060,34 @@ static bool rlimit_cpu_run(const char *stall_ms, struct rlimit_stop *st)
     struct timespec nap = {.tv_sec = 0, .tv_nsec = 10000000};
     uint64_t limit = RLIMIT_TEST_SECS * 1000000000ULL;
     uint64_t user0 = 0, sys0 = 0, user1 = 0, sys1 = 0, w0, deadline;
-    bool armed = stall_ms == NULL;
     pid_t r = 0;
     int rc;
 
     memset(st, 0, sizeof *st);
+    if (stall_ms) {
+        if (!rlimit_spawn_stalled(stall_ms, &st->pid))
+            return false;
+    } else {
+        rc = posix_spawn(&st->pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+        if (rc != EOK) {
+            test_fail("rlimit_cpu spawn", strerror(rc));
+            return false;
+        }
+    }
     /* RUSAGE_CHILDREN accumulates every child this process ever reaped (an
-     * earlier lap's spinner included), so measure this child as a delta.
+     * earlier lap's spinner and the arming helper included), so measure this
+     * child, not reaped yet, as a delta.
      */
     st->measured = children_cpu_ns(&user0, &sys0);
-    rc = posix_spawn(&st->pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
-    if (rc != EOK) {
-        test_fail("rlimit_cpu spawn", strerror(rc));
-        return false;
-    }
     w0 = clock_ns(CLOCK_MONOTONIC);
     deadline = w0 + 20 * limit;
     while ((r = waitpid(st->pid, &st->status, WNOHANG)) == 0 &&
-           clock_ns(CLOCK_MONOTONIC) < deadline) {
-        /* The stall is meant for the kill, not for a force_ready in the
-         * child's startup, so arm it once the child has had time to start
-         * spinning, well before its limit (another process's CPU clock cannot
-         * be read here).
-         */
-        if (!armed && clock_ns(CLOCK_MONOTONIC) - w0 >= limit / 4) {
-            char pid[16];
-
-            snprintf(pid, sizeof pid, "%d", (int) st->pid);
-            armed = true;
-            if (inject_run("stall-force-ready", pid, stall_ms) != 0)
-                test_fail("rlimit_cpu kill stall", "cannot arm force-ready");
-            /* inject is a child too: take the baseline after its reap. */
-            st->measured = children_cpu_ns(&user0, &sys0);
-            continue;
-        }
+           clock_ns(CLOCK_MONOTONIC) < deadline)
         (void) nanosleep(&nap, NULL);
-    }
     if (r == 0) {
         kill(st->pid, SIGKILL);
         (void) waitpid(st->pid, &st->status, 0);
     }
-    if (!armed)
-        test_fail("rlimit_cpu kill stall", "child stopped before the arm");
     st->wall = clock_ns(CLOCK_MONOTONIC) - w0;
     st->reaped = r == st->pid;
     st->measured = st->measured && children_cpu_ns(&user1, &sys1) &&
