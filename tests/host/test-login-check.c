@@ -11,12 +11,14 @@
 
 static unsigned crypts;
 static const char *crypt_result; /* what crypt answers; NULL: it fails */
+static const char *crypt_salt;   /* what it must be given */
 
 static char *test_crypt(const char *key, const char *salt)
 {
     static char out[128];
 
-    assert(key && salt && salt[0] != '\0');
+    assert(key && strcmp(key, "guess") == 0);
+    assert(salt && strcmp(salt, crypt_salt) == 0);
     crypts++;
     if (!crypt_result)
         return NULL;
@@ -35,6 +37,7 @@ static bool opens(const char *hash, const char *result)
 
     crypts = 0;
     crypt_result = result;
+    crypt_salt = hash && hash[0] != '\0' ? hash : no_account;
     ok = login_check("guess", hash);
     assert(crypts == 1);
     return ok;

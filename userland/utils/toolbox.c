@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <ctype.h>
+#include <crypt.h>
 #include <devctl/common.h>
 #include <devctl.h>
 #include <dirent.h>
@@ -939,7 +940,7 @@ static int applet_authtest(int argc, char **argv)
     struct passwd *pw;
     const char *stored;
     char *guess;
-    bool ok;
+    bool ok, failed;
 
     if (argc != 2) {
         fprintf(stderr, "usage: authtest USER\n");
@@ -963,7 +964,12 @@ static int applet_authtest(int argc, char **argv)
     }
     guess = read_password("Password: ");
     ok = login_check(guess, stored);
+    failed = !ok && !crypt(guess, stored);
     memset(guess, 0, strlen(guess));
+    if (failed) {
+        fprintf(stderr, "authtest: crypt failed\n");
+        return 1;
+    }
     if (ok) {
         puts("OK - password matches.");
         return 0;

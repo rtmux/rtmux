@@ -12,8 +12,9 @@
 
 /* Whether guess opens the account whose stored hash is hash. An account with no
  * hash (NULL, as for an unknown user) or an empty one has no password that
- * opens it. Every call hashes guess once, so the time taken does not tell such
- * an account from a wrong password.
+ * opens it. Every call hashes guess once, for such an account with the default
+ * number of rounds: only a wrong password for one with a rounds= of its own
+ * takes another time.
  */
 bool login_check(const char *guess, const char *hash);
 
