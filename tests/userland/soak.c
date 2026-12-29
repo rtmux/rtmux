@@ -71,6 +71,11 @@ enum {
                                 * the critical task
                                 */
     SOAK_CENSUS_DRAIN_MS = 20, /* see census() */
+    /* The longest a case may postpone a sample: with a sample a minute, less
+     * than the half interval scripts/soak-check.py allows one to be late.
+     */
+    SOAK_HOLD_MS = 25000,
+    SOAK_HOLD_POLL_MS = 20,
 };
 
 /* Shared by the supervisor, the critical task and, read-only, the workload. */
@@ -84,6 +89,8 @@ struct soak_ctl {
     _Atomic uint64_t window_ns; /* the worst since the census last took it */
     _Atomic uint64_t episodes;  /* runs of wakes over half the budget late */
     _Atomic uint64_t t0_ns;     /* the census's time zero */
+    _Atomic uint64_t hold_until; /* no sample before this time (soak_census_hold) */
+    _Atomic int due;             /* a sample waits for the hold to end */
 };
 
 /* An episode the critical task keeps, and prints when it stops. */
@@ -220,6 +227,35 @@ const _Atomic uint64_t *soak_census_seq(void)
     return seq;
 }
 
+/* A suite case that fills memory on purpose would put its fill in the census as
+ * a loss. It takes a hold first: census postpones a sample until the case
+ * lets go, or until SOAK_HOLD_MS has passed, so a case that hangs or dies
+ * delays one sample and hides nothing after it. Both sides store before they
+ * load (here and in census), so either the sample sees the hold or this sees
+ * the sample, and waits for it. A sample already postponed goes before a new
+ * hold, or one case after another could keep it out.
+ */
+void soak_census_hold(void)
+{
+    const _Atomic uint64_t *seq = soak_census_seq();
+    struct soak_ctl *ctl = census_ctl;
+    uint64_t give_up = test_mono_ns() + SOAK_HOLD_MS * 1000000ULL;
+
+    if (!seq || !ctl)
+        return;
+    while (atomic_load(&ctl->due) && test_mono_ns() < give_up)
+        sleep_ms(SOAK_HOLD_POLL_MS);
+    atomic_store(&ctl->hold_until, test_mono_ns() + SOAK_HOLD_MS * 1000000ULL);
+    while ((atomic_load(seq) & 1) && !soak_census_stale(seq) && test_mono_ns() < give_up)
+        sleep_ms(SOAK_HOLD_POLL_MS);
+}
+
+void soak_census_release(void)
+{
+    if (soak_census_seq() && census_ctl)
+        atomic_store(&census_ctl->hold_until, 0);
+}
+
 /* Test fixture: make = 1 leaves a census page owned by this process with the
  * sequence odd, as a supervisor killed mid-sample would; make = 0 removes it.
  */
@@ -344,6 +380,17 @@ int soak_critical(void)
 
 /* --- the supervisor ------------------------------------------------------- */
 
+enum { CENSUS_HELD = 1 };
+
+/* Whether a suite case holds the census off; if so the sample is marked due. */
+static bool census_held(struct soak_ctl *ctl)
+{
+    if (test_mono_ns() >= atomic_load(&ctl->hold_until))
+        return false;
+    atomic_store(&ctl->due, 1);
+    return true;
+}
+
 /* Print one census line: the sample's number, its time since t0, the census,
  * the critical task's counts, and how long the census took. /sys/kstats is
  * opened for the sample only: its server has a fixed pool of open files, and a
@@ -356,15 +403,26 @@ int soak_critical(void)
  * span and rejects a read the census overlapped. Roottask retires a connection
  * on its disconnect notice after the close returns, at the census's priority
  * and above the suite's threads: SOAK_CENSUS_DRAIN_MS covers that.
+ *
+ * With may_wait, a sample due while a suite case holds the census off
+ * (soak_census_hold) is not taken: CENSUS_HELD, with due set, and the caller
+ * tries again.
  */
-static int census(int sample, uint64_t t0, struct soak_ctl *ctl)
+static int census(int sample, uint64_t t0, struct soak_ctl *ctl, bool may_wait)
 {
     char line[SOAK_LINE];
     uint64_t begin, end;
     size_t len;
     int fd, rc = -1;
 
+    if (may_wait && census_held(ctl))
+        return CENSUS_HELD;
     atomic_fetch_add(&ctl->census_seq, 1);
+    if (may_wait && census_held(ctl)) {
+        /* Taken since the look above. */
+        atomic_fetch_add(&ctl->census_seq, 1);
+        return CENSUS_HELD;
+    }
     begin = test_mono_ns();
     fd = open("/sys/kstats", O_RDONLY);
     snprintf(line, sizeof line, "census sample=%d t_ms=%llu", sample,
@@ -376,6 +434,7 @@ static int census(int sample, uint64_t t0, struct soak_ctl *ctl)
     end = test_mono_ns();
     sleep_ms(SOAK_CENSUS_DRAIN_MS);
     atomic_fetch_add(&ctl->census_seq, 1);
+    atomic_store(&ctl->due, 0);
     len = strlen(line);
     snprintf(line + len, sizeof line - len,
              " crit.periods=%llu crit.misses=%llu crit.episodes=%llu crit.window_ns=%llu "
@@ -412,7 +471,8 @@ int soak(long seconds, int laps, int interval_s)
     uint64_t t0, next;
     pid_t critical, work = 0;
     int samples = 0, bad_samples = 0, work_status = -1, crit_status = -1, status, rc;
-    int prio_failed = 0, ok = 0;
+    int prio_failed = 0, ok = 0, postponed = 0;
+    bool held = false;
     long long work_ms = -1; /* when the workload's exit was seen, ms after t0 */
 
     printf("=== RTMux soak ===\n");
@@ -442,7 +502,7 @@ int soak(long seconds, int laps, int interval_s)
     t0 = test_mono_ns();
     atomic_store(&ctl->t0_ns, t0);
     printf("soak: time origin mono_ns=%llu\n", (unsigned long long) t0);
-    bad_samples += census(samples++, t0, ctl) != 0;
+    bad_samples += census(samples++, t0, ctl, false) != 0;
     snprintf(secs, sizeof secs, "%ld", seconds);
     snprintf(nlaps, sizeof nlaps, "%d", laps);
     if (!(work = spawn_self(work_argv)))
@@ -490,14 +550,24 @@ int soak(long seconds, int laps, int interval_s)
             break;
         }
         if (test_mono_ns() >= next) {
-            bad_samples += census(samples++, t0, ctl) != 0;
+            rc = census(samples, t0, ctl, true);
+            if (rc == CENSUS_HELD) {
+                postponed += !held;
+                held = true;
+                sleep_ms(SOAK_HOLD_POLL_MS);
+                continue;
+            }
+            held = false;
+            samples++;
+            bad_samples += rc != 0;
             while (next <= test_mono_ns())
                 next += step;
             continue;
         }
         sleep_ms(1000);
     }
-    bad_samples += census(samples++, t0, ctl) != 0;
+    /* The workload is gone, and any hold with it. */
+    bad_samples += census(samples++, t0, ctl, false) != 0;
 
     atomic_store(&ctl->stop, 1);
     for (int i = 0; i <= SOAK_STOP_TIMEOUT_S; i++) {
@@ -514,9 +584,10 @@ int soak(long seconds, int laps, int interval_s)
     }
     printf(
         "census end samples=%d t_ms=%llu work_t_ms=%lld unreadable=%d workload_status=%d "
-        "critical_status=%d prio_failed=%d periods=%llu misses=%llu max_ns=%llu\n",
+        "critical_status=%d prio_failed=%d postponed=%d periods=%llu misses=%llu max_ns=%llu\n",
         samples, (unsigned long long) ((test_mono_ns() - t0) / 1000000U), work_ms, bad_samples,
-        work_status, crit_status, prio_failed, (unsigned long long) atomic_load(&ctl->periods),
+        work_status, crit_status, prio_failed, postponed,
+        (unsigned long long) atomic_load(&ctl->periods),
         (unsigned long long) atomic_load(&ctl->misses),
         (unsigned long long) atomic_load(&ctl->max_ns));
     ok = work_status == 0 && crit_status == 0 && !bad_samples && !prio_failed &&

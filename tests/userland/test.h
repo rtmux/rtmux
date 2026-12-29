@@ -388,6 +388,12 @@ const _Atomic uint64_t *soak_census_seq(void);
 int soak_census_stale(const _Atomic uint64_t *seq);
 void soak_census_reset(void);
 int soak_census_fixture(int make);
+/* Around a case that takes the system's memory on purpose: no census sample is
+ * taken between the two (soak.c), or after 25 s at the latest. Not nested;
+ * nothing happens with no soak running.
+ */
+void soak_census_hold(void);
+void soak_census_release(void);
 int pgrp_races(void);
 /* A syscall_testing child in mode that says it is running, then stays until
  * *hold is closed (pid, or -1); test_hold_release lets it exit and reaps it.

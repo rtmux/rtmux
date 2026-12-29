@@ -254,13 +254,18 @@ decimal integers.
 
     census begin seconds=S laps=L interval_s=I period_ns=P budget_ns=B stop_timeout_s=T
     census sample=K t_ms=T soul.thread.used=... census.errors=E crit.periods=... census.ns=...
-    census end samples=N t_ms=T work_t_ms=W unreadable=U workload_status=W critical_status=C prio_failed=F periods=P misses=M max_ns=X
+    census end samples=N t_ms=T work_t_ms=W unreadable=U workload_status=W critical_status=C prio_failed=F postponed=H periods=P misses=M max_ns=X
 
 `t_ms` is the time since the first sample, taken before the workload starts; the
 last is taken as soon as the workload's exit is seen (`work_t_ms`), and the end
 line follows once the critical task has stopped (within `stop_timeout_s`). A
 sample due while one was late is skipped, not taken early, so a gap shows in
-`t_ms`. A sample carries, from `/sys/kstats`, every key of the tolerance table
+`t_ms`. A case that takes all the memory there is (`stack-cache`) holds the
+census off meanwhile with `soak_census_hold`, since a sample taken then would
+show its fill as a loss: a sample that comes due is taken as the case lets go,
+or after 25 s at the latest, which is within the half interval a sample may be
+late, and `postponed` counts them. A loss that outlasts the case is sampled as
+any other. A sample carries, from `/sys/kstats`, every key of the tolerance table
 that the file has; then `thread.unowned` (`soul.thread.used` - `thread.live`)
 and `timer.unowned` (`soul.timer.used` - `timeout.live`), the counts the leak
 tests gate on; from `/proc`, `proc.count` (processes whose `/proc/<pid>/fd` was
