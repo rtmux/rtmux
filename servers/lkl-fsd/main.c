@@ -39,6 +39,7 @@ struct lklfs_ocb;
 
 #include "domain.h"
 #include "pathbuild.h"
+#include "prio.h"
 #include "server.h"
 #include <ioserv-reply.h>
 
@@ -137,7 +138,7 @@ static struct lklfs_ocb *ocb_alloc(void)
 {
     struct lklfs_ocb *found = NULL;
 
-    pthread_mutex_lock(&lklfs_ocb_lock);
+    rtmux_lkl_lock(&lklfs_ocb_lock);
     for (int i = 0; i < LKLFS_MAX_OCB; i++) {
         if (!lklfs_ocbs[i].inuse) {
             pool_canary_check(&lklfs_ocbs[i], "lklfs_ocb", i);
@@ -159,7 +160,7 @@ static void ocb_free(struct lklfs_ocb *ocb)
     pool_canary_check(ocb, "lklfs_ocb", (int) (ocb - lklfs_ocbs));
     if (ocb->fd >= 0)
         lkl_sys_close((unsigned int) ocb->fd);
-    pthread_mutex_lock(&lklfs_ocb_lock);
+    rtmux_lkl_lock(&lklfs_ocb_lock);
     memset(ocb, 0, sizeof(*ocb));
     pool_canary_arm(ocb);
     pthread_mutex_unlock(&lklfs_ocb_lock);
@@ -1686,6 +1687,10 @@ fail_mounted:
 int main(int argc, char **argv)
 {
     int ret;
+
+    rtmux_lkl_domain_init();
+    /* Taken by dispatch threads of any priority: inherit. */
+    rtmux_lkl_pi_mutex_reinit(&lklfs_ocb_lock);
 
     /* Poison every OCB slot before the first alloc so the alloc-time check has
      * a known-good baseline (no-op in a non-canary build).

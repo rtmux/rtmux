@@ -46,6 +46,7 @@ extern struct lkl_dev_blk_ops lkl_dev_blk_ops;
 int lkl_errno(long ret);
 
 int rtmux_lkl_host_selftest(void);
+void rtmux_lkl_host_init(void);
 void rtmux_lkl_host_stats(struct rtmux_lkl_host_stats *out);
 void rtmux_lkl_host_stats_net_bounce_rx(size_t bytes);
 void rtmux_lkl_host_stats_net_bounce_tx(size_t bytes);

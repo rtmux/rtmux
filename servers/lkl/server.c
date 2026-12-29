@@ -20,9 +20,23 @@
 #include <lkl.h>
 #include <lkl_host.h>
 
+#include "domain.h"
+#include "prio.h"
 #include "server.h"
 
 static pthread_mutex_t admission_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The domain's locks, made before the server has a second thread, so that none
+ * waits on a lazy init: the floor's (prio.c), the host's, and the admission
+ * lock, which inherits, since the parker and a waiting request wait for it
+ * behind whichever request holds it.
+ */
+void rtmux_lkl_domain_init(void)
+{
+    rtmux_lkl_prio_init();
+    rtmux_lkl_host_init();
+    rtmux_lkl_pi_mutex_reinit(&admission_lock);
+}
 
 void rtmux_lkl_status(const char *s)
 {
@@ -81,7 +95,7 @@ int rtmux_lkl_admission_wait(ioserv_context_t *ctp, void *msg, void *ocb)
     (void) msg;
     (void) ocb;
 
-    pthread_mutex_lock(&admission_lock);
+    rtmux_lkl_lock(&admission_lock);
     return EOK;
 }
 
@@ -99,9 +113,16 @@ static ioserv_context_t *lkl_pool_block(ioserv_context_t *ctp)
     return (ioserv_context_t *) dispatch_block((dispatch_context_t *) ctp);
 }
 
+/* Each message, a disconnect's closes included, at the floor: what it waits on
+ * in the domain runs at its client's priority (prio.c).
+ */
 static int lkl_pool_handler(ioserv_context_t *ctp)
 {
-    return dispatch_handler((dispatch_context_t *) ctp);
+    int prio = rtmux_lkl_prio_serve();
+    int ret = dispatch_handler((dispatch_context_t *) ctp);
+
+    rtmux_lkl_prio_served(prio);
+    return ret;
 }
 
 static ioserv_context_t *lkl_pool_context_alloc(dispatch_t *dpp)

@@ -149,15 +149,21 @@ typedef struct ioserv_notify_event {
     int coid;
     int cnt;        /* units that must be available to deliver it */
     unsigned flags; /* _NOTIFY_COND_EXTEN when the client asked for POLL* */
+    int prio;       /* the client's priority when it armed */
     struct sigevent event;
 } ioserv_notify_event_t;
 
 typedef struct ioserv_notify {
     int cnt; /* lowest armed threshold on the list; INT_MAX when none */
     ioserv_notify_event_t *list;
+    /* Told of each node as it is armed or re-armed (held), and as it is freed
+     * or before a re-arm changes it (not held); NULL for none. A re-arm tells
+     * the new node before the old one.
+     */
+    void (*hold)(const ioserv_notify_event_t *event, int held);
 } ioserv_notify_t;
 
-/* Empty all IOSERV_NOTIFY_COUNT lists of nop. */
+/* Empty all IOSERV_NOTIFY_COUNT lists of nop, with no hold hook. */
 void ioserv_notify_init(ioserv_notify_t *nop);
 
 /* Answer an _IO_NOTIFY. trig holds the _NOTIFY_COND_* conditions satisfied
@@ -201,5 +207,15 @@ static inline int ioserv_notify_armed(const ioserv_notify_t *nop,
  * ctp is NULL.
  */
 void ioserv_notify_remove(const ioserv_context_t *ctp, ioserv_notify_t *nop);
+
+/* The caller's own nodes, those of ctp's client thread on ctp's open: which of
+ * the lists hold one (bit i for list i), and free those on the lists a request
+ * with flags names, as ioserv_notify reads them.
+ */
+unsigned ioserv_notify_mine(const ioserv_context_t *ctp,
+                            const ioserv_notify_t *nop);
+void ioserv_notify_cancel(const ioserv_context_t *ctp,
+                          ioserv_notify_t *nop,
+                          unsigned flags);
 
 #endif /* _SYS_IOSERV_H */

@@ -592,11 +592,61 @@ For all other requests the head-of-line bound is therefore one worst-case
 in-flight dispatch handler plus one receiver that returns `EAGAIN`; additional
 LKL client load is pushed back to the caller.  A caller that repeats a refused
 request must pause between tries. The repeats, and the worker that refuses them,
-run at the caller's priority, and where that is above the priority of LKL's own
-threads a loop without a pause keeps the request in flight from finishing.
+run at the caller's priority, and where that is above the priority of the
+request in flight a loop without a pause keeps it from finishing.
 RTMux still does not bound the active handler to a small constant: LKL executes
 arbitrary Linux kernel code against a real block/packet backend, so no fixed
 WCET is claimed for the LKL client path.
+
+What a request waits on runs at its client's priority. LKL runs its stacks in
+threads of its own (its kernel threads and timer workers), the virtio interrupt
+thread feeds it, and lkl-netd finishes a parked request from its watcher and
+parker thread; at a fixed priority, any thread between them and a client above
+them held the client up for as long as it ran (a SCHED_FIFO 15 spinner delayed
+a SCHED_FIFO 30 parked read until it stopped). Each of those threads therefore
+runs at the higher of its base priority (LKL's: that of the thread that started
+the kernel; the interrupt thread's: `RTMUX_PRIO_DEVICE_IST`) and the domain's
+priority floor (`servers/lkl/prio.c`): the highest priority among the clients
+the domain serves. A dispatch thread holds it at the priority it runs at, its
+client's by the message's or a notification's loan, for as long as it serves a
+message, and runs at the floor meanwhile; a parked request holds it from when it
+is parked until its answer is sent, and a poll arm (its priority is recorded
+with it, and ioserv tells lkl-netd as arms come and go) until it fires or is
+removed (an arm with no client message behind it, as a combined message's or a
+final close's, holds none). As its own demand keeps the floor at or above what a dispatch thread
+runs at, setting it never lowers it, so a disconnect's closes and detach keep
+the client's priority though a set ends a notification's loan. A demand is the
+client's priority when its request came in or was parked: a priority the client
+is lent afterwards is not followed.
+Demands are clamped to the highest priority the server may set
+(`sched_get_priority_max`), and a priority that could not be set is tried again
+on the next change. The threads are set again only when the floor moves, so
+clients at or below the base priority set none (each still takes the floor's
+lock). Every lock the domain's threads share asks for priority inheritance (a
+plain lock where the kernel refuses one), so a thread waiting on one raises its
+holder, and is taken through `rtmux_lkl_lock`, which
+waits out the EAGAIN of a lock whose priority loan the kernel cannot yet make;
+the LKL CPU itself is handed over by semaphores, which cannot lend a priority,
+and the floor covers those. The floor's own lock is the innermost one: it is
+taken under the others, and none under it. The domain's locks are made at the
+start of `main`, before any other thread (a lock that cannot be made stops the
+server), and each thread the floor sets is made into a table slot kept for it,
+so that a full table never leaves it out; a thread whose priority could not be
+set stays where it was until the next change tries again
+(`prio_set_failures`). The
+floor lifts all of the domain's threads, not only those working for the client
+that raised it: a high-priority client makes the domain's other work run at its
+priority while it is served or parked, as one shared LKL instance must.
+`/net/stats` reports the highest floor demanded (`prio_floor_high`, as clamped),
+its changes (`prio_floor_moves`), and thread priorities that could not be set
+together with threads left out for want of memory for the table, which grows
+(`prio_set_failures`).
+`lkl-netd-block-test` checks a SCHED_FIFO 30 read parked while a SCHED_FIFO 15
+thread spins on every hart for 4 s: it gets its bytes while the spinners run, 20
+of 20 times, where with fixed priorities all 20 ended only after the spin. It
+also reports each read's time and how many end more than 5 ms after the slowest
+of five idle reads, without judging them: lkl-netd-poll runs on the host's
+clock, so a host that deschedules QEMU adds to that figure.
 
 A read or write of a regular file moves all its bytes in the one request, though
 lkl-fsd receives a request into a buffer of `msg_max_size` bytes (`/stats`):
@@ -957,7 +1007,8 @@ with `ENOTCONN`, and closing the open it came on with `EBADF`. A blocking read
 has no deadline of its own (the 3 s `SO_RCVTIMEO` it used to have returned
 `EAGAIN` to a blocking client): the toolbox DNS exchange and `nc -u` wait for a
 UDP reply with `poll()` for 3 s instead. A parked request is finished by the
-parker thread at its own priority, not the client's.
+parker thread at the domain's priority floor, which the request holds at its
+client's priority (see "Realtime Scope").
 A request arrives in a receive buffer of `msg_max_size` bytes (about 1.5 KiB),
 but a UDP datagram is read and written whole, up to 65507 bytes (the IPv4
 limit), through a buffer of each handler thread's own: a read gets the whole

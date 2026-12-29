@@ -24,6 +24,7 @@
 #include <align.h>
 
 #include "domain.h"
+#include "prio.h"
 #include "virtio.h"
 
 #include <arch/plic-vector.h>
@@ -1094,6 +1095,9 @@ static void *virtio_irq_thread(void *arg)
     int sched_rc;
 
     sched_rc = __sched_set(0, 0, SCHED_RR, &sp);
+
+    /* The domain's clients wait on this thread too: run at the floor above. */
+    rtmux_lkl_prio_join(sched_rc == 0 ? RTMUX_PRIO_DEVICE_IST : 0);
     if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
         error = errno;
         goto fail;
@@ -1103,7 +1107,7 @@ static void *virtio_irq_thread(void *arg)
         error = errno;
         goto fail;
     }
-    pthread_mutex_lock(&irq->lock);
+    rtmux_lkl_lock(&irq->lock);
     irq->ready = true;
     pthread_cond_broadcast(&irq->cond);
     pthread_mutex_unlock(&irq->lock);
@@ -1129,7 +1133,8 @@ static void *virtio_irq_thread(void *arg)
     }
 
 fail:
-    pthread_mutex_lock(&irq->lock);
+    rtmux_lkl_prio_leave();
+    rtmux_lkl_lock(&irq->lock);
     irq->error = error != 0 ? error : EIO;
     pthread_cond_broadcast(&irq->cond);
     pthread_mutex_unlock(&irq->lock);
@@ -1151,7 +1156,7 @@ int virtio_irq_start(struct rtmux_virtio_mmio *vio,
     irq->iid = -1;
     irq->notify = notify;
     irq->notify_arg = notify_arg;
-    ret = pthread_mutex_init(&irq->lock, NULL);
+    ret = rtmux_lkl_pi_mutex_init(&irq->lock);
     if (ret != 0)
         return -ret;
     ret = pthread_cond_init(&irq->cond, NULL);
@@ -1159,16 +1164,16 @@ int virtio_irq_start(struct rtmux_virtio_mmio *vio,
         (void) pthread_mutex_destroy(&irq->lock);
         return -ret;
     }
-    ret = pthread_create(&irq->thread, NULL, virtio_irq_thread, vio);
+    ret = rtmux_lkl_prio_create(&irq->thread, NULL, virtio_irq_thread, vio);
     if (ret != 0) {
         (void) pthread_cond_destroy(&irq->cond);
         (void) pthread_mutex_destroy(&irq->lock);
         return -ret;
     }
     irq->started = true;
-    pthread_mutex_lock(&irq->lock);
+    rtmux_lkl_lock(&irq->lock);
     while (!irq->ready && irq->error == 0)
-        pthread_cond_wait(&irq->cond, &irq->lock);
+        rtmux_lkl_cond_wait(&irq->cond, &irq->lock);
     ret = irq->error;
     pthread_mutex_unlock(&irq->lock);
     if (ret != 0) {
@@ -1190,6 +1195,7 @@ void virtio_irq_stop(struct rtmux_virtio_mmio *vio)
     (void) thread_ctl(RTMUX_TCTL_IO, 0);
     if (irq->iid >= 0)
         interrupt_detach(irq->iid);
+    rtmux_lkl_prio_forget(irq->thread);
     (void) __thread_cancel(irq->thread, NULL);
     (void) thread_join(irq->thread, NULL);
     (void) pthread_cond_destroy(&irq->cond);

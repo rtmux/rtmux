@@ -16,7 +16,8 @@ LKL_CPPFLAGS = -I../lkl/include -I../lkl -isystem $(LKL_OUT)/include
 LKL_DEPFLAGS = -MD -MP
 LKL_CONNECTPATH_SRC = ../lkl/connectpath.c
 LKL_SERVER_VIRTIO ?= y
-LKL_SERVER_OBJS = $(OBJDIR)/host.o $(OBJDIR)/server.o $(OBJDIR)/connectpath.o
+LKL_SERVER_OBJS = $(OBJDIR)/host.o $(OBJDIR)/server.o $(OBJDIR)/connectpath.o \
+	$(OBJDIR)/prio.o
 ifeq ($(LKL_SERVER_VIRTIO),y)
 LKL_SERVER_OBJS += $(OBJDIR)/virtio.o
 endif
@@ -52,6 +53,10 @@ $(eval $(call dep-include,$(OBJS)))
 
 # connectpath.c is pure libc (no LKL headers), also host-fuzzed via tools/host.
 $(OBJDIR)/connectpath.o: $(LKL_CONNECTPATH_SRC)
+	$(rtmux-cc)
+
+# prio.c, the domain's priority floor, is pure libc too.
+$(OBJDIR)/prio.o: ../lkl/prio.c
 	$(rtmux-cc)
 
 # Obtain the LKL archive: build it from source when LKL_SRC is set (must be an
