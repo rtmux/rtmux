@@ -97,11 +97,15 @@ startup_common:
 kernel_objects:
 	$(Q)$(MAKE) -C $(KERDIR)
 
+# arch-init: its 128-bit shifts (core/timebase.h) become libgcc calls at -Os.
+# entry, init-cpu: the running kernel calls into them.
+$(addprefix $(STARTUP_OBJDIR)/, arch-init.o entry.o init-cpu.o): BOOT_CFLAGS =
+
 # Startup objects
 $(STARTUP_OBJDIR)/%.o: startup/%.c
 	@mkdir -p $(dir $@)
 	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(BOOT_CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 $(STARTUP_OBJDIR)/%.o: startup/%.S
 	@mkdir -p $(dir $@)

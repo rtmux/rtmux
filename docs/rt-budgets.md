@@ -7400,7 +7400,9 @@ byte-identical sizes, so build-to-build noise is zero and the percentage only
 absorbs toolchain or configuration drift. It is 2 percent for the kernel,
 roottask and `libc.so`: about 9.3 KB of kernel text, 8.7 KB of roottask text and
 5.1 KB of `libc.so` text, which a feature-sized addition crosses and a rounding
-change does not. The gate measures the binaries in `build/` and refuses
+change does not. The startup sources that run only at boot are compiled with
+`-Os` (`BOOT_CFLAGS`, `mk/toolchain.mk`); the rest of the kernel is `-O2`. The
+gate measures the binaries in `build/` and refuses
 them when the sha256 of `.config` is not the baseline's, so a build of another
 configuration is re-baselined or rebuilt, not compared. To re-baseline after an
 intended change, run `make check-size-budget`, copy the sizes from
