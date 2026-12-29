@@ -679,6 +679,21 @@ static int jc_spin(const char *mode)
     return 10 * (int) jc_cont + (int) jc_tstp;
 }
 
+/* SIGUSR1's handler for "readblock": a read with SIGTTIN blocked by the
+ * handler's mask, its errno in jc_mask_err (-1 if it read).
+ */
+static int jc_mask_fd = -1;
+static volatile sig_atomic_t jc_mask_err, jc_mask_ran;
+
+static void jc_mask_read(int sig)
+{
+    char c;
+
+    (void) sig;
+    jc_mask_err = read(jc_mask_fd, &c, 1) < 0 ? errno : -1;
+    jc_mask_ran = 1;
+}
+
 static int jc_tty_open(void)
 {
     return open("/dev/tty", O_RDWR | O_NONBLOCK | O_NOCTTY);
@@ -761,7 +776,22 @@ static int jc_tty_child(const char *mode)
         if (sigprocmask(SIG_BLOCK, &set, NULL) != 0)
             return 23;
         r = read(fd, &c, 1);
-        return r == -1 && errno == EIO ? 0 : 24;
+        if (r != -1 || errno != EIO)
+            return 24;
+
+        /* Blocked only by a handler's mask, while the handler runs: the
+         * terminal must see the hold as well.
+         */
+        if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0)
+            return 25;
+        jc_mask_fd = fd;
+        sa.sa_handler = jc_mask_read;
+        sa.sa_mask = set;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0 || raise(SIGUSR1) != 0)
+            return 26;
+        for (int n = 0; n < JC_WAIT_MS / 10 && !jc_mask_ran; n++)
+            sleep_ms(10);
+        return jc_mask_ran && jc_mask_err == EIO ? 0 : 27;
     }
     if (!strcmp(mode, "write")) {
         /* Zero-length writes reach the gate without printing anything. Without
@@ -1135,12 +1165,32 @@ static void test_jobctl_tty(void)
         jc_take_back(fd);
     }
 
-    /* SIGTTIN blocked or ignored: EIO, and no stop. */
+    /* SIGTTIN blocked (also by a running handler's mask) or ignored: EIO, and
+     * no stop.
+     */
     pid = jc_spawn("readblock", 1);
-    check(pid > 0 && jc_wait(pid, &st, WUNTRACED, JC_WAIT_MS) == pid &&
-              WIFEXITED(st) && WEXITSTATUS(st) == 0,
-          "jobctl background read EIO when SIGTTIN is held",
-          "an ignored or blocked SIGTTIN must give EIO");
+    {
+        pid_t r = pid > 0 ? jc_wait(pid, &st, WUNTRACED, JC_WAIT_MS) : -1;
+        const char *what = "no change, status";
+        int v = st;
+        char why[96];
+
+        if (r == pid && WIFSTOPPED(st)) {
+            what = "stopped by";
+            v = WSTOPSIG(st);
+        } else if (r == pid && WIFEXITED(st)) {
+            what = "exit";
+            v = WEXITSTATUS(st);
+        }
+        snprintf(why, sizeof why,
+                 "an ignored or blocked SIGTTIN must give EIO: %s %d", what, v);
+        check(r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+              "jobctl background read EIO when SIGTTIN is held", why);
+        if (pid > 0 && (r != pid || WIFSTOPPED(st))) {
+            (void) kill(pid, SIGKILL);
+            (void) jc_wait(pid, &st, 0, JC_WAIT_MS);
+        }
+    }
 
     /* Orphaned group: EIO. The middle process exits, orphaning its child. */
     jc_sems_drop();

@@ -750,8 +750,7 @@ void __libc_signal_exec_end(void)
     pthread_mutex_unlock(&state.lock);
 }
 
-static void tty_hold_report(void);
-static void chld_hold_report(void);
+static void hold_report(void);
 
 /* Start the table the way an exec left it, from the two words the loader passes
  * (see AT_RTMUX_SIGMASK): bit n-1 of a word is signal n. Called once, right
@@ -774,8 +773,7 @@ void __libc_signal_exec_inherit(uint64_t ignored, uint64_t blocked)
             sigset_set(&state.mask, signo);
     }
     intr_rearm();
-    tty_hold_report();
-    chld_hold_report();
+    hold_report();
     pthread_mutex_unlock(&state.lock);
 }
 
@@ -853,9 +851,8 @@ static int deliver_one(int signo)
         state.handlers[signo].sa_flags = 0;
         sigemptyset(&state.handlers[signo].sa_mask);
         intr_rearm();
-        if (signo == SIGCHLD)
-            chld_hold_report();
     }
+    hold_report(); /* the handler's mask, and the reset */
 
     on_sys = pthread_self() == state.sys_tid;
     if (on_sys) {
@@ -886,6 +883,7 @@ static int deliver_one(int signo)
      * caller's drain loop will pick it up.
      */
     state.mask = saved_mask;
+    hold_report();
     state.delivered++;
 
     /* A handler with SA_RESTART interrupts only a call registered with
@@ -1117,26 +1115,12 @@ static unsigned tty_hold_bits(void)
     return bits;
 }
 
-/* Report a change of the SIGTTIN/SIGTTOU state to roottask, whose terminal
- * servers choose between EIO and a stop signal by it. Caller holds state.lock.
- * The call does not wait on anything this process holds.
- */
-static void tty_hold_report(void)
-{
-    unsigned bits = tty_hold_bits();
-
-    if (bits == state.tty_hold)
-        return;
-    state.tty_hold = bits;
-    jobctl_report(_JOBCTL_TTYMASK, (int) bits);
-}
-
-/* Report a change of the SIGCHLD disposition to roottask, which reaps the
+/* The SIGCHLD flags roottask acts on, as _JOBCTL_CHLD_* bits: it reaps the
  * children of a process that ignores SIGCHLD or sets SA_NOCLDWAIT as they exit,
  * and sends no SIGCHLD for a child's stop or continue under SA_NOCLDSTOP.
  * Caller holds state.lock.
  */
-static void chld_hold_report(void)
+static unsigned chld_hold_bits(void)
 {
     const struct sigaction *sa = &state.handlers[SIGCHLD];
     unsigned bits = 0;
@@ -1147,10 +1131,28 @@ static void chld_hold_report(void)
         bits |= _JOBCTL_CHLD_NOCLDWAIT;
     if (sa->sa_flags & SA_NOCLDSTOP)
         bits |= _JOBCTL_CHLD_NOCLDSTOP;
-    if (bits == state.chld_hold)
-        return;
-    if (jobctl_report(_JOBCTL_CHLDMASK, (int) bits) == 0)
-        state.chld_hold = bits; /* a failed report is sent again at a change */
+    return bits;
+}
+
+/* Report bits as event if they differ from *sent, the last report roottask
+ * took; a failed report is sent again at the next call. The call does not wait
+ * on anything this process holds.
+ */
+static void hold_report_one(int event, unsigned bits, unsigned *sent)
+{
+    if (bits != *sent && jobctl_report(event, (int) bits) == 0)
+        *sent = bits;
+}
+
+/* Report what roottask and the terminal servers act on, as far as it changed:
+ * the SIGTTIN/SIGTTOU hold, by which the terminal servers choose between EIO
+ * and a stop signal, and the SIGCHLD flags. Called after every change of the
+ * mask or a disposition, under state.lock.
+ */
+static void hold_report(void)
+{
+    hold_report_one(_JOBCTL_TTYMASK, tty_hold_bits(), &state.tty_hold);
+    hold_report_one(_JOBCTL_CHLDMASK, chld_hold_bits(), &state.chld_hold);
 }
 
 /* sigaction() — real impl. Reject SIGKILL/SIGSTOP per POSIX. */
@@ -1173,10 +1175,7 @@ int __libc_sigaction(int signo,
     if (act) {
         state.handlers[signo] = *act;
         intr_rearm();
-        if (signo == SIGTTIN || signo == SIGTTOU)
-            tty_hold_report();
-        else if (signo == SIGCHLD)
-            chld_hold_report();
+        hold_report();
 
         /* SIGKILL / SIGSTOP can't even be ignored — but the test above already
          * guards them.
@@ -1219,7 +1218,7 @@ int __libc_sigprocmask(int how, const sigset_t *set, sigset_t *oset)
         }
     }
     if (set)
-        tty_hold_report();
+        hold_report();
     /* drain anything that's now unblocked */
     if (!sigset_empty(&state.pending))
         drain();
@@ -1247,6 +1246,7 @@ int __libc_signal_pselect_begin(const sigset_t *set,
     *oset = state.mask;
     *seq = state.delivered;
     state.mask = nset;
+    hold_report();
     if (coid != -1)
         state.pselect_coid = coid;
     if (!sigset_empty(&state.pending))
@@ -1264,6 +1264,7 @@ int __libc_signal_pselect_end(int coid, const sigset_t *oset, unsigned seq)
     if (coid != -1 && state.pselect_coid == coid)
         state.pselect_coid = -1;
     state.mask = *oset;
+    hold_report();
     if (!sigset_empty(&state.pending))
         drain();
     pthread_mutex_unlock(&state.lock);

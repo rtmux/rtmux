@@ -147,8 +147,20 @@ static void exec_release_old_image(process_t *prp, pid_t pid)
 }
 
 /* The signals the caller's libc held pending when it asked for the exec, as a
- * sigset_t word (signal n at bit n-1); none when it sent no set.
+ * sigset_t word (signal n at bit n-1); none when it sent no set. Whether the
+ * new image starts with signo ignored, or (blocked set) ignored or blocked:
+ * what libc's first report of it will say (signal-state.c).
  */
+static bool exec_inherits(const struct inheritance *parms,
+                          int signo,
+                          bool blocked)
+{
+    return ((parms->flags & SPAWN_SETSIGIGN) &&
+            sigismember(&parms->sigignore, signo) == 1) ||
+           (blocked && (parms->flags & SPAWN_SETSIGMASK) &&
+            sigismember(&parms->sigmask, signo) == 1);
+}
+
 static uint64_t exec_pending(const struct inheritance *parms)
 {
     if (!(parms->flags & SPAWN_SETSIGPEND))
@@ -259,12 +271,6 @@ static int exec_install(struct loader_context *lcp,
         proc_slot_new_image(pid);
         as_stack_cache_forget(pid);
         exec_adopt_address_space(pid, shell);
-
-        /* What the old image told terminal servers about SIGTTIN and SIGTTOU is
-         * its own; the new image reports its own state when it starts, from the
-         * signals it inherits.
-         */
-        __atomic_store_n(&root_proc(pid)->tty_hold, 0, __ATOMIC_RELAXED);
     }
     proc_unlock_adp(shell);
     proc_unlock_adp(pid);
@@ -286,6 +292,7 @@ int proc_exec_swap(ioserv_context_t *ctp, struct loader_context *lcp)
     pid_t pid = lcp->ctx.ppid;
     int lrcvid = ctp->rcvid;
     int crcvid = lcp->ctx.rcvid;
+    const struct inheritance *parms = &lcp->msg.spawn.i.parms;
     process_t *prp;
     int rc;
 
@@ -338,20 +345,23 @@ int proc_exec_swap(ioserv_context_t *ctp, struct loader_context *lcp)
     /* The old image's threads are gone and its system channel goes next. What
      * was sent to it and not delivered, and what is sent from here until the
      * new image has a channel, is kept for the new image. How the old image
-     * took SIGCHLD is its own, and it is gone. The new image reports its own
-     * when it starts; the ignore it inherits is set here, as soon as nothing
-     * can undo the exec (exec keeps SIG_IGN and drops the flags with the
-     * handler), so that a child that exits from now on, before that report, is
-     * decided by the new image's disposition.
+     * took SIGCHLD, SIGTTIN and SIGTTOU is its own, and it is gone. The new
+     * image reports its own when it starts; what it inherits (exec keeps
+     * SIG_IGN and the mask, and drops the SIGCHLD flags with the handler) is
+     * set here, as soon as nothing can undo the exec, so that a child that
+     * exits or a terminal access from now on, before that report, is decided by
+     * the new image's signals. A report the old image's threads sent cannot
+     * land after this (proc_slot_hold).
      */
-    proc_slot_chld_hold(
-        pid,
-        (lcp->msg.spawn.i.parms.flags & SPAWN_SETSIGIGN) &&
-                sigismember(&lcp->msg.spawn.i.parms.sigignore, SIGCHLD) == 1
-            ? _JOBCTL_CHLD_IGN
-            : 0,
+    proc_slot_hold(pid, _JOBCTL_CHLDMASK,
+                   exec_inherits(parms, SIGCHLD, false) ? _JOBCTL_CHLD_IGN : 0,
+                   -1);
+    proc_slot_hold(
+        pid, _JOBCTL_TTYMASK,
+        (exec_inherits(parms, SIGTTIN, true) ? _JOBCTL_HOLD_TTIN : 0) |
+            (exec_inherits(parms, SIGTTOU, true) ? _JOBCTL_HOLD_TTOU : 0),
         -1);
-    signal_exec_keep_locked(pid, exec_pending(&lcp->msg.spawn.i.parms));
+    signal_exec_keep_locked(pid, exec_pending(parms));
     exec_release_old_image(prp, pid);
     if ((rc = exec_drop_old_address_space(prp, pid)) == EOK)
         rc = exec_install(lcp, pid, shell, lrcvid);
