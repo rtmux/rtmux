@@ -460,6 +460,8 @@ if test "$rtmux_run" = "debug-inject"; then
     # Each sync call held once it has checked its word, while the page the word
     # is on is unmapped: the call must fail with EFAULT, not fault the kernel.
     stage suite --sync-unmap-window
+    # The same for a word across two pages, only one of which is unmapped.
+    stage suite --sync-two-page
     # setpgid and tcsetsid(-1) racing a reap and a rebind, each held open at the
     # point where it has checked and not yet changed. The case spawns children
     # that wait on pipes, and binds a terminal the init session does not own.

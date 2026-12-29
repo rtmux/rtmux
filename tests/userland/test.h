@@ -564,6 +564,8 @@ int kill_thread_loop_child(void);
 int kill_create_once_child(void);
 int kill_stuck_handler_child(void);
 void test_user_ptr_negative(void);
+void test_sync_gone(void);
+int sync_two_page(void);
 int capgate_child_connect(const char *chid_arg);
 int capgate_child_holder(const char *pid_arg,
                          const char *chid_arg,

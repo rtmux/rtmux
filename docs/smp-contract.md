@@ -789,9 +789,20 @@ reported nowhere: the call had done its work, and the word it was for no longer
 exists.  Two states outlast the page.  A thread already queued waits on, as it
 would had the page gone a moment later, and a mutex handed to a condvar waiter
 before its page went stays that thread's, though its wait reports `EFAULT`.
-`--sync-unmap-window` (mode `debug-inject`) unmaps the word of
-each call in that gap, and `sync calls on a word unmapped meanwhile` (suite
-`user-ptr-negative`) races them with no injection.
+The kernel cannot release it for the thread: that takes a write through a mapping
+the thread no longer has, to a page that may by now be something else. It is a
+thread that unmapped a mutex it holds, and like one it blocks the others while it
+lives: once it has exited, a lock through any other mapping gets `EOWNERDEAD`
+(robust) or `ENOTRECOVERABLE`. A locker finds that out from the owner in the
+word, since the owner's exit had no mapping to mark it through (suite
+`sync-gone`). A waiter queued before that exit is told by the exit itself,
+through the waiter's own mapping, which works only for a word on one page: one
+queued on a word across two pages waits on. An unlock that fails with `EFAULT`
+because the owner word is gone leaves the thread the owner, and it can still
+release the mutex through another mapping. `--sync-unmap-window` (mode
+`debug-inject`) unmaps the word of each call in that gap, `--sync-two-page` one
+page of a word that lies across two, and `sync calls on a word unmapped
+meanwhile` (suite `user-ptr-negative`) races them with no injection.
 
 A wait for those acknowledgements reports a late hart and goes on waiting.
 `cpu_tlb_flush_complete`, `cpu_tlb_flush_as` and `cpu_tlb_flush_adp` report a
