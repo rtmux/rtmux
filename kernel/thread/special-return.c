@@ -7,6 +7,7 @@
 
 #include <unistd.h>
 #include <core/globals.h>
+#include <sync-word.h>
 
 /* Isolate the lowest set bit of a nonnegative value */
 #define GET_BOTTOM_BIT(v) (((v) & ((v) - 1)) ^ (v))
@@ -56,7 +57,8 @@ static __attribute__((noinline)) void specret_acquire_mutex(thread_t *thp)
     if (sync_probe(thp, mutex) != EOK) {
         kcall_err(thp, EFAULT);
         faulted = true;
-    } else if ((mutex->owner & RTMUX_SYNC_OWNER_MASK) != want) {
+    } else if ((sync_word_load(&mutex->owner, SYNC_WORD_GONE) &
+                RTMUX_SYNC_OWNER_MASK) != want) {
         sync_mutex_lock(thp, mutex, 0);
 
         /* Blocked: thp may already own the mutex and be running on another
@@ -77,8 +79,18 @@ static __attribute__((noinline)) void specret_acquire_mutex(thread_t *thp)
      * leave a depth on a mutex held by someone else. Clear the flag either way,
      * or a lasting error would retry here for ever.
      */
-    if (!faulted && (mutex->owner & RTMUX_SYNC_OWNER_MASK) == want)
-        mutex->count += thp->args.mu.incr;
+    if (!faulted) {
+        unsigned long owner = sync_word_load(&mutex->owner, SYNC_WORD_GONE);
+
+        if (owner == SYNC_WORD_GONE) {
+            kcall_err(thp, EFAULT);
+            faulted = true;
+        } else if ((owner & RTMUX_SYNC_OWNER_MASK) == want) {
+            sync_word_store(&mutex->count,
+                            sync_word_load(&mutex->count, 0) +
+                                (unsigned long) thp->args.mu.incr);
+        }
+    }
     atomic_clr((volatile unsigned *) &thp->flags, RTMUX_FLG_THR_ACQUIRE_MUTEX);
 
     /* A timeout overrides a successful lock only: after a failed one the caller

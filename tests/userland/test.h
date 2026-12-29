@@ -266,6 +266,7 @@ int mutex_handoff_loan(void);
 int mutex_waiting_withdrawn(void);
 int pi_stale_cycle(void);
 int pi_gone_cycle(void);
+int sync_unmap_window(void);
 int condvar_interrupt_stale(void);
 int wait_rewait(void);
 int wake_kind_claim(void);

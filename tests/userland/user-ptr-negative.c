@@ -28,6 +28,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <sys/wait.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -677,6 +678,246 @@ static void sync_unmapped_cases(void)
     }
 }
 
+/* Sync calls on a word another thread maps and unmaps meanwhile. A call checks
+ * its word once and then uses it again, and an unmap on another hart fits in
+ * between: the call must fail or finish, where the kernel used to fault. Each
+ * caller goes through every call that does not wait; none but the listed
+ * results may come back.
+ */
+#define UNMAP_RACE_MS 1500
+#define UNMAP_RACE_CALLERS 3
+
+static struct {
+    char *page;
+    _Atomic int stop;
+    _Atomic long calls, refused, bad;
+} unmap_race;
+
+static bool unmap_race_result_ok(long rc)
+{
+    switch (-rc) {
+    case 0:
+    case EFAULT:  /* unmapped */
+    case EAGAIN:  /* semaphore at 0, full depth */
+    case EBUSY:   /* held by another caller */
+    case EDEADLK: /* held by this one */
+    case EINVAL:  /* destroyed */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void *unmap_race_caller(void *arg)
+{
+    static const long calls[][2] = {
+        {__KSYS_SYNC_MUTEX_TRYLOCK, 0}, {__KSYS_SYNC_MUTEX_UNLOCK, 0},
+        {__KSYS_SYNC_SEM_POST, 0},      {__KSYS_SYNC_SEM_WAIT, 1},
+        {__KSYS_SYNC_MUTEX_REVIVE, 0},  {__KSYS_SYNC_DESTROY, 0},
+    };
+    enum { NCALLS = sizeof calls / sizeof calls[0] };
+    unsigned i = (unsigned) (uintptr_t) arg;
+
+    while (!atomic_load_explicit(&unmap_race.stop, memory_order_relaxed)) {
+        const long *c = calls[i++ % NCALLS];
+        long rc = test_kcall6(c[0], (long) unmap_race.page, c[1], 0, 0, 0, 0);
+
+        atomic_fetch_add_explicit(&unmap_race.calls, 1, memory_order_relaxed);
+        if (rc == -EFAULT)
+            atomic_fetch_add_explicit(&unmap_race.refused, 1,
+                                      memory_order_relaxed);
+        else if (!unmap_race_result_ok(rc))
+            atomic_store_explicit(&unmap_race.bad, rc, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void sync_unmap_race_case(void)
+{
+    const char *name = "sync calls on a word unmapped meanwhile";
+    pthread_t t[UNMAP_RACE_CALLERS];
+    struct sched_param sp;
+    pthread_attr_t attr;
+    int policy;
+    unsigned started = 0, laps = 0;
+    bool mapped = true;
+    char detail[96];
+    uint64_t end;
+
+    memset(&unmap_race, 0, sizeof unmap_race);
+    unmap_race.page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    if (unmap_race.page == MAP_FAILED) {
+        test_fail(name, "mmap failed");
+        return;
+    }
+    /* The suite runs SCHED_FIFO: callers that never block would keep this thread
+     * off a single hart for good.
+     */
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) != 0 ||
+        pthread_attr_init(&attr) != 0) {
+        test_fail(name, "no thread attributes");
+        (void) munmap(unmap_race.page, PAGE);
+        return;
+    }
+    (void) pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    (void) pthread_attr_setschedpolicy(&attr, SCHED_RR);
+    (void) pthread_attr_setschedparam(&attr, &sp);
+    while (started < UNMAP_RACE_CALLERS &&
+           pthread_create(&t[started], &attr, unmap_race_caller,
+                          (void *) (uintptr_t) started) == 0)
+        started++;
+    (void) pthread_attr_destroy(&attr);
+    end = test_mono_ns() + UNMAP_RACE_MS * 1000000ULL;
+    while (started && test_mono_ns() < end) {
+        if (munmap(unmap_race.page, PAGE) != 0)
+            break;
+        mapped = mmap(unmap_race.page, PAGE, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON | MAP_FIXED, NOFD,
+                      0) == unmap_race.page;
+        if (!mapped)
+            break;
+        laps++;
+    }
+    atomic_store(&unmap_race.stop, 1);
+    for (unsigned i = 0; i < started; i++)
+        (void) pthread_join(t[i], NULL);
+    if (mapped)
+        (void) munmap(unmap_race.page, PAGE);
+    snprintf(detail, sizeof detail, "%u callers, %u laps, %ld calls, bad %ld",
+             started, laps, atomic_load(&unmap_race.calls),
+             atomic_load(&unmap_race.bad));
+    printf("sync unmap race: %s, %ld refused\n", detail,
+           atomic_load(&unmap_race.refused));
+    check(started == UNMAP_RACE_CALLERS && laps > 0 &&
+              atomic_load(&unmap_race.calls) > 0 && !atomic_load(&unmap_race.bad),
+          name, detail);
+}
+
+/* The same with the window held open: a call is stopped once it has checked and
+ * translated its word (stall-sync-keyed), the page goes, and the call goes on.
+ * It must fail with EFAULT and leave nobody waiting on the word.
+ */
+#define UNMAP_HOLD_MS "500"
+#define UNMAP_TRIES 20
+
+static struct {
+    sync_t *word; /* on the page that goes */
+    sync_t cond;  /* stays */
+    long call;
+    _Atomic int ready;
+    _Atomic int go;
+    long rc;
+} unmap_win;
+
+static void *unmap_window_caller(void *arg)
+{
+    bool cv = unmap_win.call == __KSYS_SYNC_CONDVAR_WAIT;
+
+    (void) arg;
+    if (cv)
+        (void) test_kcall6(__KSYS_SYNC_MUTEX_LOCK, (long) unmap_win.word, 0, 0,
+                           0, 0, 0);
+    atomic_store(&unmap_win.ready, 1);
+    while (!atomic_load(&unmap_win.go))
+        ;
+    /* A try that misses the window waits on a word nobody can post any more. */
+    if (cv || unmap_win.call == __KSYS_SYNC_SEM_WAIT) {
+        uint64_t ns = 2000000000ULL;
+
+        (void) __timer_timeout(CLOCK_MONOTONIC,
+                               cv ? RTMUX_TIMEOUT_CONDVAR : RTMUX_TIMEOUT_SEM,
+                               NULL, &ns, NULL);
+    }
+    unmap_win.rc =
+        test_kcall6(unmap_win.call, (long) (cv ? &unmap_win.cond : unmap_win.word),
+                    cv ? (long) unmap_win.word : 0, 0, 0, 0, 0);
+    return NULL;
+}
+
+/* One try of call on a new page whose word has owner. Returns whether the page
+ * went during the hold, so that unmap_win.rc means something: what the unmap
+ * needs may be waiting to run on the held hart, and then the hold runs out
+ * first and the call finishes on a mapped word. detail says how it went.
+ */
+static bool unmap_window_try(long call,
+                             unsigned long owner,
+                             char *detail,
+                             size_t cap)
+{
+    struct stall_watch watch = {.pid = -1, .last_pid = -1, .events = -1, .release = -1};
+    bool held, unmapped = false, ended;
+    char pid[16];
+    pthread_t t;
+
+    memset(&unmap_win, 0, sizeof unmap_win);
+    unmap_win.call = call;
+    unmap_win.word = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    if (unmap_win.word == MAP_FAILED) {
+        snprintf(detail, cap, "mmap failed");
+        return false;
+    }
+    unmap_win.word->owner = (__typeof__(unmap_win.word->owner)) owner;
+    if (pthread_create(&t, NULL, unmap_window_caller, NULL) != 0) {
+        snprintf(detail, cap, "pthread_create failed");
+        (void) munmap(unmap_win.word, PAGE);
+        return false;
+    }
+    while (!atomic_load(&unmap_win.ready))
+        sleep_ms(1);
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    held = inject_run("stall-sync-keyed", pid, UNMAP_HOLD_MS) == 0 &&
+           stall_watch_start(&watch, "sync-keyed") == 0;
+    atomic_store(&unmap_win.go, 1);
+    if (held && (held = stall_watch_entered(&watch) != 0))
+        unmapped = munmap(unmap_win.word, PAGE) == 0;
+    stall_watch_release(&watch);
+    (void) pthread_join(t, NULL);
+    ended = held && inject_run("site-ended", "sync-keyed", NULL) == 0;
+    stall_watch_finish(&watch);
+    if (!held)
+        (void) inject_run("stall-sync-keyed", INJECT_PID_NONE, "1");
+    if (!unmapped)
+        (void) munmap(unmap_win.word, PAGE);
+    snprintf(detail, cap, "held=%d unmapped=%d in the hold=%d rc=%ld", held,
+             unmapped, ended, unmap_win.rc);
+    return unmapped && ended;
+}
+
+int sync_unmap_window(void)
+{
+    static const struct {
+        const char *name;
+        long call;
+        unsigned long owner; /* the word's owner before the call */
+    } cases[] = {
+        /* No live thread has owner 1: the lock takes its slow path. */
+        {"mutex lock", __KSYS_SYNC_MUTEX_LOCK, 1},
+        {"mutex trylock", __KSYS_SYNC_MUTEX_TRYLOCK, 1},
+        {"mutex unlock", __KSYS_SYNC_MUTEX_UNLOCK, 0},
+        {"condvar wait", __KSYS_SYNC_CONDVAR_WAIT, 0},
+        {"semaphore wait", __KSYS_SYNC_SEM_WAIT, 0},
+        {"semaphore post", __KSYS_SYNC_SEM_POST, 0},
+    };
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char name[96], detail[96];
+        bool in_time = false;
+
+        for (int n = 0; n < UNMAP_TRIES && !in_time; n++)
+            in_time = unmap_window_try(cases[i].call, cases[i].owner, detail,
+                                       sizeof detail);
+        snprintf(name, sizeof name, "%s fails EFAULT when its word is unmapped",
+                 cases[i].name);
+        check(in_time && unmap_win.rc == -EFAULT, name, detail);
+    }
+    return 0;
+}
+
 /* A thread whose stack and TLS live in a region another thread unmaps. The
  * kernel's pthread_cancel path reads and publishes the target's TLS flags; with
  * the region gone that must come back EFAULT, not fault the kernel. Child half:
@@ -832,6 +1073,7 @@ void test_user_ptr_negative(void)
     user_slice_cases(gone);
     thread_slice_cases(gone);
     sync_unmapped_cases();
+    sync_unmap_race_case();
     test_cancel_unmapped_tls();
     test_reply_fault();
 }

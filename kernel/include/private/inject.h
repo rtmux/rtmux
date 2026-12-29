@@ -852,6 +852,13 @@ enum {
  */
 #define INJECT_OP_TIMER_FIRE_HOLD 267
 
+/* STALL_SYNC_KEYED(pid, ms): the next sync call by pid that has checked and
+ * translated its words holds before it takes a chain lock and uses them, until
+ * the site is released or ms milliseconds pass. No spinlock is held there and
+ * interrupts are on.
+ */
+#define INJECT_OP_STALL_SYNC_KEYED 268
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -929,6 +936,7 @@ enum inject_site {
     STALL_XFER_STORE,
     STALL_PI_WALK_OWNER,
     STALL_PI_CYCLE_CONFIRM,
+    STALL_SYNC_KEYED,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

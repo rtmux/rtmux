@@ -44,6 +44,10 @@ SECTIONS
 		*(.srodata .srodata.*)
 		*(.rodata .rodata.*)
 		. = ALIGN(8);
+		sync_word_begin = .;
+		*(sync_word)
+		sync_word_end = .;
+		. = ALIGN(8);
 		PROVIDE(_rodata_end = .);
 	}
 

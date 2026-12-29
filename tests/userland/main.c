@@ -2836,6 +2836,7 @@ static const struct mode modes[] = {
            FI_NONE),
     WINDOW("--pi-stale-cycle", "pi_stale_cycle", pi_stale_cycle, FI_TWO),
     WINDOW("--pi-gone-cycle", "pi_gone_cycle", pi_gone_cycle, FI_TWO),
+    WINDOW("--sync-unmap-window", "sync_unmap_window", sync_unmap_window, FI_TWO),
     CASE("--intr-before-switch", NULL, intr_before_switch),
     CHILDV("--intr-after-select", 2, 2, mode_intr_after_select),
     WINDOW_QUIET("--sync-kill-handoff", "sync kill handoff", sync_kill_handoff, FI_THREE),

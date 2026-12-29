@@ -39,6 +39,7 @@
 #include <core/globals.h>
 #include <user-slice.h>
 #include <page-refresh.h>
+#include <sync-word.h>
 
 /* Chain hash table. */
 
@@ -1223,7 +1224,27 @@ static inline bool sync_straddles_page(uintptr_t va)
     return (va & (__PAGESIZE - 1)) > __PAGESIZE - sizeof(sync_t);
 }
 
-/* Validate the user pointer and fault in the sync_t; returns 0 or an errno. */
+bool sync_word_fault(uintptr_t pc)
+{
+    extern const int32_t sync_word_begin[], sync_word_end[];
+
+    for (const int32_t *p = sync_word_begin; p < sync_word_end; p++) {
+        if ((uintptr_t) p + (uintptr_t) (intptr_t) *p == pc)
+            return true;
+    }
+    return false;
+}
+
+/* For the paths of a dead owner: one copy, out of the way. */
+static __attribute__((noinline, cold)) unsigned long
+sync_word_cas_cold(sync_t *sync, unsigned long old, unsigned long new)
+{
+    return sync_word_cas(&sync->owner, old, new);
+}
+
+/* Validate the user pointer and fault in the sync_t; returns 0 or an errno. The
+ * words may still be unmapped at any time after: use sync-word.h from here on.
+ */
 int sync_probe(thread_t *act, sync_t *sync)
 {
     /* A misaligned amoor.w traps unrecoverably in S-mode, and the mutex paths
@@ -1258,6 +1279,7 @@ int sync_probe(thread_t *act, sync_t *sync)
 #define MUTEX_RELOCK (-2)      /* EDEADLK: non-recursive re-lock */
 #define MUTEX_SATURATED (-4)   /* recursive depth limit reached */
 #define MUTEX_UNRECOVERED (-3) /* ENOTRECOVERABLE */
+#define MUTEX_GONE (-5)        /* EFAULT: unmapped since the probe */
 
 static int mutex_try_errno(int rc)
 {
@@ -1268,14 +1290,26 @@ static int mutex_try_errno(int rc)
         return EDEADLK;
     case MUTEX_UNRECOVERED:
         return ENOTRECOVERABLE;
+    case MUTEX_GONE:
+        return EFAULT;
     default:
         return EINVAL;
     }
 }
 
+/* A count that is gone reads as robust: a record too many is harmless, while a
+ * robust mutex taken without one would not be marked when its owner dies.
+ */
 static int mutex_robust(const sync_t *sync)
 {
-    return (sync->count & RTMUX_SYNC_ROBUST) != 0;
+    return (sync_word_load(&sync->count, RTMUX_SYNC_ROBUST) &
+            RTMUX_SYNC_ROBUST) != 0;
+}
+
+/* Which of the two a mutex_robust that held means, for the errno. */
+static __attribute__((noinline, cold)) bool mutex_count_gone(const sync_t *sync)
+{
+    return sync_word_load(&sync->count, SYNC_WORD_GONE) == SYNC_WORD_GONE;
 }
 
 /* A relock: owner is the caller's id read from the word. Only the holder, here
@@ -1287,26 +1321,26 @@ static int mutex_robust(const sync_t *sync)
  */
 static inline int mutex_try_relock(sync_t *sync)
 {
-    unsigned long count = *(volatile unsigned long *) &sync->count;
+    unsigned long count = sync_word_load(&sync->count, SYNC_WORD_GONE);
 
     if ((count & RTMUX_SYNC_NONRECURSIVE) != 0)
-        return MUTEX_RELOCK;
+        return count == SYNC_WORD_GONE ? MUTEX_GONE : MUTEX_RELOCK;
     unsigned long depth_mask = rtmux_sync_depth_mask((long) count);
     if ((count & depth_mask) == depth_mask)
         return MUTEX_SATURATED;
-    if (_mux_smp_cmpxchg_ul((volatile unsigned long *) &sync->count, count,
-                            count + 1) != count)
-        return MUTEX_SATURATED; /* EAGAIN, as for a full depth */
+    unsigned long found = sync_word_cas(&sync->count, count, count + 1);
+    if (found != count) /* EAGAIN if changed, as for a full depth */
+        return found == SYNC_WORD_GONE ? MUTEX_GONE : MUTEX_SATURATED;
     return MUTEX_RECURSED;
 }
 
 static int mutex_try_acquire(thread_t *act, sync_t *sync)
 {
     unsigned long want = SYNC_OWNER(act);
-    unsigned long owner = *(volatile unsigned long *) &sync->owner;
+    unsigned long owner = sync_word_load(&sync->owner, SYNC_WORD_GONE);
 
     if (owner == RTMUX_SYNC_INITIALIZER || owner == RTMUX_SYNC_MUTEX_FREE) {
-        if (_mux_smp_cmpxchg_ul(&sync->owner, owner, want) == owner) {
+        if (sync_word_cas(&sync->owner, owner, want) == owner) {
             return MUTEX_TAKEN;
         }
         return MUTEX_BUSY; /* race lost, fall through to slow path */
@@ -1318,12 +1352,13 @@ static int mutex_try_acquire(thread_t *act, sync_t *sync)
     if (owner == RTMUX_SYNC_NOTRECOVERABLE)
         return MUTEX_UNRECOVERED;
     if (owner == RTMUX_SYNC_DEAD && mutex_robust(sync))
-        return _mux_smp_cmpxchg_ul(&sync->owner, owner, want) == owner
-                   ? MUTEX_TAKEN_DEAD
-                   : MUTEX_BUSY;
+        return sync_word_cas_cold(sync, owner, want) == owner ? MUTEX_TAKEN_DEAD
+                                                              : MUTEX_BUSY;
     /* Owner non-zero: check for non-mutex types */
     if (owner == RTMUX_SYNC_DESTROYED)
         return MUTEX_DESTROYED;
+    if (owner == SYNC_WORD_GONE)
+        return MUTEX_GONE;
     if ((owner & ~RTMUX_SYNC_WAITING) == want)
         return mutex_try_relock(sync);
     return MUTEX_BUSY;
@@ -1334,22 +1369,23 @@ static int mutex_try_acquire(thread_t *act, sync_t *sync)
  */
 static void mutex_mark_inconsistent(sync_t *sync)
 {
-    unsigned long count = (unsigned long) sync->count;
+    unsigned long count = sync_word_load(&sync->count, 0);
 
-    sync->count = (long) ((count & ~rtmux_sync_depth_mask((long) count)) |
-                          RTMUX_SYNC_INCONSISTENT);
+    sync_word_store(&sync->count,
+                    (count & ~rtmux_sync_depth_mask((long) count)) |
+                        RTMUX_SYNC_INCONSISTENT);
 }
 
 /* Leave an inconsistent mutex for the next locker to take with EOWNERDEAD. */
 static void mutex_set_dead(sync_t *sync)
 {
     mutex_mark_inconsistent(sync);
-    *(volatile unsigned long *) &sync->owner = RTMUX_SYNC_DEAD;
+    sync_word_store(&sync->owner, RTMUX_SYNC_DEAD);
 }
 
 static int mutex_pi_enabled(sync_t *sync)
 {
-    return (sync->count & RTMUX_SYNC_PRIOINHERIT) != 0;
+    return (sync_word_load(&sync->count, 0) & RTMUX_SYNC_PRIOINHERIT) != 0;
 }
 
 /* The ceiling bits are disjoint from the depth, so they read the same at any
@@ -1357,7 +1393,7 @@ static int mutex_pi_enabled(sync_t *sync)
  */
 static unsigned mutex_prio_ceiling(sync_t *sync)
 {
-    unsigned long count = (unsigned long) sync->count;
+    unsigned long count = sync_word_load(&sync->count, 0);
 
     if ((count & RTMUX_SYNC_PRIOCEILING) == 0)
         return 0;
@@ -1614,8 +1650,9 @@ static int robust_release_begin(thread_t *act,
 {
     *recp = robust_detach(act, key);
     if (!*recp)
-        return EPERM;
-    *unrecoverable = (sync->count & RTMUX_SYNC_INCONSISTENT) != 0;
+        return mutex_count_gone(sync) ? EFAULT : EPERM;
+    *unrecoverable =
+        (sync_word_load(&sync->count, 0) & RTMUX_SYNC_INCONSISTENT) != 0;
     if (*unrecoverable) {
         robust_rec_put(act, *recp);
         *recp = NULL;
@@ -1625,16 +1662,17 @@ static int robust_release_begin(thread_t *act,
 
 static void mutex_clear_count(sync_t *sync)
 {
-    unsigned long count = (unsigned long) sync->count;
+    unsigned long count = sync_word_load(&sync->count, 0);
 
-    sync->count = (long) (count & ~(rtmux_sync_depth_mask((long) count) |
-                                    RTMUX_SYNC_INCONSISTENT));
+    sync_word_store(&sync->count,
+                    count & ~(rtmux_sync_depth_mask((long) count) |
+                              RTMUX_SYNC_INCONSISTENT));
 }
 
 static void mutex_store_unrecoverable(sync_t *sync)
 {
     mutex_clear_count(sync);
-    *(volatile unsigned long *) &sync->owner = RTMUX_SYNC_NOTRECOVERABLE;
+    sync_word_store(&sync->owner, RTMUX_SYNC_NOTRECOVERABLE);
 }
 
 /* c->lock held; the word is NOTRECOVERABLE: the queue only drains. */
@@ -1665,7 +1703,7 @@ static void mutex_make_unrecoverable(thread_t *act,
                                      sync_key_t key)
 {
     struct sync_chain *c = sync_chain_of(key);
-    unsigned long count = (unsigned long) sync->count;
+    unsigned long count = sync_word_load(&sync->count, 0);
     thread_t *old_owner;
 
     kspinlock_lock(&c->lock);
@@ -1777,8 +1815,9 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
         if (ks) {
             ceiling = mutex_prio_ceiling(ks);
             mutex_mark_inconsistent(ks);
-            *(volatile unsigned long *) &ks->owner =
-                SYNC_OWNER(cand) | mutex_waiting_bit_locked(c, key, ts, cand);
+            sync_word_store(
+                &ks->owner,
+                SYNC_OWNER(cand) | mutex_waiting_bit_locked(c, key, ts, cand));
             robust_word_stored(cand->process, cand->args.mu.mutex, ks);
             head = cand;
         }
@@ -1879,9 +1918,8 @@ static bool mutex_waiting_withdraw_locked(struct sync_chain *c,
 {
     if (mutex_waiting_bit_locked(c, key, ts, NULL))
         return false;
-    if (!mutex_word_special(*(volatile unsigned long *) &sync->owner))
-        atomic_clr_64((volatile unsigned long *) &sync->owner,
-                      RTMUX_SYNC_WAITING);
+    if (!mutex_word_special(sync_word_load(&sync->owner, SYNC_WORD_GONE)))
+        sync_word_clear(&sync->owner, RTMUX_SYNC_WAITING);
     return true;
 }
 
@@ -1890,7 +1928,7 @@ static bool mutex_waiting_withdraw_locked(struct sync_chain *c,
  */
 static bool mutex_owner_gone(sync_t *sync, unsigned long *owner)
 {
-    unsigned long word = *(volatile unsigned long *) &sync->owner;
+    unsigned long word = sync_word_load(&sync->owner, SYNC_WORD_GONE);
     thread_t *thp;
     bool gone;
 
@@ -1911,11 +1949,11 @@ static bool mutex_owner_gone(sync_t *sync, unsigned long *owner)
  */
 static bool mutex_fail_dead_owner(sync_t *sync, unsigned long owner)
 {
-    unsigned long word = *(volatile unsigned long *) &sync->owner;
+    unsigned long word = sync_word_load(&sync->owner, SYNC_WORD_GONE);
 
     while ((word & RTMUX_SYNC_OWNER_MASK) == owner) {
         unsigned long seen =
-            _mux_smp_cmpxchg_ul(&sync->owner, word, RTMUX_SYNC_NOTRECOVERABLE);
+            sync_word_cas_cold(sync, word, RTMUX_SYNC_NOTRECOVERABLE);
 
         if (seen == word) {
             mutex_clear_count(sync);
@@ -1945,8 +1983,8 @@ static int mutex_try_acquire_locked(thread_t *act,
          * register the owner only after publishing it (OWNER DEATH).
          */
         inject_mutex_lock_early(act->process);
-        atomic_or_64((volatile unsigned long *) &sync->owner,
-                     RTMUX_SYNC_WAITING);
+        if (sync_word_or(&sync->owner, RTMUX_SYNC_WAITING) == SYNC_WORD_GONE)
+            return MUTEX_GONE;
         if (mutex_robust(sync) || !mutex_owner_gone(sync, &owner))
             return rc;
         if (mutex_fail_dead_owner(sync, owner)) {
@@ -2102,6 +2140,7 @@ static bool mutex_lock_body(thread_t *act,
         kcall_err(act, EFAULT);
         return false;
     }
+    inject_sync_keyed_window(act);
     struct sync_chain *c = sync_chain_of(key);
 retry_contended:
     kspinlock_lock(&c->lock);
@@ -2160,7 +2199,7 @@ retry_contended:
         }
     }
     if (pi_enabled) {
-        unsigned long lent_to = *(volatile unsigned long *) &sync->owner;
+        unsigned long lent_to = sync_word_load(&sync->owner, SYNC_WORD_GONE);
 
         sync_turnstile_record_owner(ts, lent_to);
         sync_turnstile_bind_waiter(ts, act);
@@ -2198,8 +2237,7 @@ retry_contended:
             sync_turnstile_unbind_waiter_locked(c, act);
             bool waiting = mutex_waiting_bit_locked(c, key, ts, NULL);
             if (waiting && rc > 0) {
-                atomic_or_64((volatile unsigned long *) &sync->owner,
-                             RTMUX_SYNC_WAITING);
+                (void) sync_word_or(&sync->owner, RTMUX_SYNC_WAITING);
                 sync_turnstile_set_owner_thread_locked(ts, act, want, 0);
             } else if (!waiting) {
                 sync_turnstile_set_owner_thread_locked(ts, NULL, 0, 0);
@@ -2220,7 +2258,7 @@ retry_contended:
          * retake); the walk lent to the old one, so the new owner's loan comes
          * from the turnstile maximum, which counts this bound waiter.
          */
-        unsigned long now = *(volatile unsigned long *) &sync->owner;
+        unsigned long now = sync_word_load(&sync->owner, SYNC_WORD_GONE);
 
         sync_turnstile_record_owner(ts, now);
         if ((now & ~RTMUX_SYNC_WAITING) != (lent_to & ~RTMUX_SYNC_WAITING))
@@ -2243,7 +2281,7 @@ retry_contended:
      * Re-read under the chain lock: if free, take the mutex here, keeping
      * WAITING iff other waiters remain.
      */
-    unsigned long ow = *(volatile unsigned long *) &sync->owner;
+    unsigned long ow = sync_word_load(&sync->owner, SYNC_WORD_GONE);
     if ((ow & RTMUX_SYNC_OWNER_MASK) == RTMUX_SYNC_MUTEX_FREE) {
         /* No block means no scheduler wake barrier: pair the releaser's
          * fence-then-store (__mutex_release_owner) with an acquire fence.
@@ -2254,7 +2292,7 @@ retry_contended:
         sync_dequeue(c, act);
         unsigned long waiting = mutex_waiting_bit_locked(c, key, ts, NULL);
 
-        *(volatile unsigned long *) &sync->owner = want | waiting;
+        sync_word_store(&sync->owner, want | waiting);
         if (pi_enabled && waiting)
             sync_turnstile_set_owner_thread_locked(ts, act, want, 0);
         else if (pi_enabled) {
@@ -2310,12 +2348,12 @@ static __attribute__((noinline, cold)) void robust_relock_at_bound(
     thread_t *act,
     sync_t *sync)
 {
-    unsigned long owner = *(volatile unsigned long *) &sync->owner;
+    unsigned long owner = sync_word_load(&sync->owner, SYNC_WORD_GONE);
     struct robust_hold *rec = NULL;
     int rc;
 
     if ((owner & ~RTMUX_SYNC_WAITING) != SYNC_OWNER(act)) {
-        kcall_err(act, EAGAIN);
+        kcall_err(act, owner == SYNC_WORD_GONE ? EFAULT : EAGAIN);
         return;
     }
     rc = (act->flags & RTMUX_FLG_THR_ACQUIRE_MUTEX)
@@ -2422,6 +2460,7 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         kcall_err(act, EFAULT);
         return ENOERROR;
     }
+    inject_sync_keyed_window(act);
 
     if (mutex_robust(sync)) {
         bool unrecoverable;
@@ -2443,13 +2482,13 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
     int pi_enabled = mutex_pi_enabled(sync);
     thread_t *old_owner = sync_turnstile_owner_pin(ts);
     int ceiling_enabled =
-        (((unsigned long) sync->count & RTMUX_SYNC_PRIOCEILING) != 0);
+        ((sync_word_load(&sync->count, 0) & RTMUX_SYNC_PRIOCEILING) != 0);
 
     /* Another real owner self-served through the futex re-check and now owns
      * the wake duty; handing off again would create a second owner.
      * (Unreachable for PRIO_PROTECT: their unlock keeps owner == self here.)
      */
-    unsigned long cur = *(volatile unsigned long *) &sync->owner;
+    unsigned long cur = sync_word_load(&sync->owner, SYNC_WORD_GONE);
     unsigned long cur_owner = cur & RTMUX_SYNC_OWNER_MASK;
     if (cur_owner != RTMUX_SYNC_MUTEX_FREE && cur_owner != want) {
         kspinlock_unlock(&c->lock);
@@ -2457,6 +2496,8 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         if (old_owner)
             tthread_unpin(old_owner);
         robust_rec_put(act, rec);
+        if (cur == SYNC_WORD_GONE)
+            kcall_err(act, EFAULT);
         return ENOERROR;
     }
 
@@ -2468,7 +2509,7 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
     if (next) {
         unsigned long new_owner =
             SYNC_OWNER(next) | mutex_waiting_bit_locked(c, key, ts, NULL);
-        *(volatile unsigned long *) &sync->owner = new_owner;
+        sync_word_store(&sync->owner, new_owner);
         if (pi_enabled && ts)
             sync_turnstile_set_owner_thread_locked(ts, next, new_owner, 0);
         rec = NULL;
@@ -2499,7 +2540,7 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
          * sentinel or an id present no CAS can have won.
          */
         if (cur != RTMUX_SYNC_MUTEX_FREE)
-            *(volatile unsigned long *) &sync->owner = RTMUX_SYNC_MUTEX_FREE;
+            sync_word_store(&sync->owner, RTMUX_SYNC_MUTEX_FREE);
         kspinlock_unlock(&c->lock);
         sync_pi_recompute_owner(old_owner);
         if (ceiling_enabled)
@@ -2563,9 +2604,10 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
     }
 
     unsigned long want = SYNC_OWNER(act);
-    if ((*(volatile unsigned long *) &mutex->owner & RTMUX_SYNC_OWNER_MASK) !=
-        want) {
-        kcall_err(act, EPERM);
+    unsigned long owner = sync_word_load(&mutex->owner, SYNC_WORD_GONE);
+
+    if ((owner & RTMUX_SYNC_OWNER_MASK) != want) {
+        kcall_err(act, owner == SYNC_WORD_GONE ? EFAULT : EPERM);
         return ENOERROR;
     }
 
@@ -2580,6 +2622,7 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         kcall_err(act, EFAULT);
         return ENOERROR;
     }
+    inject_sync_keyed_window(act);
     struct sync_chain *cv_c = sync_chain_of(cv_key);
     struct sync_chain *mutex_c = sync_chain_of(mutex_key);
 
@@ -2607,6 +2650,19 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
 
     int same_chain = sync_lock_two(cv_c, mutex_c);
 
+    /* The mutex went since the probe: fail while act is still on no queue. If
+     * it goes later, act waits, and its wake fails on it (specialret).
+     */
+    if (sync_word_load(&mutex->owner, SYNC_WORD_GONE) == SYNC_WORD_GONE) {
+        if (!same_chain)
+            kspinlock_unlock(&mutex_c->lock);
+        kspinlock_unlock(&cv_c->lock);
+        robust_rec_put(act, mutex_rec);
+        act->timeout_flags = 0; /* not blocking: drop an armed timeout */
+        kcall_err(act, EFAULT);
+        return ENOERROR;
+    }
+
     /* ACQUIRE_MUTEX makes specialret relock args.mu.mutex on wake and add back
      * args.mu.incr, the saved depth. Only the full depth is cleared; the type
      * flags stay, because the handoff owner must see the real mutex type.
@@ -2614,12 +2670,13 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
     atomic_or(&act->flags, RTMUX_FLG_THR_ACQUIRE_MUTEX);
     act->debug_sync_mutex = (uintptr_t) mutex;
     act->args.mu.mutex = mutex;
-    long saved_mutex_count = mutex->count;
+    long saved_mutex_count = (long) sync_word_load(&mutex->count, 0);
     int bound_mutex_pi = (saved_mutex_count & RTMUX_SYNC_PRIOINHERIT) != 0;
     int bound_mutex_ceiling = (saved_mutex_count & RTMUX_SYNC_PRIOCEILING) != 0;
     unsigned long depth_mask = rtmux_sync_depth_mask(saved_mutex_count);
     act->args.mu.incr = (long) ((unsigned long) saved_mutex_count & depth_mask);
-    mutex->count = (long) ((unsigned long) saved_mutex_count & ~depth_mask);
+    sync_word_store(&mutex->count,
+                    (unsigned long) saved_mutex_count & ~depth_mask);
 
     sync_enqueue(cv_c, cv_key, act);
 
@@ -2643,14 +2700,14 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         unsigned long new_owner =
             SYNC_OWNER(mutex_next) |
             mutex_waiting_bit_locked(mutex_c, mutex_key, mutex_ts, NULL);
-        *(volatile unsigned long *) &mutex->owner = new_owner;
+        sync_word_store(&mutex->owner, new_owner);
         if (bound_mutex_pi && mutex_ts)
             sync_turnstile_set_owner_thread_locked(mutex_ts, mutex_next,
                                                    new_owner, 0);
         mutex_rec = NULL;
     } else {
         if (!mutex_unrecoverable)
-            *(volatile unsigned long *) &mutex->owner = RTMUX_SYNC_MUTEX_FREE;
+            sync_word_store(&mutex->owner, RTMUX_SYNC_MUTEX_FREE);
         if (bound_mutex_pi && mutex_ts) {
             sync_turnstile_set_owner_thread_locked(mutex_ts, NULL, 0, 0);
             sync_turnstile_free_idle_locked(mutex_c, mutex_ts);
@@ -2754,17 +2811,16 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
 
     long c;
     do {
-        c = *(volatile long *) &sem->count;
+        c = (long) sync_word_load(&sem->count, SYNC_WORD_GONE);
         if (c <= 0)
             break;
-    } while (_mux_smp_cmpxchg_ul((unsigned long *) &sem->count,
-                                 (unsigned long) c,
-                                 (unsigned long) (c - 1)) != (unsigned long) c);
+    } while (sync_word_cas(&sem->count, (unsigned long) c,
+                           (unsigned long) (c - 1)) != (unsigned long) c);
     if (c > 0)
         return ENOERROR;
 
     if (try) {
-        kcall_err(act, EAGAIN);
+        kcall_err(act, c == (long) SYNC_WORD_GONE ? EFAULT : EAGAIN);
         return ENOERROR;
     }
 
@@ -2773,19 +2829,21 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
         kcall_err(act, EFAULT);
         return ENOERROR;
     }
+    inject_sync_keyed_window(act);
     struct sync_chain *ch = sync_chain_of(key);
     kspinlock_lock(&ch->lock);
 
     /* Re-check under the chain lock against a racing sem_post. */
     do {
-        c = *(volatile long *) &sem->count;
+        c = (long) sync_word_load(&sem->count, SYNC_WORD_GONE);
         if (c <= 0)
             break;
-    } while (_mux_smp_cmpxchg_ul((unsigned long *) &sem->count,
-                                 (unsigned long) c,
-                                 (unsigned long) (c - 1)) != (unsigned long) c);
-    if (c > 0) {
+    } while (sync_word_cas(&sem->count, (unsigned long) c,
+                           (unsigned long) (c - 1)) != (unsigned long) c);
+    if (c > 0 || c == (long) SYNC_WORD_GONE) {
         kspinlock_unlock(&ch->lock);
+        if (c <= 0)
+            kcall_err(act, EFAULT);
         return ENOERROR;
     }
 
@@ -2801,7 +2859,6 @@ int kdecl ksys_sync_sem_post(thread_t *act,
 {
     sync_t *sem = kap->sync;
     int rc;
-    (void) act;
 
     rc = sync_probe(act, sem);
     if (rc) {
@@ -2814,6 +2871,7 @@ int kdecl ksys_sync_sem_post(thread_t *act,
         kcall_err(act, EFAULT);
         return ENOERROR;
     }
+    inject_sync_keyed_window(act);
     struct sync_chain *c = sync_chain_of(key);
     kspinlock_lock(&c->lock);
 
@@ -2825,8 +2883,11 @@ int kdecl ksys_sync_sem_post(thread_t *act,
         ready(next);
     } else {
         /* Atomic add: the wait fast path decrements without this lock. */
-        (void) __atomic_fetch_add(&sem->count, 1, __ATOMIC_SEQ_CST);
+        unsigned long old = sync_word_add(&sem->count, 1);
+
         kspinlock_unlock(&c->lock);
+        if (old == SYNC_WORD_GONE)
+            kcall_err(act, EFAULT);
     }
     return ENOERROR;
 }
@@ -2900,16 +2961,16 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
             kcall_err(act, EINVAL);
             return ENOERROR;
         }
-        sync->owner = RTMUX_SYNC_COND;
-        sync->count = clockid;
+        sync_word_store(&sync->owner, RTMUX_SYNC_COND);
+        sync_word_store(&sync->count, (unsigned long) clockid);
         break;
     }
     case RTMUX_SYNC_SEM:
-        sync->owner = RTMUX_SYNC_SEM;
+        sync_word_store(&sync->owner, RTMUX_SYNC_SEM);
         /* the caller set count to the initial value */
         break;
     case RTMUX_SYNC_MUTEX_FREE:
-        sync->count = RTMUX_SYNC_PRIONONE;
+        sync_word_store(&sync->count, RTMUX_SYNC_PRIONONE);
         if (attr) {
             int protocol = attr->protocol;
 
@@ -2931,10 +2992,10 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
             }
             switch (protocol) {
             case PTHREAD_PRIO_INHERIT:
-                sync->count = RTMUX_SYNC_PRIOINHERIT;
+                sync_word_store(&sync->count, RTMUX_SYNC_PRIOINHERIT);
                 break;
             case PTHREAD_PRIO_NONE:
-                sync->count = RTMUX_SYNC_PRIONONE;
+                sync_word_store(&sync->count, RTMUX_SYNC_PRIONONE);
                 break;
             case PTHREAD_PRIO_PROTECT:
                 if (attr->prioceiling <= 0 ||
@@ -2945,16 +3006,18 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
                 }
 
                 /* pthread_mutex_init() clears NONRECURSIVE for RECURSIVE. */
-                sync->count = RTMUX_SYNC_NONRECURSIVE | RTMUX_SYNC_PRIOCEILING |
-                              ((unsigned long) attr->prioceiling
-                               << RTMUX_SYNC_CEIL_SHIFT);
+                sync_word_store(&sync->count,
+                                RTMUX_SYNC_NONRECURSIVE |
+                                    RTMUX_SYNC_PRIOCEILING |
+                                    ((unsigned long) attr->prioceiling
+                                     << RTMUX_SYNC_CEIL_SHIFT));
                 break;
             default:
                 kcall_err(act, EINVAL);
                 return ENOERROR;
             }
         }
-        sync->owner = RTMUX_SYNC_MUTEX_FREE;
+        sync_word_store(&sync->owner, RTMUX_SYNC_MUTEX_FREE);
         break;
     default:
         kcall_err(act, EINVAL);
@@ -2977,8 +3040,8 @@ int kdecl ksys_sync_destroy(thread_t *act, struct kcall_args_sync_destroy *kap)
         return ENOERROR;
     }
 
-    sync->owner = RTMUX_SYNC_DESTROYED;
-    sync->count = 0;
+    sync_word_store(&sync->owner, RTMUX_SYNC_DESTROYED);
+    sync_word_store(&sync->count, 0);
     {
         sync_key_t key;
 
@@ -3020,18 +3083,19 @@ int kdecl ksys_sync_mutex_revive(thread_t *act,
     }
 
     if (mutex_robust(sync)) {
-        kcall_err(act, EINVAL);
+        kcall_err(act, mutex_count_gone(sync) ? EFAULT : EINVAL);
         return ENOERROR;
     }
-    if (sync->owner == RTMUX_SYNC_DEAD ||
-        sync->owner == RTMUX_SYNC_MUTEX_FREE ||
-        sync->owner == RTMUX_SYNC_INITIALIZER) {
+    unsigned long owner = sync_word_load(&sync->owner, SYNC_WORD_GONE);
+
+    if (owner == RTMUX_SYNC_DEAD || owner == RTMUX_SYNC_MUTEX_FREE ||
+        owner == RTMUX_SYNC_INITIALIZER) {
         /* A stale DEAD word may have queued waiters: register the owner. */
         (void) sync_track_owner(act);
-        sync->owner = SYNC_OWNER(act);
-        sync->count = 0;
+        sync_word_store(&sync->owner, SYNC_OWNER(act));
+        sync_word_store(&sync->count, 0);
         return ENOERROR;
     }
-    kcall_err(act, EBUSY);
+    kcall_err(act, owner == SYNC_WORD_GONE ? EFAULT : EBUSY);
     return ENOERROR;
 }
