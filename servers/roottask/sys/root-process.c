@@ -172,6 +172,7 @@ static session_t *root_process_release(root_process_t *tmp)
     root_proc_name_set(tmp, NULL);
     proc_pgrp_reap(pid);
     memcap_process_fini(tmp);
+    proc_wait_free_slot(tmp);
     proc_slot_tag(tmp, 0);
     return root_process_clear(tmp, pid);
 }

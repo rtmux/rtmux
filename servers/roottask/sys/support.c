@@ -487,6 +487,17 @@ void proc_object_free(soul_t *soulp, void *ptr)
     pthread_mutex_unlock(&object_allocator_mutex);
 }
 
+/* The objects of a roottask soul in use, read under the allocator mutex. */
+unsigned proc_object_used(soul_t *soulp)
+{
+    unsigned used;
+
+    pthread_mutex_lock(&object_allocator_mutex);
+    used = soulp->used;
+    pthread_mutex_unlock(&object_allocator_mutex);
+    return used;
+}
+
 /* Unlock a process (if pid is nonzero) and propagate an error code.
  *
  * Convenience for handler error paths that hold a root_proc_lock. Parameters:

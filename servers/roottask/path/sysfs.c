@@ -276,11 +276,12 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "pa.largest_free_run=%llu\nroottask.heap_used=%zu\n"
                    "roottask.heap_size=%zu\nroottask.heap_largest=%zu\n"
                    "roottask.loader_context_bytes=%zu\n"
-                   "roottask.loader_context_failures=%u\n",
+                   "roottask.loader_context_failures=%u\n"
+                   "roottask.wait_entries=%u\n",
                    pte_rollback_pages(), (unsigned long long) free_bytes,
                    (unsigned long long) largest_run, hs.used, hs.arena,
                    hs.largest, loader_context_bytes(),
-                   loader_context_failures());
+                   loader_context_failures(), proc_wait_entries());
     }
     {
         ioserv_reply_counters_t rcs;

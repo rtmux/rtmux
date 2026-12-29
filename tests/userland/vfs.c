@@ -2005,6 +2005,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "pa.largest_free_run") % 4096 == 0 &&
               kstats_get(snap, "roottask.loader_context_bytes") >= 20480 &&
               kstats_get(snap, "roottask.loader_context_failures") >= 0 &&
+              kstats_get(snap, "roottask.wait_entries") >= 0 &&
               kstats_get(snap, "vm.rollback_pages") >= 0 &&
               kstats_get(snap, "ioserv.disconnects") >= 0 &&
               kstats_get(snap, "thread.live") > 0 &&
@@ -2065,7 +2066,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "timer.expiry.walk_instret") >= 0 &&
               kstats_get(snap, "timer.expiry.recompute_instret") >= 0 &&
               kstats_get(snap, "timer.expiry.drain_instret") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 61 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 62 +
                               (size_t) rt_heap + (size_t) precheck_fields +
                               (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",

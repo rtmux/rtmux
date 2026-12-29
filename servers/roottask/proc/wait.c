@@ -453,18 +453,31 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     return proc_error(IOSERV_NOREPLY, locked_pid);
 }
 
-/* proc_wait_drop_locked — free pid's queued waits, unanswered: exec destroyed
- * the threads that made them (with no unblock), and a thread of the new image
- * can have one's id and so its rcvid, which an entry left queued would answer.
- * Under root_proc_lock(pid), before the new image runs. The binding the waits
- * shared stays, as one a destroyed waiter leaves.
+/* The wait entries in use: waits queued on their process and not yet answered
+ * or dropped, for /sys/kstats (roottask.wait_entries).
  */
-void proc_wait_drop_locked(pid_t pid)
+unsigned proc_wait_entries(void)
+{
+    return proc_object_used(&wait_souls);
+}
+
+/* Free the waits queued on tmp, unanswered. Exec calls it for the old image,
+ * under the process lock before the new image runs: exec destroyed the threads
+ * that made them (with no unblock), and a thread of the new image can have
+ * one's id and so its rcvid, which an entry left queued would answer; the
+ * binding the waits shared stays, as one a destroyed waiter leaves. The slot's
+ * release calls it before it clears the slot (root_process_release): the
+ * threads of a destroyed process die with no unblock too (wait_unblock passes
+ * over a terminating process). The release, not proc_exit beside the other
+ * lists a process owns, so that a destroy that skips proc_exit, and the release
+ * of a stale generation when the slot is claimed again, free them as well.
+ */
+void proc_wait_free_slot(root_process_t *tmp)
 {
     struct wait_entry *wap;
 
-    while ((wap = root_proc(pid)->wap)) {
-        root_proc(pid)->wap = wap->next;
+    while ((wap = tmp->wap)) {
+        tmp->wap = wap->next;
         proc_object_free(&wait_souls, wap);
     }
 }

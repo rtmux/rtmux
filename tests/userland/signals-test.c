@@ -471,6 +471,7 @@ static int eintr_remote_child(void);
 static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
 static int wait_many_child(void);
+static int wait_dead_child(int report_fd);
 static int waitid_bad_args(int with_child);
 
 int kill_child(int argc, char **argv)
@@ -501,6 +502,12 @@ int kill_child(int argc, char **argv)
         return eintr_remote_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-many"))
         return wait_many_child();
+    if (argc == 3 && !strcmp(argv[1], "--kill-wait-dead"))
+        return wait_dead_child(atoi(argv[2]));
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-sleeper")) {
+        sleep(30); /* killed with its group long before */
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--kill-waitid-args"))
         return waitid_bad_args(atoi(argv[2]));
     if (argc >= 3 && !strcmp(argv[1], "--kill-jc"))
@@ -2701,6 +2708,114 @@ static int wait_many_child(void)
     return rc;
 }
 
+/* A process killed with waits queued: roottask must free them with it. */
+#define WAIT_DEAD_WAITERS 2
+
+static void *wait_dead_waiter(void *arg)
+{
+    int st;
+
+    (void) waitpid(*(pid_t *) arg, &st, 0);
+    return NULL;
+}
+
+/* Spawn /bin/syscall_testing with argv in a process group of its own: its pid,
+ * or -1.
+ */
+static pid_t wait_dead_spawn(char *const argv[])
+{
+    posix_spawnattr_t attr;
+    pid_t pid;
+    int rc;
+
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, &attr, argv, NULL);
+    posix_spawnattr_destroy(&attr);
+    return rc == 0 ? pid : -1;
+}
+
+/* The process --kill-wait-dead runs: a child that sleeps in a group of its own
+ * (so it outlives this process, whose waits its exit would otherwise answer),
+ * WAIT_DEAD_WAITERS threads blocked in waitpid for it, then its pid written to
+ * report_fd (which the sleeper does not inherit) and a sleep that the test's
+ * SIGKILL ends.
+ */
+static int wait_dead_child(int report_fd)
+{
+    static pid_t sleeper;
+    char *argv[] = {"syscall_testing", "--kill-wait-sleeper", NULL};
+    pthread_t t[WAIT_DEAD_WAITERS];
+
+    if (fcntl(report_fd, F_SETFD, FD_CLOEXEC) != 0)
+        return 100;
+    if ((sleeper = wait_dead_spawn(argv)) < 0)
+        return 101;
+    for (int i = 0; i < WAIT_DEAD_WAITERS; i++) {
+        if (pthread_create(&t[i], NULL, wait_dead_waiter, &sleeper) != 0 ||
+            !test_thread_blocked(t[i], STATE_REPLY))
+            return 102 + i;
+    }
+    if (write(report_fd, &sleeper, sizeof sleeper) != (ssize_t) sizeof sleeper)
+        return 110;
+    sleep(30);
+    return 0;
+}
+
+/* The waits a process has queued when it is killed are freed with it, while
+ * the child they wait for lives on: the count of queued waits
+ * (roottask.wait_entries) goes back to where it was.
+ */
+static void test_wait_dead_parent(void)
+{
+    static const char name[] = "waitpid: a killed waiter's queued waits are freed";
+    static const char *const key = "roottask.wait_entries";
+    char fdarg[16];
+    char *argv[] = {"syscall_testing", "--kill-wait-dead", fdarg, NULL};
+    long before = -1, held = -1, after = -1;
+    pid_t pid, sleeper = -1;
+    bool queued = false, reaped;
+    int fds[2], st;
+    char why[160];
+
+    if (kstats_quiet(-1, &key, &before, 1) != 0) {
+        test_fail(name, "no roottask.wait_entries in /sys/kstats");
+        return;
+    }
+    if (pipe(fds) != 0) {
+        test_fail(name, "fixture: pipe");
+        return;
+    }
+    snprintf(fdarg, sizeof fdarg, "%d", fds[1]);
+    pid = wait_dead_spawn(argv);
+    (void) close(fds[1]); /* the child's death reads as end of file */
+
+    /* A waiter shows as reply-blocked once roottask has its request, which may
+     * be before the wait is queued: kstats_wait gives the count time to show
+     * both.
+     */
+    if (pid > 0 && test_read_full(fds[0], &sleeper, sizeof sleeper, 5000))
+        queued = kstats_wait(-1, key, before + WAIT_DEAD_WAITERS, 1, &held) == 0;
+    reaped = pid > 0 && test_kill_reap_ms(pid, &st, 5000) && WIFSIGNALED(st) &&
+             WTERMSIG(st) == SIGKILL;
+    bool freed = reaped && kstats_wait(-1, key, before, 0, &after) == 0;
+
+    if (sleeper > 0)
+        (void) kill(sleeper, SIGKILL); /* not ours to reap: init's now */
+    (void) close(fds[0]);
+    snprintf(why, sizeof why, "%squeued waits %ld before, %ld held, %ld after",
+             queued && reaped
+                 ? ""
+                 : "fixture: the waits were not queued, or the waiter not "
+                   "reaped: ",
+             before, held, after);
+    if (!queued || !reaped)
+        test_fail(name, why);
+    else
+        check(freed, name, why);
+}
+
 static void test_wait_many_children(void)
 {
     static const char name[] =
@@ -3229,6 +3344,7 @@ void test_signals(void)
     test_waitpid_shared_binding();
     test_waitpid_nohang_no_eintr();
     test_wait_many_children();
+    test_wait_dead_parent();
     test_waitid_bad_args();
     test_jobctl();
 }
