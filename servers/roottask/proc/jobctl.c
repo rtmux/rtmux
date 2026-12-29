@@ -626,21 +626,10 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
         case _JOBCTL_CONTINUED:
             return jc_state(caller, arg, arg2);
         case _JOBCTL_TTYMASK:
-            /* Under the lock, so the store cannot land in a slot reused for
-             * another process; atomic, as exec clears it without.
-             */
-            if (!root_proc_lock(caller))
-                return ESRCH;
-            __atomic_store_n(
-                &root_proc(caller)->tty_hold,
-                (unsigned) arg2 & (_JOBCTL_HOLD_TTIN | _JOBCTL_HOLD_TTOU),
-                __ATOMIC_RELAXED);
-            root_proc_unlock(caller);
-            return EOK;
         case _JOBCTL_CHLDMASK:
             if (!root_proc_lock(caller))
                 return ESRCH;
-            proc_slot_chld_hold(caller, (unsigned) arg2, ctp->rcvid);
+            proc_slot_hold(caller, (unsigned) arg, (unsigned) arg2, ctp->rcvid);
             root_proc_unlock(caller);
             return EOK;
         default:

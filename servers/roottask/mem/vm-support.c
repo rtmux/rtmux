@@ -162,27 +162,35 @@ void proc_slot_new_image(pid_t pid)
     CRASHCHECK(r != EOK);
 }
 
-/* Set pid's SIGCHLD bits (root_process_t.chld_hold), under the mutex exec's
- * commit holds when it sets them for the new image (rcvid -1). A report from a
+/* Set pid's SIGTTIN/SIGTTOU or SIGCHLD bits (root_process_t.tty_hold or
+ * chld_hold, for which = _JOBCTL_TTYMASK or _JOBCTL_CHLDMASK), under the mutex
+ * exec holds when it sets them for the new image (rcvid -1). A report from a
  * thread (its rcvid) counts only while that thread still waits on that report:
- * exec destroys the old image's other threads before its commit, so a report
- * one of them sent cannot land on the new image after the commit set it, even
- * where a new thread has the old one's id and so its rcvid.
+ * exec destroys the old image's other threads before it sets them, so a report
+ * one of them sent cannot land on the new image after that, even where a new
+ * thread has the old one's id and so its rcvid.
  */
-void proc_slot_chld_hold(pid_t pid, unsigned bits, int rcvid)
+void proc_slot_hold(pid_t pid, unsigned which, unsigned bits, int rcvid)
 {
     root_process_t *tmp = root_proc(pid);
     struct _proc_jobctl m;
     int r;
 
-    mm_mutex_lock_checked("proc_slot_chld_hold", pid, tmp);
+    CRASHCHECK(which != _JOBCTL_TTYMASK && which != _JOBCTL_CHLDMASK);
+    mm_mutex_lock_checked("proc_slot_hold", pid, tmp);
     if (rcvid == -1 ||
         (msg_read(rcvid, &m, sizeof m, 0) == (ssize_t) sizeof m &&
          m.type == _PROC_JOBCTL && m.subtype == _PROC_JOBCTL_STATE &&
-         m.arg == _JOBCTL_CHLDMASK && (unsigned) m.arg2 == bits))
-        __atomic_store_n(&tmp->chld_hold,
-                         (unsigned char) (bits & _JOBCTL_CHLD_MASK),
-                         __ATOMIC_RELAXED);
+         m.arg == (int) which && (unsigned) m.arg2 == bits)) {
+        if (which == _JOBCTL_TTYMASK)
+            __atomic_store_n(&tmp->tty_hold,
+                             bits & (_JOBCTL_HOLD_TTIN | _JOBCTL_HOLD_TTOU),
+                             __ATOMIC_RELAXED);
+        else
+            __atomic_store_n(&tmp->chld_hold,
+                             (unsigned char) (bits & _JOBCTL_CHLD_MASK),
+                             __ATOMIC_RELAXED);
+    }
     r = pthread_mutex_unlock(&mm_mux);
     CRASHCHECK(r != EOK);
 }
