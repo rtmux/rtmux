@@ -393,10 +393,10 @@ static size_t synth_kstats(char *buf, size_t cap)
         proc_exit_reap_stats(&reap_max, &reap_slow, &repeats);
         kstats_put(&o,
                    "exit.reap_max_ns=%llu\nexit.reap_over_100ms=%llu\n"
-                   "exit.terminate_repeats=%llu\n",
+                   "exit.terminate_repeats=%llu\nexit.lost_notices=%llu\n",
                    (unsigned long long) reap_max,
-                   (unsigned long long) reap_slow,
-                   (unsigned long long) repeats);
+                   (unsigned long long) reap_slow, (unsigned long long) repeats,
+                   (unsigned long long) proc_reaper_lost());
     }
     if (rc == EOK) {
         const struct kstat_timer_expiry *e = &ks.expiry;

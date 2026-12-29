@@ -605,6 +605,8 @@ void inject_pi_walk_owner_window(const thread_t *waiter);
 void inject_pi_cycle_confirm_window(const thread_t *waiter);
 void inject_sync_keyed_window(const thread_t *act);
 void inject_sync_probed_window(const thread_t *act);
+bool inject_reap_held(const process_t *prp);
+bool inject_drop_death_notice(const process_t *prp);
 void inject_notification_lend_window(void);
 void inject_stop_window(const thread_t *thp);
 void inject_exit_heir_window(const process_t *prp);
@@ -1015,6 +1017,16 @@ static inline void inject_sync_keyed_window(const thread_t *act)
 static inline void inject_sync_probed_window(const thread_t *act)
 {
     (void) act;
+}
+static inline bool inject_reap_held(const process_t *prp)
+{
+    (void) prp;
+    return false;
+}
+static inline bool inject_drop_death_notice(const process_t *prp)
+{
+    (void) prp;
+    return false;
 }
 static inline void inject_notification_lend_window(void) {}
 static inline void inject_stop_window(const thread_t *thp)

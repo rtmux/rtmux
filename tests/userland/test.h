@@ -238,6 +238,7 @@ int test_long_send_destroy(void);
 int test_kill_slow_reap(void);
 int test_exit_thread_report(void);
 int test_exit_never_dying(void);
+int test_lost_death_notice(void);
 int exit_hold_child(void);
 int test_exit_unmap_failure(void);
 int query_reap_race(void);

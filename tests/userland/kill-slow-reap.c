@@ -29,6 +29,12 @@
  * bound, answer the kill, and leave the exit to its retry timer, which must
  * reap the victim once the hold is lifted.
  *
+ * lost_death_notice (--lost-death-notice) drops the notification roottask is due
+ * when a killed victim's last thread is gone: roottask's reaper must find the
+ * victim, count one lost notice and end it, and leave a live process alone. It
+ * then holds the reap of a second victim's last thread for longer than the
+ * reaper takes to be sure: that one is only slow, and nothing may be counted.
+ *
  * Needs CONFIG_DEBUG_INJECT (skipped without it).
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -569,5 +575,92 @@ int test_exit_never_dying(void)
               have_line && reaped && WIFSIGNALED(status) &&
               WTERMSIG(status) == SIGKILL,
           name, detail);
+    return 0;
+}
+
+/* The reaper is sure after two passes five seconds apart; a loaded host adds.
+ * The hold is the longest there is, and spans two passes.
+ */
+#define LN_LIMIT_NS 30000000000ULL
+#define LN_HOLD_MS 10000
+
+static pid_t ln_spawn(void)
+{
+    char *argv[] = {"syscall_testing", "--slow-reap-child", NULL};
+    pid_t pid;
+
+    return posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) == 0
+               ? pid
+               : -1;
+}
+
+/* Kill pid; the ms until it was reaped as SIGKILL and gone, or -1. */
+static long ln_kill(pid_t pid)
+{
+    uint64_t t0 = sr_now_ms();
+    int status = 0;
+
+    (void) kill(pid, SIGKILL);
+    if (!kb_reap(pid, &status, LN_LIMIT_NS) || !WIFSIGNALED(status) ||
+        WTERMSIG(status) != SIGKILL)
+        return -1;
+    while (!kb_process_gone(pid)) {
+        if ((sr_now_ms() - t0) * 1000000ULL > LN_LIMIT_NS)
+            return -1;
+        sleep_ms(5);
+    }
+    return (long) (sr_now_ms() - t0);
+}
+
+int test_lost_death_notice(void)
+{
+    static const char lost_name[] = "a process whose death notice is lost is ended";
+    static const char slow_name[] = "a slow reap is not taken for a lost notice";
+    char arg[16], ms[16], detail[160];
+    long before, after, took;
+    pid_t pid, live;
+    int taken, alive;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+
+    before = kstats_value("exit.lost_notices");
+    live = ln_spawn();
+    pid = ln_spawn();
+    snprintf(arg, sizeof arg, "%d", (int) pid);
+    if (before < 0 || live == -1 || pid == -1 ||
+        inject_run("drop-death-notice", arg, NULL) != 0) {
+        test_fail(lost_name, "fixture: no counter, victim or arm");
+        if (pid != -1)
+            (void) ln_kill(pid);
+    } else {
+        took = ln_kill(pid);
+        taken = inject_run("drop-death-notice", "0", NULL) == 0;
+        after = kstats_value("exit.lost_notices");
+        alive = waitpid(live, NULL, WNOHANG) == 0 && !kb_process_gone(live);
+        snprintf(detail, sizeof detail,
+                 "gone after %ld ms, notice %s, counted %ld, other process %s",
+                 took, taken ? "dropped" : "not dropped", after - before,
+                 alive ? "alive" : "gone");
+        printf("  INFO  %s: %s\n", lost_name, detail);
+        check(took >= 0 && taken && after == before + 1 && alive, lost_name, detail);
+    }
+
+    before = kstats_value("exit.lost_notices");
+    if (live != -1) {
+        snprintf(arg, sizeof arg, "%d", (int) live);
+        snprintf(ms, sizeof ms, "%d", LN_HOLD_MS);
+        if (inject_run("hold-reap", arg, ms) != 0) {
+            test_fail(slow_name, "fixture: arm failed");
+            (void) ln_kill(live);
+        } else {
+            took = ln_kill(live);
+            after = kstats_value("exit.lost_notices");
+            snprintf(detail, sizeof detail, "gone after %ld ms of a %d ms hold, counted %ld",
+                     took, LN_HOLD_MS, after - before);
+            printf("  INFO  %s: %s\n", slow_name, detail);
+            check(took >= LN_HOLD_MS * 3 / 4 && after == before, slow_name, detail);
+        }
+    }
     return 0;
 }

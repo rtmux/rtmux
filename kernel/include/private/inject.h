@@ -859,6 +859,19 @@ enum {
  */
 #define INJECT_OP_STALL_SYNC_KEYED 268
 
+/* DROP_DEATH_NOTICE(pid): the notification roottask is due when pid's last
+ * thread is gone is not sent. pid 0: ret 0 if the last arm was taken, else
+ * EAGAIN.
+ */
+#define INJECT_OP_DROP_DEATH_NOTICE 269
+
+/* HOLD_REAP(pid, ms): for ms milliseconds, the reap of a pid thread that has
+ * left the thread vector stays queued. No hart waits for it: a spin on the boot
+ * hart would hold every timer too. Nothing is held where a reap is never
+ * queued: with timers disabled, or while thread-destroy statistics are on.
+ */
+#define INJECT_OP_HOLD_REAP 270
+
 /* STALL_SYNC_PROBED(pid, ms): as STALL_SYNC_KEYED, at the next mutex lock,
  * unlock or condition wait by pid that has checked its words and not yet read
  * any of them. The hold turns interrupts on, off until then.

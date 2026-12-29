@@ -187,6 +187,10 @@ int proc_terminate(message_context_t *ctp,
                    unsigned flags,
                    void *handle);
 void proc_terminate_pid(pid_t pid);
+
+/* reaper.c */
+void proc_reaper_pass(void);
+uint64_t proc_reaper_lost(void);
 int ProcessExitMark(pid_t pid, int exit_status);
 int ProcessDestroyChancons(pid_t pid, int type_filter);
 int ProcessDestroyFdcons(pid_t pid);

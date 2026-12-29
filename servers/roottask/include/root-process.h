@@ -309,6 +309,14 @@ static inline pid_t root_slot_pid(unsigned i)
     return __atomic_load_n(&root_process[i].pid, __ATOMIC_RELAXED);
 }
 
+/* cleanup of pid's slot (enum root_cleanup) read without root_proc_lock(pid),
+ * as a hint.
+ */
+static inline unsigned char root_proc_cleanup(pid_t pid)
+{
+    return __atomic_load_n(&root_proc(pid)->cleanup, __ATOMIC_RELAXED);
+}
+
 /* exit_begun of pid's slot read without root_proc_lock(pid), as a hint: an
  * atomic load, so that it pairs with the locked write.
  */
