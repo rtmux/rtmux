@@ -24,6 +24,7 @@ void ioserv_notify_init(ioserv_notify_t *nop)
     for (i = 0; i < IOSERV_NOTIFY_COUNT; i++) {
         nop[i].cnt = INT_MAX;
         nop[i].list = NULL;
+        nop[i].hold = NULL;
     }
 }
 
@@ -55,13 +56,43 @@ static void notify_recount(ioserv_notify_t *nop)
             nop->cnt = event->cnt;
 }
 
-/* Unlink and free the node *pp points at. */
-static void notify_drop(ioserv_notify_event_t **pp)
+/* Unlink and free the node *pp on nop points at. */
+static void notify_drop(ioserv_notify_t *nop, ioserv_notify_event_t **pp)
 {
     ioserv_notify_event_t *event = *pp;
 
     *pp = event->next;
+    if (nop->hold)
+        nop->hold(event, 0);
     free(event);
+}
+
+/* The lists a request with flags names (bit i for list i): each condition in
+ * either form, or the out-of-band list alone when it names none.
+ */
+static unsigned notify_lists(unsigned flags)
+{
+    unsigned all = (1u << IOSERV_NOTIFY_COUNT) - 1u;
+
+    flags = ((flags & ~(unsigned) _NOTIFY_COND_EXTEN) | flags >> 28) & all;
+    return flags ? flags : 1u << IOSERV_NOTIFY_OBAND;
+}
+
+/* Free the caller's nodes on the lists in mask. */
+static void notify_cancel(const ioserv_context_t *ctp,
+                          ioserv_notify_t *nop,
+                          unsigned mask)
+{
+    for (int i = 0; i < IOSERV_NOTIFY_COUNT; i++) {
+        ioserv_notify_event_t **pp;
+
+        if (!(mask & (1u << i)))
+            continue;
+        if (*(pp = notify_find(ctp, &nop[i]))) {
+            notify_drop(&nop[i], pp);
+            notify_recount(&nop[i]);
+        }
+    }
 }
 
 /* Reply with the satisfied conditions sat (in the client's form, ext) and the
@@ -137,7 +168,8 @@ int ioserv_notify(ioserv_context_t *ctp,
     flags |= flags >> 28;
     flags &= (1u << _NOTIFY_MAXCOND) - 1u;
     for (i = 0; i < IOSERV_NOTIFY_COUNT && flags; i++, flags >>= 1) {
-        ioserv_notify_event_t **pp;
+        ioserv_notify_event_t **pp, old;
+        int rearm = 0;
 
         if (!(flags & 1u))
             continue;
@@ -154,14 +186,7 @@ int ioserv_notify(ioserv_context_t *ctp,
                     /* All or nothing: a failed arm leaves no list of this call
                      * armed for the client, which is told to retry.
                      */
-                    for (int j = 0; j < i; j++) {
-                        if (!(passed & (1u << j)))
-                            continue;
-                        if (*(pp = notify_find(ctp, &nop[j]))) {
-                            notify_drop(pp);
-                            notify_recount(&nop[j]);
-                        }
-                    }
+                    notify_cancel(ctp, nop, passed & ((1u << i) - 1u));
                     return ENOMEM;
                 }
                 event->rcvid = ctp->rcvid;
@@ -171,20 +196,29 @@ int ioserv_notify(ioserv_context_t *ctp,
                     nop[i].cnt = INT_MAX; /* a zeroed list holds no arm */
                 event->next = nop[i].list;
                 nop[i].list = event;
+            } else {
+                old = *event;
+                rearm = 1;
             }
             event->flags = ext;
+            event->prio = ctp->info.priority;
             event->event = msg->i.event;
             event->cnt = action == _NOTIFY_ACTION_TRANARM ? 0
                          : notifycnts                     ? notifycnts[i]
                                                           : 1;
             if (event->cnt < nop[i].cnt)
                 nop[i].cnt = event->cnt;
+            if (nop[i].hold) {
+                nop[i].hold(event, 1);
+                if (rearm)
+                    nop[i].hold(&old, 0);
+            }
         } else if (*pp) {
             /* Ready now, the poll pass, or an arm with no event (the disarm
              * idiom): drop what an earlier pass left. Nothing is allocated
              * here, so this path cannot fail.
              */
-            notify_drop(pp);
+            notify_drop(&nop[i], pp);
             notify_recount(&nop[i]);
         }
     }
@@ -219,7 +253,7 @@ void ioserv_notify_trigger(ioserv_notify_t *nop, int cnt, int index)
             }
             /* One-shot: a poller re-arms on its next pass if it must wait. */
             (void) msg_deliver_event(event->rcvid, &event->event);
-            notify_drop(pp);
+            notify_drop(nop, pp);
             continue;
         }
         if (nop->cnt > event->cnt)
@@ -239,7 +273,7 @@ void ioserv_notify_remove(const ioserv_context_t *ctp, ioserv_notify_t *nop)
         while (*pp) {
             if (!ctp || ((*pp)->scoid == ctp->info.scoid &&
                          (*pp)->coid == ctp->info.coid)) {
-                notify_drop(pp);
+                notify_drop(&nop[i], pp);
                 dropped = 1;
             } else {
                 pp = &(*pp)->next;
@@ -248,4 +282,22 @@ void ioserv_notify_remove(const ioserv_context_t *ctp, ioserv_notify_t *nop)
         if (dropped)
             notify_recount(&nop[i]);
     }
+}
+
+unsigned ioserv_notify_mine(const ioserv_context_t *ctp,
+                            const ioserv_notify_t *nop)
+{
+    unsigned mask = 0;
+
+    for (int i = 0; i < IOSERV_NOTIFY_COUNT; i++)
+        if (*notify_find(ctp, (ioserv_notify_t *) &nop[i]))
+            mask |= 1u << i;
+    return mask;
+}
+
+void ioserv_notify_cancel(const ioserv_context_t *ctp,
+                          ioserv_notify_t *nop,
+                          unsigned flags)
+{
+    notify_cancel(ctp, nop, notify_lists(flags));
 }

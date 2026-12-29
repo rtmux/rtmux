@@ -19,6 +19,8 @@ int rtmux_lkl_start_kernel(const char *name,
                            const char *cmdline);
 size_t rtmux_lkl_text_format(char *buf, size_t bufsz, const char *fmt, ...);
 int rtmux_lkl_connect_path_ok(size_t received, const struct _io_connect *c);
+/* First in main, before the server makes any thread. */
+void rtmux_lkl_domain_init(void);
 int rtmux_lkl_admission_lock(ioserv_context_t *ctp, void *msg, void *ocb);
 int rtmux_lkl_admission_wait(ioserv_context_t *ctp, void *msg, void *ocb);
 int rtmux_lkl_admission_unlock(ioserv_context_t *ctp, void *msg, void *ocb);

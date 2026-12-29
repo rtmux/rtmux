@@ -33,6 +33,7 @@
 
 #include "blk-flush.h"
 #include "domain.h"
+#include "prio.h"
 #include "virtio.h"
 
 /* Translate an LKL/Linux return value into an RTMux POSIX errno.
@@ -295,7 +296,7 @@ static void host_stats_count(unsigned long long *counter,
 
 static void host_stats_page_add(unsigned long size)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_add(&lkl_host_stats_state.page_current,
                    &lkl_host_stats_state.page_high,
                    &lkl_host_stats_state.page_total, (unsigned long long) size);
@@ -304,7 +305,7 @@ static void host_stats_page_add(unsigned long size)
 
 static void host_stats_page_sub(unsigned long size)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_sub(&lkl_host_stats_state.page_current,
                    (unsigned long long) size);
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -312,7 +313,7 @@ static void host_stats_page_sub(unsigned long size)
 
 void rtmux_lkl_host_stats_dma_add(size_t size)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_add(&lkl_host_stats_state.dma_current,
                    &lkl_host_stats_state.dma_high,
                    &lkl_host_stats_state.dma_total, (unsigned long long) size);
@@ -321,7 +322,7 @@ void rtmux_lkl_host_stats_dma_add(size_t size)
 
 void rtmux_lkl_host_stats_dma_sub(size_t size)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_sub(&lkl_host_stats_state.dma_current,
                    (unsigned long long) size);
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -329,7 +330,7 @@ void rtmux_lkl_host_stats_dma_sub(size_t size)
 
 void rtmux_lkl_host_stats_net_bounce_rx(size_t bytes)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_count(&lkl_host_stats_state.net_bounce_rx_bytes,
                      (unsigned long long) bytes);
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -337,7 +338,7 @@ void rtmux_lkl_host_stats_net_bounce_rx(size_t bytes)
 
 void rtmux_lkl_host_stats_net_bounce_tx(size_t bytes)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_count(&lkl_host_stats_state.net_bounce_tx_bytes,
                      (unsigned long long) bytes);
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -345,7 +346,7 @@ void rtmux_lkl_host_stats_net_bounce_tx(size_t bytes)
 
 void rtmux_lkl_host_stats_lkl_block_read(size_t bytes)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_count(&lkl_host_stats_state.lkl_block_read_bytes,
                      (unsigned long long) bytes);
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -353,7 +354,7 @@ void rtmux_lkl_host_stats_lkl_block_read(size_t bytes)
 
 void rtmux_lkl_host_stats_lkl_block_write(size_t bytes)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     host_stats_count(&lkl_host_stats_state.lkl_block_write_bytes,
                      (unsigned long long) bytes);
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -366,7 +367,7 @@ void rtmux_lkl_block_crash_after_request(bool enabled)
 
 static void host_stats_thread_add(unsigned long stack_size)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     lkl_host_stats_state.thread_count++;
     lkl_host_stats_state.thread_stack_bytes += (unsigned long long) stack_size;
     pthread_mutex_unlock(&lkl_host_stats_lock);
@@ -374,7 +375,7 @@ static void host_stats_thread_add(unsigned long stack_size)
 
 static void host_stats_thread_sub(unsigned long stack_size)
 {
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     if (lkl_host_stats_state.thread_count > 0)
         lkl_host_stats_state.thread_count--;
     host_stats_sub(&lkl_host_stats_state.thread_stack_bytes,
@@ -386,7 +387,7 @@ void rtmux_lkl_host_stats(struct rtmux_lkl_host_stats *out)
 {
     if (!out)
         return;
-    pthread_mutex_lock(&lkl_host_stats_lock);
+    rtmux_lkl_lock(&lkl_host_stats_lock);
     *out = lkl_host_stats_state;
     pthread_mutex_unlock(&lkl_host_stats_lock);
 }
@@ -419,6 +420,15 @@ static void lkl_netd_stack_key_init(void)
         pthread_key_create(&lkl_netd_stack_key, NULL) == EOK;
 }
 
+/* The stats lock is taken by dispatch threads and LKL's alike: inherit. The
+ * stack key is made before any thread, so that none waits on its once.
+ */
+void rtmux_lkl_host_init(void)
+{
+    rtmux_lkl_pi_mutex_reinit(&lkl_host_stats_lock);
+    pthread_once(&lkl_netd_stack_key_once, lkl_netd_stack_key_init);
+}
+
 static struct lkl_sem *lkl_netd_sem_alloc(int count)
 {
     struct lkl_sem *sem = calloc(1, sizeof(*sem));
@@ -426,7 +436,7 @@ static struct lkl_sem *lkl_netd_sem_alloc(int count)
     if (!sem)
         return NULL;
     sem->count = count;
-    if (pthread_mutex_init(&sem->lock, NULL) != EOK) {
+    if (rtmux_lkl_pi_mutex_init(&sem->lock) != EOK) {
         free(sem);
         return NULL;
     }
@@ -449,7 +459,7 @@ static void lkl_netd_sem_free(struct lkl_sem *sem)
 
 static void lkl_netd_sem_up(struct lkl_sem *sem)
 {
-    (void) pthread_mutex_lock(&sem->lock);
+    rtmux_lkl_lock(&sem->lock);
 
     /* Guard the signed counter: wrapping past INT_MAX would flip it negative
      * and strand every waiter in lkl_netd_sem_down().
@@ -465,9 +475,9 @@ static void lkl_netd_sem_down(struct lkl_sem *sem)
 {
     lkl_host_trace(RTMUX_TRACE_USER_LKL_HOST_ENTER,
                    RTMUX_TRACE_LKL_HOST_SEM_DOWN, (uintptr_t) sem);
-    (void) pthread_mutex_lock(&sem->lock);
+    rtmux_lkl_lock(&sem->lock);
     while (sem->count <= 0)
-        (void) pthread_cond_wait(&sem->cond, &sem->lock);
+        (void) rtmux_lkl_cond_wait(&sem->cond, &sem->lock);
     sem->count--;
     (void) pthread_mutex_unlock(&sem->lock);
     lkl_host_trace(RTMUX_TRACE_USER_LKL_HOST_EXIT,
@@ -487,6 +497,12 @@ static struct lkl_mutex *lkl_netd_mutex_alloc(int recursive)
     }
     if (recursive)
         attr.flags |= PTHREAD_RECURSIVE_ENABLE;
+
+    /* A client's request waits on LKL's CPU lock and its other locks, held by
+     * whatever LKL thread runs: inherit, so the holder outruns any thread that
+     * would otherwise hold it up below the waiter (see prio.c).
+     */
+    (void) pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
     if (pthread_mutex_init(&mutex->mutex, &attr) != EOK) {
         (void) pthread_mutexattr_destroy(&attr);
         free(mutex);
@@ -508,7 +524,7 @@ static void lkl_netd_mutex_lock(struct lkl_mutex *mutex)
 {
     lkl_host_trace(RTMUX_TRACE_USER_LKL_HOST_ENTER,
                    RTMUX_TRACE_LKL_HOST_MUTEX_LOCK, (uintptr_t) mutex);
-    (void) pthread_mutex_lock(&mutex->mutex);
+    rtmux_lkl_lock(&mutex->mutex);
     lkl_host_trace(RTMUX_TRACE_USER_LKL_HOST_EXIT,
                    RTMUX_TRACE_LKL_HOST_MUTEX_LOCK, (uintptr_t) mutex);
 }
@@ -525,12 +541,15 @@ static void *lkl_netd_thread_trampoline(void *arg)
     void *fn_arg = start->arg;
     unsigned long stack_size = start->stack_size;
 
+    /* At LKL's priority, not at what its creator was lent, and at the floor. */
+    rtmux_lkl_prio_join(rtmux_lkl_prio_base());
     free(start);
     pthread_once(&lkl_netd_stack_key_once, lkl_netd_stack_key_init);
     if (lkl_netd_stack_key_ok)
         (void) pthread_setspecific(lkl_netd_stack_key,
                                    (void *) (uintptr_t) stack_size);
     fn(fn_arg);
+    rtmux_lkl_prio_leave();
     host_stats_thread_sub(RTMUX_LKL_NETD_STACK_SIZE);
     return NULL;
 }
@@ -553,7 +572,8 @@ static lkl_thread_t lkl_netd_thread_create(void (*fn)(void *), void *arg)
     }
     (void) pthread_attr_setstacksize(&attr, RTMUX_LKL_NETD_STACK_SIZE);
     host_stats_thread_add(RTMUX_LKL_NETD_STACK_SIZE);
-    if (pthread_create(&tid, &attr, lkl_netd_thread_trampoline, start) != EOK) {
+    if (rtmux_lkl_prio_create(&tid, &attr, lkl_netd_thread_trampoline, start) !=
+        EOK) {
         host_stats_thread_sub(RTMUX_LKL_NETD_STACK_SIZE);
         free(start);
         return 0;
@@ -568,6 +588,7 @@ static void lkl_netd_thread_detach(void)
 
 static void lkl_netd_thread_exit(void)
 {
+    rtmux_lkl_prio_leave();
     host_stats_thread_sub(RTMUX_LKL_NETD_STACK_SIZE);
     pthread_exit(NULL);
 }
@@ -700,7 +721,8 @@ static void *lkl_netd_timer_worker(void *arg)
 {
     struct lkl_timer *timer = arg;
 
-    pthread_mutex_lock(&timer->lock);
+    rtmux_lkl_prio_join(rtmux_lkl_prio_base());
+    rtmux_lkl_lock(&timer->lock);
     for (;;) {
         uint64_t deadline;
         uint64_t now = 0;
@@ -708,7 +730,7 @@ static void *lkl_netd_timer_worker(void *arg)
         int expired;
 
         while (!timer->armed && !timer->quit)
-            pthread_cond_wait(&timer->cond, &timer->lock);
+            rtmux_lkl_cond_wait(&timer->cond, &timer->lock);
         if (timer->quit)
             break;
         gen = timer->generation;
@@ -717,17 +739,18 @@ static void *lkl_netd_timer_worker(void *arg)
         expired =
             __clock_time(CLOCK_MONOTONIC, NULL, &now) == 0 && now >= deadline;
         if ((expired ||
-             pthread_cond_timedwait(&timer->cond, &timer->lock,
-                                    &timer->deadline) == ETIMEDOUT) &&
+             rtmux_lkl_cond_timedwait(&timer->cond, &timer->lock,
+                                      &timer->deadline) == ETIMEDOUT) &&
             timer->generation == gen && timer->armed && !timer->quit) {
             void (*fn)(void) = timer->fn;
             timer->armed = false;
             pthread_mutex_unlock(&timer->lock);
             fn();
-            pthread_mutex_lock(&timer->lock);
+            rtmux_lkl_lock(&timer->lock);
         }
     }
     pthread_mutex_unlock(&timer->lock);
+    rtmux_lkl_prio_leave();
     if (timer->self_free) {
         pthread_cond_destroy(&timer->cond);
         pthread_mutex_destroy(&timer->lock);
@@ -744,7 +767,7 @@ static void *lkl_netd_timer_alloc(void (*fn)(void))
     if (!timer)
         return NULL;
     timer->fn = fn;
-    if (pthread_mutex_init(&timer->lock, NULL) != EOK) {
+    if (rtmux_lkl_pi_mutex_init(&timer->lock) != EOK) {
         free(timer);
         return NULL;
     }
@@ -784,10 +807,10 @@ static int lkl_netd_timer_set_oneshot(void *opaque, unsigned long delta)
         ns = UINT64_MAX;
     else
         ns = (unsigned long long) now + delta;
-    pthread_mutex_lock(&timer->lock);
+    rtmux_lkl_lock(&timer->lock);
     if (!timer->thread_started) {
-        if (pthread_create(&timer->thread, NULL, lkl_netd_timer_worker,
-                           timer) != EOK) {
+        if (rtmux_lkl_prio_create(&timer->thread, NULL, lkl_netd_timer_worker,
+                                  timer) != EOK) {
             pthread_mutex_unlock(&timer->lock);
             goto fail;
         }
@@ -815,7 +838,7 @@ static void lkl_netd_timer_free(void *opaque)
 
     if (!timer)
         return;
-    pthread_mutex_lock(&timer->lock);
+    rtmux_lkl_lock(&timer->lock);
     if (!timer->thread_started) {
         pthread_mutex_unlock(&timer->lock);
         pthread_cond_destroy(&timer->cond);
@@ -1079,7 +1102,7 @@ static void virtnet_irq_notify(void *arg)
 {
     struct rtmux_lkl_netdev *rtnd = arg;
 
-    pthread_mutex_lock(&rtnd->lock);
+    rtmux_lkl_lock(&rtnd->lock);
     pthread_cond_broadcast(&rtnd->event);
     pthread_mutex_unlock(&rtnd->lock);
 }
@@ -1233,7 +1256,7 @@ static int rtmux_netdev_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
     if (!q || rtnd->hup)
         return -ENETDOWN;
-    pthread_mutex_lock(&rtnd->lock);
+    rtmux_lkl_lock(&rtnd->lock);
     if (virtnet_tx_reclaim_locked(rtnd) != 0) {
         pthread_mutex_unlock(&rtnd->lock);
         return -EIO;
@@ -1247,16 +1270,18 @@ static int rtmux_netdev_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
         while ((id = virtnet_tx_alloc_locked(rtnd)) < 0 && !rtnd->hup) {
             int rc =
-                pthread_cond_timedwait(&rtnd->event, &rtnd->lock, &deadline);
+                rtmux_lkl_cond_timedwait(&rtnd->event, &rtnd->lock, &deadline);
             if (virtnet_tx_reclaim_locked(rtnd) != 0) {
                 pthread_mutex_unlock(&rtnd->lock);
                 return -EIO;
             }
 
             /* Reclaim above frees the slot the loop head re-allocs. If the
-             * stall window elapsed with nothing freed, the device is wedged.
+             * stall window elapsed with nothing freed, the device is wedged: by
+             * the clock too, as a wait can end early without timing out.
              */
-            if (rc == ETIMEDOUT && rtnd->tx_inflight >= q->num)
+            if ((rc == ETIMEDOUT || lkl_netd_time() >= end) &&
+                rtnd->tx_inflight >= q->num)
                 virtnet_fail_device_locked(rtnd);
         }
     }
@@ -1311,7 +1336,7 @@ static int rtmux_netdev_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
     if (!q)
         return -ENETDOWN;
-    pthread_mutex_lock(&rtnd->lock);
+    rtmux_lkl_lock(&rtnd->lock);
     if (rtnd->hup) {
         pthread_mutex_unlock(&rtnd->lock);
         return -ENETDOWN;
@@ -1366,7 +1391,7 @@ static int rtmux_netdev_poll(struct lkl_netdev *nd)
 {
     struct rtmux_lkl_netdev *rtnd = (struct rtmux_lkl_netdev *) nd;
 
-    pthread_mutex_lock(&rtnd->lock);
+    rtmux_lkl_lock(&rtnd->lock);
     for (;;) {
         if (rtnd->hup) {
             pthread_mutex_unlock(&rtnd->lock);
@@ -1376,7 +1401,7 @@ static int rtmux_netdev_poll(struct lkl_netdev *nd)
             pthread_mutex_unlock(&rtnd->lock);
             return LKL_DEV_NET_POLL_RX;
         }
-        pthread_cond_wait(&rtnd->event, &rtnd->lock);
+        rtmux_lkl_cond_wait(&rtnd->event, &rtnd->lock);
     }
 }
 
@@ -1384,7 +1409,7 @@ static void rtmux_netdev_poll_hup(struct lkl_netdev *nd)
 {
     struct rtmux_lkl_netdev *rtnd = (struct rtmux_lkl_netdev *) nd;
 
-    pthread_mutex_lock(&rtnd->lock);
+    rtmux_lkl_lock(&rtnd->lock);
     rtnd->hup = true;
     pthread_cond_signal(&rtnd->event);
     pthread_mutex_unlock(&rtnd->lock);
@@ -1394,7 +1419,7 @@ static void rtmux_netdev_free(struct lkl_netdev *nd)
 {
     struct rtmux_lkl_netdev *rtnd = (struct rtmux_lkl_netdev *) nd;
 
-    pthread_mutex_lock(&rtnd->lock);
+    rtmux_lkl_lock(&rtnd->lock);
     rtnd->hup = true;
     pthread_cond_broadcast(&rtnd->event);
     pthread_mutex_unlock(&rtnd->lock);
@@ -1435,7 +1460,7 @@ struct lkl_netdev *rtmux_lkl_netdev_create(void)
     rtnd->nd.mac[3] = 0x4d;
     rtnd->nd.mac[4] = 0x55;
     rtnd->nd.mac[5] = 0x58;
-    if (pthread_mutex_init(&rtnd->lock, NULL) != EOK) {
+    if (rtmux_lkl_pi_mutex_init(&rtnd->lock) != EOK) {
         free(rtnd);
         return NULL;
     }

@@ -7,6 +7,7 @@
  * lkl-netd-poll host helper at 10.0.2.2:
  *
  *   8004 idle    accepts, reads and says nothing
+ *   8005 soon    sends "hello" a second after accept
  *   8009 slow    sends "hello" ten seconds after accept
  *   8010 sink    accepts and never reads
  *   8013 echo    (UDP) sends each datagram back; answers "?max" with the
@@ -20,7 +21,12 @@
  * write that blocks on a full send buffer until a signal, which then reports
  * what it sent; and datagrams of 512, 1500, 4096 and 65507 bytes echoed whole
  * through a connected UDP slot, with one of 65508 refused with EMSGSIZE and
- * not sent.
+ * not sent; and a SCHED_FIFO 30 read parked while a SCHED_FIFO 15 thread
+ * spins on every hart for 4 s, which must get its bytes while the spinners
+ * still run, 20 times of 20: LKL's threads and those that finish a parked
+ * request run at the priority of the clients the domain serves. How far each
+ * read ends from the slowest of 5 idle ones is reported, not judged: this mode
+ * runs on the host's clock, whose deschedules of QEMU land in it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -28,6 +34,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -39,6 +47,7 @@
 #include "../outcome.h"
 
 #define PORT_IDLE 8004
+#define PORT_SOON 8005
 #define PORT_SLOW 8009
 #define PORT_SINK 8010
 #define PORT_ECHO 8013
@@ -49,12 +58,17 @@
 
 static struct test_counts counts;
 
-static long now_ms(void)
+static long long now_ns(void)
 {
     struct timespec ts;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static long now_ms(void)
+{
+    return (long) (now_ns() / 1000000LL);
 }
 
 static void nap_ms(long ms)
@@ -157,6 +171,8 @@ struct op {
     ssize_t got;
     int err;
     long ms;
+    long end;         /* now_ms() as it returned */
+    long long end_ns; /* now_ns() as it returned */
     pthread_t tid;
 };
 
@@ -169,7 +185,9 @@ static void *op_run(void *arg)
                             : read(op->fd, op->buf, op->len);
 
     op->err = got < 0 ? errno : 0;
-    op->ms = now_ms() - t0;
+    op->end_ns = now_ns();
+    op->end = now_ms();
+    op->ms = op->end - t0;
     __atomic_store_n(&op->got, got, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -433,6 +451,172 @@ static void case_dgram(void)
     sock_close(&s);
 }
 
+#define PRIO_MAIN 40   /* above the spinners, to stop them */
+#define PRIO_CLIENT 30 /* the parked reader */
+#define PRIO_SPIN 15   /* above lkl-netd's own threads, below the device IST */
+#define PRIO_RUNS 20
+#define PRIO_IDLE_RUNS 5
+#define PRIO_SPIN_MS 4000
+#define PRIO_SLACK_MS 5 /* the reported bound, not a verdict */
+
+static atomic_int spin_stop;
+static atomic_int spin_started;
+static _Atomic long long spin_last_ns; /* when the last spinner started */
+
+static void *spinner(void *arg)
+{
+    long long t = now_ns(), last = atomic_load(&spin_last_ns);
+
+    (void) arg;
+    while (last < t && !atomic_compare_exchange_weak(&spin_last_ns, &last, t))
+        ;
+    atomic_fetch_add(&spin_started, 1);
+    while (!atomic_load_explicit(&spin_stop, memory_order_relaxed))
+        ;
+    return NULL;
+}
+
+static int fifo_create(pthread_t *tid, void *(*fn)(void *), void *arg,
+                       int prio)
+{
+    struct sched_param sp = {.sched_priority = prio};
+    pthread_attr_t attr;
+    int err;
+
+    if ((err = pthread_attr_init(&attr)) != 0)
+        return err;
+    err = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    if (!err)
+        err = pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+    if (!err)
+        err = pthread_attr_setschedparam(&attr, &sp);
+    if (!err)
+        err = pthread_create(tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return err;
+}
+
+/* One read of PORT_SOON's greeting at PRIO_CLIENT, with a spinner on every
+ * hart from 200 ms in (the read parked by then) when load is set. Returns the
+ * ms from the connect to the read's end, or -1; *late is set when the read
+ * ended only after the spinners stopped.
+ */
+static long prio_run(bool load, long nharts, bool *late)
+{
+    static char buf[16];
+    pthread_t *spin = load ? calloc((size_t) nharts, sizeof(*spin)) : NULL;
+    struct op op = {.buf = buf, .len = 5};
+    struct sock s;
+    long t0, end = -1, nspin = 0;
+    long long loaded = -1;
+
+    *late = false;
+    if ((load && !spin) || sock_open(&s, PORT_SOON, O_RDWR) != 0) {
+        free(spin);
+        return -1;
+    }
+    t0 = now_ms();
+    op.fd = s.data;
+    op.got = -2;
+    if (fifo_create(&op.tid, op_run, &op, PRIO_CLIENT) != 0) {
+        sock_close(&s);
+        free(spin);
+        return -1;
+    }
+    if (load) {
+        nap_ms(200);
+        atomic_store(&spin_stop, 0);
+        atomic_store(&spin_started, 0);
+        atomic_store(&spin_last_ns, 0);
+        for (; nspin < nharts; nspin++)
+            if (fifo_create(&spin[nspin], spinner, NULL, PRIO_SPIN) != 0)
+                break;
+        if (nspin < nharts) /* not loaded as claimed */
+            *late = true;
+
+        /* The load counts from when every spinner runs: a read done before
+         * that was not loaded, and fails the run.
+         */
+        for (long ms = 0; ms < 1000 && atomic_load(&spin_started) < nspin;
+             ms++)
+            nap_ms(1);
+        if (atomic_load(&spin_started) == nspin)
+            loaded = atomic_load(&spin_last_ns);
+        for (long ms = 0; ms < PRIO_SPIN_MS && op_running(&op); ms += 10)
+            nap_ms(10);
+        *late = *late || op_running(&op);
+        atomic_store(&spin_stop, 1);
+        for (long i = 0; i < nspin; i++)
+            pthread_join(spin[i], NULL);
+    }
+    op_wait(&op, 5000);
+    if (load && (loaded < 0 || (op.got == 5 && op.end_ns <= loaded)))
+        *late = true;
+    if (op.got == 5)
+        end = op.end - t0;
+    sock_close(&s);
+    free(spin);
+    return end;
+}
+
+static void case_prio(void)
+{
+    struct sched_param sp, mine = {.sched_priority = PRIO_MAIN};
+    long nharts = sysconf(_SC_NPROCESSORS_ONLN), base, worst = 0;
+    int policy, misses = 0, slow = 0;
+    bool late;
+    char detail[96];
+
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) != 0 ||
+        pthread_setschedparam(pthread_self(), SCHED_FIFO, &mine) != 0) {
+        tc_fail(&counts, "prio-setup", "cannot run at SCHED_FIFO 40");
+        return;
+    }
+    /* The unloaded wake time, its own jitter included: the slowest of a few. */
+    base = -1;
+    for (int i = 0; i < PRIO_IDLE_RUNS; i++) {
+        long ms = prio_run(false, nharts, &late);
+
+        if (ms < 0) {
+            base = -1;
+            break;
+        }
+        if (ms > base)
+            base = ms;
+    }
+    printf("  INFO prio: idle read ended at most %ld ms after connect (%ld "
+           "harts)\n",
+           base, nharts);
+    if (base < 0) {
+        tc_fail(&counts, "prio-baseline", "the idle read failed");
+        goto out;
+    }
+    for (int i = 0; i < PRIO_RUNS; i++) {
+        long ms = prio_run(true, nharts, &late);
+
+        printf("  INFO prio: loaded read %d ended %ld ms after connect%s\n", i,
+               ms, late ? " (after the spinners)" : "");
+        if (ms < 0 || late)
+            misses++;
+        if (ms > base + PRIO_SLACK_MS)
+            slow++;
+        if (ms > worst)
+            worst = ms;
+    }
+    printf("  INFO prio: %d of %d loaded reads over %d ms past idle; worst %ld "
+           "ms, idle %ld ms\n",
+           slow, PRIO_RUNS, PRIO_SLACK_MS, worst, base);
+    snprintf(detail, sizeof detail,
+             "%d of %d waited for the spinners; worst %ld ms, idle %ld ms",
+             misses, PRIO_RUNS, worst, base);
+    if (misses == 0)
+        tc_ok(&counts, "parked-read-at-client-priority");
+    else
+        tc_fail(&counts, "parked-read-at-client-priority", detail);
+out:
+    (void) pthread_setschedparam(pthread_self(), policy, &sp);
+}
+
 static void case_full(void)
 {
     static char chunk[1024];
@@ -504,6 +688,7 @@ int main(void)
     case_dup_close();
     case_full();
     case_dgram();
+    case_prio();
     tc_summary(&counts);
     if (tc_status(&counts, 1)) {
         printf("lkl-netd-block-test: FAIL\n");
