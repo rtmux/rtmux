@@ -1188,8 +1188,9 @@ static void *park_waker_main(void *raw)
  * thread must run, readied from the stop exactly once. The wake is a pulse,
  * which parks in ready(), or a timed send, which parks in block_and_ready().
  *
- * Returns true, judging nothing, if retry is allowed and the SIGCONT took
- * longer than the hold to return, so that it never met the held wake.
+ * Returns true, judging nothing, if retry is allowed and the SIGCONT returned
+ * so long after the wake was let go that the hold can have ended before it: the
+ * hold was seen late, or the SIGCONT was slow.
  */
 static bool stop_park_attempt(bool send, bool parked, bool retry)
 {
@@ -1201,7 +1202,7 @@ static bool stop_park_attempt(bool send, bool parked, bool retry)
     bool serving = false, waking = false, stopped = false, held = false;
     bool continued = false, waited = false, ran = false, missed = false;
     int chid = -1, readies = -1;
-    uint64_t sent_at;
+    uint64_t go_at;
     long cont_ms = -1;
     pthread_t waker;
     char byte = 0, name[96], detail[200];
@@ -1227,13 +1228,13 @@ static bool stop_park_attempt(bool send, bool parked, bool retry)
     if (!stopped || inject_serve_cmd(&srv, "stall-%s %d 1 " PARK_HOLD_MS, site,
                                      (int) t.pid) != 0)
         goto out;
+    go_at = test_mono_ns();
     atomic_store(&w.go, 1);
     held = inject_serve_cmd(&srv, "site-wait %s", site) == 0;
     if (!held)
         goto out;
-    sent_at = test_mono_ns();
     continued = kill(t.pid, SIGCONT) == 0;
-    cont_ms = (long) ((test_mono_ns() - sent_at) / 1000000ULL);
+    cont_ms = (long) ((test_mono_ns() - go_at) / 1000000ULL);
     ran = continued && test_read_full(t.out, &byte, 1, PARK_RUN_MS) && byte == 'R';
     waited = inject_serve_cmd(&srv, "site-status %s-waited", site) == 0;
     readies = inject_serve_cmd(&srv, "stop-park-readies %d", parked);
@@ -1252,8 +1253,8 @@ out:
     if (waking)
         (void) pthread_join(waker, NULL);
     snprintf(detail, sizeof detail,
-             "stopped %d, held %d, continued %d in %ld ms, continue waited %d, "
-             "ran %d, readied %d times; wake rc %d errno %d",
+             "stopped %d, held %d, continued %d %ld ms after the wake, "
+             "continue waited %d, ran %d, readied %d times; wake rc %d errno %d",
              stopped, held, continued, cont_ms, waited, ran, readies, w.rc,
              w.err);
     missed = retry && held && continued && !waited && ran && readies == 1 &&
