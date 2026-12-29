@@ -116,7 +116,7 @@ $(STARTUP_OBJDIR)/%.o: startup/%.S
 $(STARTUP_OBJDIR)/plat/%.o: $(PLAT)/%.c
 	@mkdir -p $(dir $@)
 	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(BOOT_CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 # Arch objects
 $(STARTUP_OBJDIR)/arch/%.o: %.c
