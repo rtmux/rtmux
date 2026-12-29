@@ -1639,6 +1639,17 @@ static struct robust_hold *robust_detach(thread_t *thp, sync_key_t key)
     return rec;
 }
 
+/* A release that found the owner word gone released nothing: act still holds
+ * the mutex, and needs its record to release it through another mapping.
+ */
+static __attribute__((noinline, cold)) void robust_release_undo(
+    thread_t *act,
+    struct robust_hold *rec)
+{
+    if (rec && !robust_attach(act, rec, rec->uva))
+        robust_rec_put(act, rec);
+}
+
 /* Only the recorded holder may release (else EPERM). *unrecoverable means it is
  * still inconsistent, so the release fails it instead; *recp is then gone.
  */
@@ -1648,6 +1659,8 @@ static int robust_release_begin(thread_t *act,
                                 struct robust_hold **recp,
                                 bool *unrecoverable)
 {
+    if (sync_word_load(&sync->owner, SYNC_WORD_GONE) == SYNC_WORD_GONE)
+        return EFAULT;
     *recp = robust_detach(act, key);
     if (!*recp)
         return mutex_count_gone(sync) ? EFAULT : EPERM;
@@ -2495,9 +2508,12 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         sync_pi_recompute_owner(old_owner);
         if (old_owner)
             tthread_unpin(old_owner);
-        robust_rec_put(act, rec);
-        if (cur == SYNC_WORD_GONE)
+        if (cur == SYNC_WORD_GONE) {
+            robust_release_undo(act, rec);
             kcall_err(act, EFAULT);
+        } else {
+            robust_rec_put(act, rec);
+        }
         return ENOERROR;
     }
 
@@ -2657,7 +2673,7 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         if (!same_chain)
             kspinlock_unlock(&mutex_c->lock);
         kspinlock_unlock(&cv_c->lock);
-        robust_rec_put(act, mutex_rec);
+        robust_release_undo(act, mutex_rec);
         act->timeout_flags = 0; /* not blocking: drop an armed timeout */
         kcall_err(act, EFAULT);
         return ENOERROR;

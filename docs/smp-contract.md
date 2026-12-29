@@ -789,6 +789,8 @@ reported nowhere: the call had done its work, and the word it was for no longer
 exists.  Two states outlast the page.  A thread already queued waits on, as it
 would had the page gone a moment later, and a mutex handed to a condvar waiter
 before its page went stays that thread's, though its wait reports `EFAULT`.
+An unlock that fails with `EFAULT` because the owner word is gone leaves the thread
+the owner, and it can still release the mutex through another mapping.
 `--sync-unmap-window` (mode `debug-inject`) unmaps the word of
 each call in that gap, and `sync calls on a word unmapped meanwhile` (suite
 `user-ptr-negative`) races them with no injection.
