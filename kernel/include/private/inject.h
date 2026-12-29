@@ -859,6 +859,12 @@ enum {
  */
 #define INJECT_OP_STALL_SYNC_KEYED 268
 
+/* STALL_SYNC_PROBED(pid, ms): as STALL_SYNC_KEYED, at the next mutex lock,
+ * unlock or condition wait by pid that has checked its words and not yet read
+ * any of them. The hold turns interrupts on, off until then.
+ */
+#define INJECT_OP_STALL_SYNC_PROBED 271
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -937,6 +943,7 @@ enum inject_site {
     STALL_PI_WALK_OWNER,
     STALL_PI_CYCLE_CONFIRM,
     STALL_SYNC_KEYED,
+    STALL_SYNC_PROBED,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

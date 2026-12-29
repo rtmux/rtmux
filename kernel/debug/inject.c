@@ -2040,6 +2040,16 @@ INJECT_THP_HOOK(inject_pi_cycle_confirm_window,
 /* A sync call of thp, its words checked and translated, no spinlock held. */
 INJECT_THP_HOOK(inject_sync_keyed_window, STALL_SYNC_KEYED, const thread_t)
 
+/* A call has interrupts off until it lets go of its first lock. Off here, the
+ * unmap's shootdown would wait for the end of the hold, with the words still in
+ * this hart's TLB; no lock is held yet, so turn them on that much sooner.
+ */
+void inject_sync_probed_window(const thread_t *act)
+{
+    interrupt_enable_unnested();
+    inject_stall_once(STALL_SYNC_PROBED, act->process, NULL);
+}
+
 /* thread_create: new thread published, not yet counted active. */
 INJECT_PRP_HOOK(inject_thread_create_published,
                 STALL_THREAD_CREATE,
@@ -3436,6 +3446,7 @@ static const uint8_t arm_op[] = {
     [INJECT_OP_STALL_PI_WALK_OWNER] = STALL_PI_WALK_OWNER + 1,
     [INJECT_OP_STALL_PI_CYCLE_CONFIRM] = STALL_PI_CYCLE_CONFIRM + 1,
     [INJECT_OP_STALL_SYNC_KEYED] = STALL_SYNC_KEYED + 1,
+    [INJECT_OP_STALL_SYNC_PROBED] = STALL_SYNC_PROBED + 1,
     [INJECT_OP_STALL_KEYDATA] = STALL_KEYDATA + 1,
     [INJECT_OP_STALL_IMTO_BOUNCE] = STALL_IMTO_BOUNCE + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_BLOCK_RECHECK] = STALL_BLOCK_RECHECK + 1 + ARM_OP_TID,

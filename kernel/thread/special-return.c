@@ -52,7 +52,8 @@ static __attribute__((noinline)) void specret_acquire_mutex(thread_t *thp)
      * the condvar wait slept: probe it as every sync call does, and fail the
      * wait with EFAULT rather than fault here. On a pass after the lock
      * blocked, an unlock may already have handed thp the mutex; that ownership
-     * cannot be undone through a mapping that is gone, and stays with thp.
+     * cannot be undone through a mapping that is gone, and stays with thp until
+     * it exits (docs/smp-contract.md).
      */
     if (sync_probe(thp, mutex) != EOK) {
         kcall_err(thp, EFAULT);

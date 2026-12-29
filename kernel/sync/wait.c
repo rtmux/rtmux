@@ -1517,8 +1517,9 @@ static void mutex_prio_ceiling_unboost(thread_t *act, sync_t *sync)
  * Teardown runs outside the dead thread's address space, so the word is reached
  * through the direct map at its physical key, trusted only while a live mapping
  * still leads there (the new owner's args.mu.mutex, else rec->uva), checked and
- * stored under as_slock. Otherwise the mutex is left as is. ROBUST_HELD_MAX
- * bounds the holds per thread; one more lock is EAGAIN.
+ * stored under as_slock. Otherwise the mutex is left as is, and the next locker
+ * finds its owner dead (mutex_try_acquire_locked). ROBUST_HELD_MAX bounds the
+ * holds per thread; one more lock is EAGAIN.
  */
 #define ROBUST_HELD_MAX 64u
 
@@ -1978,7 +1979,7 @@ static bool mutex_fail_dead_owner(sync_t *sync, unsigned long owner)
 }
 
 /* mutex_try_acquire() under c->lock before queueing: busy because the owner is
- * gone makes a non-robust mutex unrecoverable.
+ * gone makes a robust mutex DEAD, for act to take, and any other unrecoverable.
  */
 static int mutex_try_acquire_locked(thread_t *act,
                                     sync_t *sync,
@@ -1998,8 +1999,23 @@ static int mutex_try_acquire_locked(thread_t *act,
         inject_mutex_lock_early(act->process);
         if (sync_word_or(&sync->owner, RTMUX_SYNC_WAITING) == SYNC_WORD_GONE)
             return MUTEX_GONE;
-        if (mutex_robust(sync) || !mutex_owner_gone(sync, &owner))
+        if (!mutex_owner_gone(sync, &owner))
             return rc;
+        if (mutex_robust(sync)) {
+            if (mutex_count_gone(sync))
+                return MUTEX_GONE;
+
+            /* The dead owner's record hands the mutex to a queued waiter, or
+             * marks it DEAD, but needs a mapping for that, and with no waiter
+             * the owner's own may be gone. Mark it here, unless one is queued:
+             * the owner's teardown is still to come for it.
+             */
+            if (mutex_waiting_bit_locked(c, key, NULL, act))
+                return rc;
+            (void) sync_word_cas_cold(sync, owner | RTMUX_SYNC_WAITING,
+                                      RTMUX_SYNC_DEAD);
+            continue;
+        }
         if (mutex_fail_dead_owner(sync, owner)) {
             mutex_fail_all_locked(c, key);
             return MUTEX_UNRECOVERED;
@@ -2139,15 +2155,6 @@ static bool mutex_lock_body(thread_t *act,
         return false;
     }
 
-    /* A robust mutex has no dead-owner test under the chain lock (a dead owner
-     * leaves the DEAD word, which the acquire above takes), so a lock that must
-     * not wait ends here without taking the chain lock.
-     */
-    if (busy_err && mutex_robust(sync)) {
-        kcall_err(act, busy_err);
-        return false;
-    }
-
     sync_key_t key;
     if (sync_resolve_key(sync, &key) != 0) {
         kcall_err(act, EFAULT);
@@ -2166,9 +2173,9 @@ retry_contended:
         return false;
     }
 
-    /* A non-robust lock that must not wait stops here, under the chain lock its
-     * dead-owner test ran under: it takes back the WAITING that test published,
-     * as a lock that could not allocate does, and queues nothing.
+    /* A lock that must not wait stops here, under the chain lock its dead-owner
+     * test ran under: it takes back the WAITING that test published, as a lock
+     * that could not allocate does, and queues nothing.
      */
     if (busy_err) {
         (void) mutex_waiting_withdraw_locked(
@@ -2413,6 +2420,8 @@ static __attribute__((noipa)) int mutex_lock_call(thread_t *act,
         busy_err = ETIMEDOUT;
 
     rc = sync_probe(act, sync);
+    if (rc == EOK)
+        inject_sync_probed_window(act);
     if (rc == EOK && mutex_robust(sync)) {
         if (act->robust_nheld >= ROBUST_HELD_MAX) {
             robust_relock_at_bound(act, sync);
@@ -2457,6 +2466,8 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         kcall_err(act, rc);
         return ENOERROR;
     }
+
+    inject_sync_probed_window(act);
 
     /* User space has verified ownership, decremented count, and cleared the
      * owner id KEEPING WAITING (a plain xchg to 0 races a fast-path locker; see
@@ -2618,6 +2629,8 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         kcall_err(act, rc);
         return ENOERROR;
     }
+
+    inject_sync_probed_window(act);
 
     unsigned long want = SYNC_OWNER(act);
     unsigned long owner = sync_word_load(&mutex->owner, SYNC_WORD_GONE);
