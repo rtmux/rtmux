@@ -143,4 +143,10 @@ LD      += -m elf64lriscv
 # userland builds.
 KERNEL_CFLAGS = -ffixed-tp
 
+# Added after CFLAGS for the startup sources (kernel/startup and
+# arch/$(ARCH)/startup): they run once, at boot, so their size counts and their
+# speed does not. A file the running kernel also calls clears this, as does one
+# with 128-bit shifts, which would call libgcc, and the kernel does not link it.
+BOOT_CFLAGS = -Os
+
 endif # _MK_TOOLCHAIN_INCLUDED
