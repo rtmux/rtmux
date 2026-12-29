@@ -2747,6 +2747,7 @@ static int wait_dead_child(int report_fd)
     static pid_t sleeper;
     char *argv[] = {"syscall_testing", "--kill-wait-sleeper", NULL};
     pthread_t t[WAIT_DEAD_WAITERS];
+    int rc;
 
     if (fcntl(report_fd, F_SETFD, FD_CLOEXEC) != 0)
         return 100;
@@ -2754,13 +2755,22 @@ static int wait_dead_child(int report_fd)
         return 101;
     for (int i = 0; i < WAIT_DEAD_WAITERS; i++) {
         if (pthread_create(&t[i], NULL, wait_dead_waiter, &sleeper) != 0 ||
-            !test_thread_blocked(t[i], STATE_REPLY))
-            return 102 + i;
+            !test_thread_blocked(t[i], STATE_REPLY)) {
+            rc = 102 + i;
+            goto fail;
+        }
     }
-    if (write(report_fd, &sleeper, sizeof sleeper) != (ssize_t) sizeof sleeper)
-        return 110;
+    if (write(report_fd, &sleeper, sizeof sleeper) != (ssize_t) sizeof sleeper) {
+        rc = 110;
+        goto fail;
+    }
     sleep(30);
     return 0;
+
+fail:
+    /* The test never learns the sleeper's pid: end it here, not 30 s on. */
+    (void) kill(sleeper, SIGKILL);
+    return rc;
 }
 
 /* The waits a process has queued when it is killed are freed with it, while
