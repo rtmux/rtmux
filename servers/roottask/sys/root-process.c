@@ -51,6 +51,43 @@ static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
  */
 static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Guards every root_process[].siginfo, the status a wait reports: a leaf lock,
+ * taken for each write of it and for a wait's check-and-take of a stop or
+ * continue, which holds only the parent's lock while the writers hold the
+ * child's. It inherits priority as session_lock does.
+ */
+static pthread_mutex_t record_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void root_proc_record_lock(void)
+{
+    root_mutex_lock(&record_lock);
+}
+
+void root_proc_record_unlock(void)
+{
+    pthread_mutex_unlock(&record_lock);
+}
+
+/* Take pid's stop or continue record, code: true, with it in *out, if it is
+ * still the record, cleared as reported (a stop or continue is reported once);
+ * false if another (the exit's, a later stop or continue, or one of a later
+ * process in the slot: si_pid names the whole pid) replaced it.
+ */
+bool root_proc_record_take(pid_t pid, int code, siginfo_t *out)
+{
+    siginfo_t *si = &root_proc(pid)->siginfo;
+    bool same;
+
+    root_mutex_lock(&record_lock);
+    same = si->si_signo == SIGCHLD && si->si_code == code && si->si_pid == pid;
+    if (same) {
+        *out = *si;
+        si->si_signo = 0;
+    }
+    pthread_mutex_unlock(&record_lock);
+    return same;
+}
+
 /* Guards every root_process[].debug_name pointer; a leaf lock (nothing else is
  * taken while it is held).
  */
@@ -156,7 +193,9 @@ static session_t *root_process_clear(root_process_t *tmp, pid_t pid)
 
     session_lock_for(pid);
     sep = tmp->session;
+    root_mutex_lock(&record_lock); /* siginfo goes with the rest */
     memset((char *) tmp + head, 0, sizeof(*tmp) - head);
+    pthread_mutex_unlock(&record_lock);
     pthread_mutex_unlock(&session_lock);
     return sep;
 }
@@ -191,8 +230,10 @@ void root_process_init(pid_t pid, pid_t parent_pid)
     /* Boot claims roottask's slot first, before anything has taken
      * session_lock: make it inherit priority then, not over a lock in use.
      */
-    if (pid == ROOTTASK_PID)
+    if (pid == ROOTTASK_PID) {
         root_mutex_init_pi(&session_lock);
+        root_mutex_init_pi(&record_lock);
+    }
 
     session_t *sep = NULL;
 
@@ -436,8 +477,16 @@ void root_process_query_policy(pid_t pid, root_proc_info_t *info)
     session_lock_for(pid);
     if (__atomic_load_n(&p->pid, __ATOMIC_RELAXED) == pid) {
         info->pgrp = root_process_pgrp(p);
-        if (p->siginfo.si_signo != 0)
-            info->siginfo = p->siginfo;
+
+        /* Most processes have no record: skip the lock for them. One written
+         * after this load was written after the query, too.
+         */
+        if (__atomic_load_n(&p->siginfo.si_signo, __ATOMIC_RELAXED) != 0) {
+            root_mutex_lock(&record_lock);
+            if (p->siginfo.si_signo != 0)
+                info->siginfo = p->siginfo;
+            pthread_mutex_unlock(&record_lock);
+        }
         sep = p->session;
     }
     root_process_query_stall(pid, p, true);

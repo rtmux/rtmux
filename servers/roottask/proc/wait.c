@@ -90,6 +90,20 @@ static const ioserv_ops_t proc_wait_funcs = {
  * Return non-zero W?????
  *     This prp matched and a reply was done (i.e. a thread unblocked)
  */
+/* Whether pid, a child a wait found, has begun its exit (exit_begun), so that
+ * it stops and continues no more. Read without its lock: a slot released
+ * meanwhile (the child reaped) or claimed again reads as ending too, the tag
+ * read after the flag, which the release leaves set until it zeroes the slot
+ * after clearing the tag.
+ */
+static bool wait_child_ending(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+
+    return __atomic_load_n(&tmp->exit_begun, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&tmp->pid, __ATOMIC_ACQUIRE) != pid;
+}
+
 /* proc_wait_check — test one child against a waiter's criteria and, if it
  * matches, unblock the waiter with the child's exit status.
  *
@@ -114,6 +128,7 @@ int proc_wait_check(pid_t prp_pid,
     int finalized = EOK;
     int ret_match;
     bool unwaited, has_status;
+    int rec_code;
 
     if (process_query_info(prp_pid, &qinfo) != EOK) {
         return -1;
@@ -133,6 +148,13 @@ int proc_wait_check(pid_t prp_pid,
     has_status = !unwaited && (qinfo.flags & RTMUX_FLG_PROC_WAITINFO);
     if (has_status && process_query_info(prp_pid, &qinfo) != EOK)
         return -1;
+
+    /* A stop or continue is reported from its own record. The flag outlives it:
+     * a stopped child that is killed keeps STOPPED while the exit replaces the
+     * record, and reporting that as a stop would hand the waiter the kill and
+     * clear it, so the exit would read as a clean one.
+     */
+    rec_code = qinfo.siginfo.si_signo == SIGCHLD ? qinfo.siginfo.si_code : 0;
 
     /* Check if this prp matched the requested group */
     switch (wap->idtype) {
@@ -164,6 +186,10 @@ int proc_wait_check(pid_t prp_pid,
         if (!has_status) {
             match &= ~WEXITED;
         }
+        if (rec_code != CLD_STOPPED)
+            match &= ~WUNTRACED;
+        if (rec_code != CLD_CONTINUED)
+            match &= ~WCONTINUED;
     } else {
         /* Check if the requested prp currently matches any options */
         if ((wap->options & RTMUX_WTRAPPED) &&
@@ -174,11 +200,12 @@ int proc_wait_check(pid_t prp_pid,
         } else if ((wap->options & WEXITED) && has_status) {
             match = WEXITED;
         } else if ((wap->options & WCONTINUED) &&
-                   (qinfo.flags & RTMUX_FLG_PROC_CONTINUED)) {
+                   (qinfo.flags & RTMUX_FLG_PROC_CONTINUED) &&
+                   rec_code == CLD_CONTINUED) {
             match = WCONTINUED;
         } else if ((wap->options & WUNTRACED) &&
                    (qinfo.flags & RTMUX_FLG_PROC_STOPPED) &&
-                   qinfo.siginfo.si_signo != 0) {
+                   rec_code == CLD_STOPPED) {
             match = WUNTRACED;
         }
     }
@@ -187,7 +214,12 @@ int proc_wait_check(pid_t prp_pid,
     if (match == 0) {
         int options = wap->options;
 
-        if (qinfo.flags & (RTMUX_FLG_PROC_ZOMBIE | RTMUX_FLG_PROC_TERMING)) {
+        /* A child whose exit has begun stops and continues no more, before the
+         * kernel marks it: a wait for those alone that comes after the exit's
+         * sweep (proc_wait_drop_stops) must not queue.
+         */
+        if ((qinfo.flags & (RTMUX_FLG_PROC_ZOMBIE | RTMUX_FLG_PROC_TERMING)) ||
+            wait_child_ending(prp_pid)) {
             options &= ~(WUNTRACED | RTMUX_WTRAPPED | WCONTINUED);
         }
         if ((qinfo.flags & (RTMUX_FLG_PROC_ZOMBIE | RTMUX_FLG_PROC_WAITINFO)) ==
@@ -232,10 +264,13 @@ int proc_wait_check(pid_t prp_pid,
 
         /* A stop or continue is reported once. Its siginfo must not outlive the
          * report, or the next waiter would see the same event and a later fault
-         * would be masked by it.
+         * would be masked by it. It is taken only if it is still the record: a
+         * kill, or a later stop or continue, that replaced it since qinfo was
+         * read is left in place, and the wait goes on for it.
          */
-        if (match == WUNTRACED || match == WCONTINUED)
-            root_proc(prp_pid)->siginfo.si_signo = 0;
+        if ((match == WUNTRACED || match == WCONTINUED) &&
+            !root_proc_record_take(prp_pid, rec_code, &qinfo.siginfo))
+            return 0;
         finalized =
             ProcessWaitFinalize(prp_pid, parent_pid, match, &ret_match,
                                 &send_term_notification, &terming_priority);
@@ -482,6 +517,41 @@ void proc_wait_free_slot(root_process_t *tmp)
     }
 }
 
+/* Unlink the wait *pwap of parent_pid's and fail it with ECHILD, unbinding its
+ * waiter once the parent has no other wait queued. Under
+ * root_proc_lock(parent_pid).
+ */
+static void wait_fail_echild(pid_t parent_pid, struct wait_entry **pwap)
+{
+    struct wait_entry *wap = *pwap;
+    struct _msg_info info;
+
+    *pwap = wap->next;
+    if (msg_info(wap->rcvid, &info) != -1) {
+        if (!root_proc(parent_pid)->wap)
+            (void) ioserv_unbind(&info);
+        msg_error(wap->rcvid, ECHILD);
+    }
+    proc_object_free(&wait_souls, wap);
+}
+
+/* Fail with ECHILD each wait of parent_pid's for pid alone (P_PID) that does
+ * not take its exit: pid is ending, so it reports no stop or continue again.
+ * Under root_proc_lock(parent_pid); with no child list to take, it cannot fail
+ * as proc_wait_recheck can, nor scan the parent's other children.
+ */
+void proc_wait_drop_stops(pid_t parent_pid, pid_t pid)
+{
+    struct wait_entry *wap, **pwap;
+
+    for (pwap = &root_proc(parent_pid)->wap; (wap = *pwap);) {
+        if (wap->idtype == P_PID && wap->id == pid && !(wap->options & WEXITED))
+            wait_fail_echild(parent_pid, pwap);
+        else
+            pwap = &wap->next;
+    }
+}
+
 /* proc_wait_recheck — fail with ECHILD each of parent_pid's queued waits that
  * no child but gone_pid, which has just left it (reaped unwaited, or detached),
  * can still satisfy. A wait is failed with ECHILD when it starts and finds no
@@ -508,7 +578,6 @@ void proc_wait_recheck(pid_t parent_pid, pid_t gone_pid)
     }
     for (pwap = &root_proc(parent_pid)->wap; (wap = *pwap);) {
         struct wait_entry probe = *wap;
-        struct _msg_info info;
         int alive = 0;
 
         /* No rcvid: proc_wait_check returns at its waiter check, before it
@@ -522,13 +591,7 @@ void proc_wait_recheck(pid_t parent_pid, pid_t gone_pid)
             pwap = &wap->next;
             continue;
         }
-        *pwap = wap->next;
-        if (msg_info(wap->rcvid, &info) != -1) {
-            if (!root_proc(parent_pid)->wap)
-                (void) ioserv_unbind(&info);
-            msg_error(wap->rcvid, ECHILD);
-        }
-        proc_object_free(&wait_souls, wap);
+        wait_fail_echild(parent_pid, pwap);
     }
     if (pids != child_pids)
         free(pids);
