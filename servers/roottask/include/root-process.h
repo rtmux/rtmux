@@ -343,6 +343,8 @@ void proc_slot_hold(pid_t pid,
                     unsigned bits,
                     int rcvid); /* vm-support.c */
 void memcap_process_fini(root_process_t *tmp);
+void proc_wait_free_slot(root_process_t *tmp); /* proc/wait.c */
+unsigned proc_wait_entries(void);              /* proc/wait.c */
 
 /* debug_name access. Spawn, exec and slot release replace or free the name
  * while /proc readers run on other threads, so every access goes through these

@@ -33,6 +33,7 @@ int proc_error(int ret, pid_t pid);
 int proc_isaccess(process_t *prp, struct _msg_info *rcvinfo);
 void *proc_object_alloc(soul_t *soulp);
 void proc_object_free(soul_t *soulp, void *ptr);
+unsigned proc_object_used(soul_t *soulp);
 int proc_status(ioserv_context_t *ctp, int status);
 int rdecl proc_mux_lock(struct proc_mux_lock **mp);
 int rdecl proc_mux_lock_until(struct proc_mux_lock **mp, uint64_t end_ns);
