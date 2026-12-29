@@ -59,6 +59,10 @@ static void memcap_process_fini(root_process_t *p)
     assert(p->pid);
     ++frees;
 }
+static void proc_wait_free_slot(root_process_t *p)
+{
+    assert(p->pid);
+}
 static int proc_pgrp_boot(pid_t pid)
 {
     (void) pid;
