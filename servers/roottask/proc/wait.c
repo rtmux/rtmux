@@ -113,10 +113,26 @@ int proc_wait_check(pid_t prp_pid,
     unsigned terming_priority = 0;
     int finalized = EOK;
     int ret_match;
+    bool unwaited, has_status;
 
     if (process_query_info(prp_pid, &qinfo) != EOK) {
         return -1;
     }
+
+    /* A child reaped unwaited (its parent ignored SIGCHLD or set SA_NOCLDWAIT
+     * when it began to exit) never reports its exit, but keeps a wait for it
+     * waiting until it is gone (proc_wait_recheck).
+     */
+    unwaited =
+        __atomic_load_n(&root_proc(prp_pid)->reap_unwaited, __ATOMIC_ACQUIRE);
+
+    /* The flag is set before the status is visible, but the slot it is read
+     * from is cleared once the child is reaped: a status seen with the flag
+     * clear counts only if the child is still there after the flag was read.
+     */
+    has_status = !unwaited && (qinfo.flags & RTMUX_FLG_PROC_WAITINFO);
+    if (has_status && process_query_info(prp_pid, &qinfo) != EOK)
+        return -1;
 
     /* Check if this prp matched the requested group */
     switch (wap->idtype) {
@@ -145,7 +161,7 @@ int proc_wait_check(pid_t prp_pid,
          */
         match &= wap->options;
         /* Have we already responded with exit code? */
-        if (!(qinfo.flags & RTMUX_FLG_PROC_WAITINFO)) {
+        if (!has_status) {
             match &= ~WEXITED;
         }
     } else {
@@ -155,8 +171,7 @@ int proc_wait_check(pid_t prp_pid,
              (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_PTRACED)) ==
                 (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_PTRACED)) {
             match = RTMUX_WTRAPPED;
-        } else if ((wap->options & WEXITED) &&
-                   (qinfo.flags & RTMUX_FLG_PROC_WAITINFO)) {
+        } else if ((wap->options & WEXITED) && has_status) {
             match = WEXITED;
         } else if ((wap->options & WCONTINUED) &&
                    (qinfo.flags & RTMUX_FLG_PROC_CONTINUED)) {
@@ -187,6 +202,9 @@ int proc_wait_check(pid_t prp_pid,
         }
         if (!(qinfo.flags & RTMUX_FLG_PROC_PTRACED)) {
             options &= ~RTMUX_WTRAPPED;
+        }
+        if (unwaited) {
+            options |= wap->options & WEXITED;
         }
         if ((options & (WEXITED | WUNTRACED | RTMUX_WTRAPPED | WCONTINUED)) ==
             0) {
@@ -433,6 +451,75 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
         return proc_error(err, locked_pid);
     }
     return proc_error(IOSERV_NOREPLY, locked_pid);
+}
+
+/* proc_wait_drop_locked — free pid's queued waits, unanswered: exec destroyed
+ * the threads that made them (with no unblock), and a thread of the new image
+ * can have one's id and so its rcvid, which an entry left queued would answer.
+ * Under root_proc_lock(pid), before the new image runs. The binding the waits
+ * shared stays, as one a destroyed waiter leaves.
+ */
+void proc_wait_drop_locked(pid_t pid)
+{
+    struct wait_entry *wap;
+
+    while ((wap = root_proc(pid)->wap)) {
+        root_proc(pid)->wap = wap->next;
+        proc_object_free(&wait_souls, wap);
+    }
+}
+
+/* proc_wait_recheck — fail with ECHILD each of parent_pid's queued waits that
+ * no child but gone_pid, which has just left it (reaped unwaited, or detached),
+ * can still satisfy. A wait is failed with ECHILD when it starts and finds no
+ * such child (proc_wait); a child reaped unwaited (SIGCHLD ignored or
+ * SA_NOCLDWAIT) kept one waiting instead, so its going is when such a wait must
+ * end. Each child is only probed, with no waiter to answer: one that could
+ * match keeps the wait, which is answered as before, when that child reports.
+ */
+void proc_wait_recheck(pid_t parent_pid, pid_t gone_pid)
+{
+    pid_t child_pids[WAIT_CHILD_PID_COUNT];
+    pid_t *pids;
+    size_t n = 0;
+    struct wait_entry *wap, **pwap;
+
+    if (!root_proc_lock(parent_pid))
+        return;
+    if (!root_proc(parent_pid)->wap ||
+        wait_list_children(parent_pid, child_pids,
+                           sizeof child_pids / sizeof child_pids[0], &pids,
+                           &n) != EOK) {
+        root_proc_unlock(parent_pid);
+        return;
+    }
+    for (pwap = &root_proc(parent_pid)->wap; (wap = *pwap);) {
+        struct wait_entry probe = *wap;
+        struct _msg_info info;
+        int alive = 0;
+
+        /* No rcvid: proc_wait_check returns at its waiter check, before it
+         * changes anything, for a child that matches now.
+         */
+        probe.rcvid = -1;
+        for (size_t i = 0; i < n && !alive; i++)
+            alive = pids[i] != gone_pid &&
+                    proc_wait_check(pids[i], parent_pid, &probe, 0) != -1;
+        if (alive) {
+            pwap = &wap->next;
+            continue;
+        }
+        *pwap = wap->next;
+        if (msg_info(wap->rcvid, &info) != -1) {
+            if (!root_proc(parent_pid)->wap)
+                (void) ioserv_unbind(&info);
+            msg_error(wap->rcvid, ECHILD);
+        }
+        proc_object_free(&wait_souls, wap);
+    }
+    if (pids != child_pids)
+        free(pids);
+    root_proc_unlock(parent_pid);
 }
 
 /* proc_stop_or_continue — PROC_CODE_STOP / PROC_CODE_CONT notification handler.

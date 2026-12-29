@@ -118,7 +118,7 @@ static struct {
      * `lock` locked: the other threads are held at arbitrary points, and one
      * stopped inside the table would otherwise keep the system thread from ever
      * taking SIGCONT. `tty_hold` is the _JOBCTL_HOLD_* bits last reported to
-     * roottask, guarded by lock.
+     * roottask, and `chld_hold` the _JOBCTL_CHLD_* bits, guarded by lock.
      */
     int stopped;
     int stop_req; /* a default stop picked by drain() on the system thread */
@@ -126,6 +126,7 @@ static struct {
                    * thread exists: a stop is left in stop_req for it
                    */
     unsigned tty_hold;
+    unsigned chld_hold;
     pthread_t sys_tid; /* the system thread, once it runs */
 
     /* Exec (see __libc_signal_exec_begin). `exec_hold` counts the threads that
@@ -750,6 +751,7 @@ void __libc_signal_exec_end(void)
 }
 
 static void tty_hold_report(void);
+static void chld_hold_report(void);
 
 /* Start the table the way an exec left it, from the two words the loader passes
  * (see AT_RTMUX_SIGMASK): bit n-1 of a word is signal n. Called once, right
@@ -773,6 +775,7 @@ void __libc_signal_exec_inherit(uint64_t ignored, uint64_t blocked)
     }
     intr_rearm();
     tty_hold_report();
+    chld_hold_report();
     pthread_mutex_unlock(&state.lock);
 }
 
@@ -850,6 +853,8 @@ static int deliver_one(int signo)
         state.handlers[signo].sa_flags = 0;
         sigemptyset(&state.handlers[signo].sa_mask);
         intr_rearm();
+        if (signo == SIGCHLD)
+            chld_hold_report();
     }
 
     on_sys = pthread_self() == state.sys_tid;
@@ -1126,6 +1131,28 @@ static void tty_hold_report(void)
     jobctl_report(_JOBCTL_TTYMASK, (int) bits);
 }
 
+/* Report a change of the SIGCHLD disposition to roottask, which reaps the
+ * children of a process that ignores SIGCHLD or sets SA_NOCLDWAIT as they exit,
+ * and sends no SIGCHLD for a child's stop or continue under SA_NOCLDSTOP.
+ * Caller holds state.lock.
+ */
+static void chld_hold_report(void)
+{
+    const struct sigaction *sa = &state.handlers[SIGCHLD];
+    unsigned bits = 0;
+
+    if (sa->sa_handler == SIG_IGN)
+        bits |= _JOBCTL_CHLD_IGN;
+    if (sa->sa_flags & SA_NOCLDWAIT)
+        bits |= _JOBCTL_CHLD_NOCLDWAIT;
+    if (sa->sa_flags & SA_NOCLDSTOP)
+        bits |= _JOBCTL_CHLD_NOCLDSTOP;
+    if (bits == state.chld_hold)
+        return;
+    if (jobctl_report(_JOBCTL_CHLDMASK, (int) bits) == 0)
+        state.chld_hold = bits; /* a failed report is sent again at a change */
+}
+
 /* sigaction() — real impl. Reject SIGKILL/SIGSTOP per POSIX. */
 int __libc_sigaction(int signo,
                      const struct sigaction *act,
@@ -1148,6 +1175,8 @@ int __libc_sigaction(int signo,
         intr_rearm();
         if (signo == SIGTTIN || signo == SIGTTOU)
             tty_hold_report();
+        else if (signo == SIGCHLD)
+            chld_hold_report();
 
         /* SIGKILL / SIGSTOP can't even be ignored — but the test above already
          * guards them.

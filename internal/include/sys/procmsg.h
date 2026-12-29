@@ -591,7 +591,9 @@ typedef union {
  *
  * _PROC_JOBCTL_STATE comes from a process about its own state: its libc system
  * thread reports that the process stopped (arg2 = the stop signal) or continued,
- * and which of SIGTTIN/SIGTTOU it blocks or ignores. Roottask records it (the
+ * which of SIGTTIN/SIGTTOU it blocks or ignores (_JOBCTL_TTYMASK, arg2 = the
+ * _JOBCTL_HOLD_TTIN and _JOBCTL_HOLD_TTOU bits), and how it takes SIGCHLD
+ * (_JOBCTL_CHLDMASK, arg2 = the _JOBCTL_CHLD_* bits). Roottask records it (the
  * process flags and the siginfo that waitpid reports) and wakes waiters.
  *
  * The others come from a terminal server, never an ordinary process; roottask
@@ -743,13 +745,15 @@ enum {
 /* _PROC_JOBCTL_STATE events (arg). A process about to stop reports
  * _JOBCTL_STOPPING first, and stops only if roottask accepts it: roottask
  * answers ECANCELED for SIGTSTP, SIGTTIN or SIGTTOU in an orphaned group (POSIX
- * 2.4.3). It reports _JOBCTL_STOPPED once its threads are held.
+ * 2.4.3). It reports _JOBCTL_STOPPED once its threads are held. _JOBCTL_TTYMASK
+ * and _JOBCTL_CHLDMASK report a change of the bits below.
  */
 enum {
     _JOBCTL_STOPPED,
     _JOBCTL_CONTINUED,
     _JOBCTL_TTYMASK,
-    _JOBCTL_STOPPING
+    _JOBCTL_STOPPING,
+    _JOBCTL_CHLDMASK
 };
 
 /* _PROC_JOBCTL_STATE _JOBCTL_TTYMASK bits (arg2), and QUERY reply flags */
@@ -758,6 +762,15 @@ enum {
 #define _JOBCTL_CTTY 0x10U      /* the server's terminal is the client's own */
 #define _JOBCTL_FG 0x20U        /* the client is in the foreground group */
 #define _JOBCTL_ORPHAN 0x40U    /* the client's group is orphaned */
+
+/* _PROC_JOBCTL_STATE _JOBCTL_CHLDMASK bits (arg2): the process's SIGCHLD
+ * disposition, as far as roottask acts on it for the process's children.
+ */
+#define _JOBCTL_CHLD_IGN 0x01U       /* SIGCHLD is SIG_IGN */
+#define _JOBCTL_CHLD_NOCLDWAIT 0x02U /* SA_NOCLDWAIT is set */
+#define _JOBCTL_CHLD_NOCLDSTOP 0x04U /* SA_NOCLDSTOP is set */
+#define _JOBCTL_CHLD_MASK \
+    (_JOBCTL_CHLD_IGN | _JOBCTL_CHLD_NOCLDWAIT | _JOBCTL_CHLD_NOCLDSTOP)
 
 struct _proc_jobctl {
     uint16_t type; /* _PROC_JOBCTL */

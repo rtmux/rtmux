@@ -31,6 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/states.h>
 #include <sys/rtmux-core.h>
@@ -1283,8 +1284,205 @@ void test_jobctl_stop_continue(void)
                      SIGTSTP);
 }
 
+static volatile sig_atomic_t chld_seen;
+
+static void chld_count(int signo)
+{
+    (void) signo;
+    chld_seen++;
+}
+
+static int chld_set(void (*handler)(int), int flags)
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = handler;
+    sa.sa_flags = flags;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(SIGCHLD, &sa, NULL);
+}
+
+/* SA_NOCLDSTOP: a child's stop and continue run no SIGCHLD handler, and
+ * waitpid(WUNTRACED) and WCONTINUED still report both. Then the same stop
+ * without the flag runs the handler, which shows the handler would have seen
+ * one.
+ */
+static void test_sigchld_nocldstop(void)
+{
+    const char *name = "SA_NOCLDSTOP: no SIGCHLD for a stop or continue";
+    int st = 0;
+    pid_t pid, waited = -1;
+
+    jc_sems_create();
+    pid = jc_spawn("spin", 1);
+    if (pid < 0 || !kill_wait_sem("jcready", JC_IDX, JC_WAIT_MS)) {
+        test_fail(name, "child did not start");
+        goto out;
+    }
+    if (chld_set(chld_count, SA_NOCLDSTOP) != 0) {
+        test_fail(name, "sigaction failed");
+        goto out;
+    }
+    chld_seen = 0;
+    check(kill(pid, SIGSTOP) == 0 &&
+              jc_wait(pid, &st, WUNTRACED, JC_WAIT_MS) == pid && WIFSTOPPED(st),
+          "SA_NOCLDSTOP: waitpid(WUNTRACED) reports the stop",
+          "the stop must still be reported to waitpid");
+    check(kill(pid, SIGCONT) == 0 &&
+              jc_wait(pid, &st, WCONTINUED, JC_WAIT_MS) == pid &&
+              WIFCONTINUED(st),
+          "SA_NOCLDSTOP: waitpid(WCONTINUED) reports the continue",
+          "the continue must still be reported to waitpid");
+    sleep_ms(200);
+    check(chld_seen == 0, name, "the SIGCHLD handler ran for a stop or continue");
+
+    if (chld_set(chld_count, 0) != 0) {
+        test_fail(name, "sigaction failed");
+        goto out;
+    }
+    chld_seen = 0;
+    check(kill(pid, SIGSTOP) == 0 &&
+              jc_wait(pid, &st, WUNTRACED, JC_WAIT_MS) == pid && WIFSTOPPED(st),
+          "SIGCHLD control: the stop is reported", "waitpid must report the stop");
+    for (int i = 0; i < JC_WAIT_MS / 10 && !chld_seen; i++)
+        sleep_ms(10);
+    check(chld_seen > 0, "SIGCHLD control: a stop runs the handler",
+          "without SA_NOCLDSTOP a stop must raise SIGCHLD");
+    (void) kill(pid, SIGKILL);
+    waited = jc_wait(pid, &st, 0, JC_WAIT_MS);
+out:
+    if (pid > 0 && waited != pid && !test_kill_reap_ms(pid, &st, JC_WAIT_MS))
+        test_fail(name, "child cleanup timed out or waitpid failed");
+    (void) chld_set(SIG_DFL, 0);
+    jc_sems_drop();
+}
+
+struct chld_waiter {
+    pid_t pid;
+    pid_t got;
+    int err;
+    int done;
+};
+
+static void *chld_wait_thread(void *arg)
+{
+    struct chld_waiter *w = arg;
+    int st;
+
+    w->got = waitpid(w->pid, &st, 0);
+    w->err = errno;
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* SIGCHLD set to SIG_IGN, or SA_NOCLDWAIT, set after the spawn (it counts when
+ * the child exits). With blocked, a waitpid blocked on the child fails with
+ * ECHILD once it is gone; without, the child exits with nobody waiting and
+ * leaves no zombie, so that a later waitpid fails with ECHILD too.
+ */
+static void test_sigchld_reap(const char *name,
+                              void (*handler)(int),
+                              int flags,
+                              int blocked)
+{
+    /* Static: a waiter left blocked by a failure is detached, and may write
+     * here after this returns.
+     */
+    static struct chld_waiter w;
+    pthread_t thr;
+    struct stat sb;
+    char path[32], what[96];
+    int st, gone = 0, started = 0;
+    pid_t pid;
+
+    if (__atomic_load_n(&w.pid, __ATOMIC_ACQUIRE) > 0 &&
+        !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+        test_fail(name, "an earlier waiter is still blocked");
+        return;
+    }
+    memset(&w, 0, sizeof w);
+    jc_sems_create();
+    pid = jc_spawn("spin", 1);
+    if (pid < 0 || !kill_wait_sem("jcready", JC_IDX, JC_WAIT_MS)) {
+        test_fail(name, "child did not start");
+        goto out;
+    }
+    if (chld_set(handler, flags) != 0) {
+        test_fail(name, "sigaction failed");
+        goto out;
+    }
+    if (blocked) {
+        w.pid = pid;
+        if (pthread_create(&thr, NULL, chld_wait_thread, &w) != 0) {
+            test_fail(name, "pthread_create failed");
+            goto out;
+        }
+        started = 1;
+        snprintf(what, sizeof what, "%s: waitpid blocks while it runs", name);
+        /* Blocked in roottask; the margin after it is for roottask to queue
+         * the wait, which no state shows, so that the reap below finds it
+         * queued rather than failing a later wait at its start. It makes that
+         * likely, not certain: a wait that comes after the reap fails with
+         * ECHILD at its start and passes too.
+         */
+        check(test_thread_blocked(thr, STATE_REPLY) &&
+                  !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE),
+              what, "waitpid must block in roottask while the child runs");
+        sleep_ms(100);
+    }
+
+    kill_post("jcstop", JC_IDX);
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    for (int i = 0; i < JC_WAIT_MS / 10 && !gone; i++) {
+        gone = stat(path, &sb) != 0 && errno == ENOENT;
+        if (!gone)
+            sleep_ms(10);
+    }
+    if (blocked) {
+        for (int i = 0; i < JC_WAIT_MS / 10 &&
+                        !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
+             i++)
+            sleep_ms(10);
+        snprintf(what, sizeof what, "%s: the blocked waitpid fails with ECHILD",
+                 name);
+        check(__atomic_load_n(&w.done, __ATOMIC_ACQUIRE) && w.got == -1 &&
+                  w.err == ECHILD,
+              what, "a waitpid blocked on the child must fail with ECHILD");
+    } else {
+        snprintf(what, sizeof what, "%s: no zombie in /proc", name);
+        check(gone, what, "the child must leave no zombie in /proc");
+        snprintf(what, sizeof what, "%s: a later waitpid fails with ECHILD",
+                 name);
+        errno = 0;
+        check(waitpid(pid, &st, WNOHANG) == -1 && errno == ECHILD, what,
+              "waitpid for the reaped child must fail with ECHILD");
+    }
+out:
+    (void) chld_set(SIG_DFL, 0);
+    if (started) {
+        if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+            (void) pthread_join(thr, NULL);
+        else
+            (void) pthread_detach(thr);
+    }
+    if (pid > 0 && !gone)
+        (void) test_kill_reap_ms(pid, &st, JC_WAIT_MS);
+    jc_sems_drop();
+}
+
+static void test_sigchld_flags(void)
+{
+    test_sigchld_nocldstop();
+    test_sigchld_reap("SIGCHLD SIG_IGN", SIG_IGN, 0, 0);
+    test_sigchld_reap("SIGCHLD SIG_IGN", SIG_IGN, 0, 1);
+    test_sigchld_reap("SA_NOCLDWAIT", chld_count, SA_NOCLDWAIT, 0);
+    test_sigchld_reap("SA_NOCLDWAIT", chld_count, SA_NOCLDWAIT, 1);
+}
+
 static void test_jobctl(void)
 {
+    test_sigchld_flags();
     test_jobctl_stop_continue();
     test_jobctl_handler();
     test_jobctl_authority();

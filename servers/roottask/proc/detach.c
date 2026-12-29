@@ -61,11 +61,20 @@ int proc_detach(ioserv_context_t *ctp, proc_detach_t *msg)
 
     /* Reparent to pid 1 (priv body is kext_reparent in kernel/ext/process.c).
      */
-    if (!(prp = root_proc_lock(pid)))
-        return ESRCH;
-    rc = process_reparent(pid);
+    if ((prp = root_proc_lock(pid))) {
+        rc = process_reparent(pid);
+        root_proc_unlock(pid);
+    } else {
+        rc = ESRCH;
+    }
 
-    root_proc_unlock(pid);
+    /* The child has left its parent, or is exiting, unwaitable since its status
+     * above (ESRCH): a wait of the parent that only it kept waiting, and that
+     * its status did not answer (one without WEXITED, or one past the first
+     * that took it), fails now.
+     */
+    if (rc == EOK || rc == ESRCH)
+        proc_wait_recheck(qinfo.parent_pid, pid);
     return rc;
 }
 

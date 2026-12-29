@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <sys/procmsg.h>
 #include "as.h"
 #include "root-process.h"
 
@@ -157,6 +158,31 @@ void proc_slot_new_image(pid_t pid)
 
     mm_mutex_lock_checked("proc_slot_new_image", pid, tmp);
     tmp->exec_gen++;
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+}
+
+/* Set pid's SIGCHLD bits (root_process_t.chld_hold), under the mutex exec's
+ * commit holds when it sets them for the new image (rcvid -1). A report from a
+ * thread (its rcvid) counts only while that thread still waits on that report:
+ * exec destroys the old image's other threads before its commit, so a report
+ * one of them sent cannot land on the new image after the commit set it, even
+ * where a new thread has the old one's id and so its rcvid.
+ */
+void proc_slot_chld_hold(pid_t pid, unsigned bits, int rcvid)
+{
+    root_process_t *tmp = root_proc(pid);
+    struct _proc_jobctl m;
+    int r;
+
+    mm_mutex_lock_checked("proc_slot_chld_hold", pid, tmp);
+    if (rcvid == -1 ||
+        (msg_read(rcvid, &m, sizeof m, 0) == (ssize_t) sizeof m &&
+         m.type == _PROC_JOBCTL && m.subtype == _PROC_JOBCTL_STATE &&
+         m.arg == _JOBCTL_CHLDMASK && (unsigned) m.arg2 == bits))
+        __atomic_store_n(&tmp->chld_hold,
+                         (unsigned char) (bits & _JOBCTL_CHLD_MASK),
+                         __ATOMIC_RELAXED);
     r = pthread_mutex_unlock(&mm_mux);
     CRASHCHECK(r != EOK);
 }
