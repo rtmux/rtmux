@@ -55,6 +55,16 @@ struct netd_ocb;
  */
 #define NETD_MSG_DONTWAIT 0x40
 
+/* The largest UDP datagram a data file reads or writes whole: the IPv4 payload
+ * limit. A larger write fails EMSGSIZE without sending.
+ */
+#define NETD_DGRAM_MAX 65507
+
+/* A blocking stream write past the receive buffer is carried in pieces of this
+ * many bytes, read from the client as the previous piece is sent.
+ */
+#define NETD_PIECE 16384
+
 extern char **environ;
 
 static const char *const exports[] = {
@@ -113,9 +123,11 @@ static int netd_path_id = -1;
  * the socket ready and the parker finishes it, so no request holds the
  * admission lock while a socket is quiet. A read keeps its length and uses data
  * as its buffer; a write keeps the bytes still to send in data[off..len) and
- * the count already sent before it parked in base. ocb is the open the request
- * came on, and scoid and coid the client connection, used only to fail its
- * entries when that open or that descriptor closes.
+ * the count already sent before them in base. A stream write carried in pieces
+ * (NETD_PIECE) also has more bytes still in the client's message, from offset
+ * from on, read into data a piece at a time once the one before is sent. ocb is
+ * the open the request came on, and scoid and coid the client connection, used
+ * only to fail its entries when that open or that descriptor closes.
  */
 struct netd_park {
     struct netd_park *next;
@@ -129,6 +141,8 @@ struct netd_park {
     size_t len;
     size_t off;
     size_t base;
+    size_t more; /* a write's bytes still in the client's message */
+    size_t from; /* where they start there, for msg_read */
     char data[];
 };
 
@@ -1058,41 +1072,45 @@ static bool netd_nonblock(const struct netd_ocb *ocb, uint32_t xtype)
     return (xtype & _IO_XFLAG_NONBLOCK) || (ocb->ioflag & O_NONBLOCK);
 }
 
-/* Park the request on its slot's socket fd, a read of len bytes (src NULL) or a
- * write of the len bytes at src after base bytes were sent, and let the watcher
- * poll the socket for it. A client already asked to be unblocked is answered at
- * once instead: a signal that came before the request was parked found nothing
- * to unblock (netd_unblock), so it is honored here.
+/* A new entry for the request of ctp on ocb, in direction dir, with len bytes
+ * of data; NULL when out of memory.
+ */
+static struct netd_park *netd_park_new(const ioserv_context_t *ctp,
+                                       const struct netd_ocb *ocb,
+                                       int dir,
+                                       size_t len)
+{
+    struct netd_park *p = malloc(sizeof(*p) + len);
+
+    if (p)
+        *p = (struct netd_park) {.ocb = ocb,
+                                 .scoid = ctp->info.scoid,
+                                 .coid = ctp->info.coid,
+                                 .rcvid = ctp->rcvid,
+                                 .dir = dir,
+                                 .len = len};
+    return p;
+}
+
+/* Park p, made by netd_park_new for the request of ctp, on its slot's socket
+ * fd, to be served once the watcher sees the socket ready, or in the parker's
+ * next pass when now is set (a write netd_park_send stopped with more to read).
+ * Takes p, which it frees if it answers at once instead.
  *
  * Returns IOSERV_NOREPLY, or the errno to answer with.
  */
-static int netd_park(ioserv_context_t *ctp,
-                     const struct netd_ocb *ocb,
-                     int fd,
-                     const char *src,
-                     size_t len,
-                     size_t base)
+static int netd_park_queue(ioserv_context_t *ctp,
+                           const struct netd_ocb *ocb,
+                           int fd,
+                           struct netd_park *p,
+                           bool now)
 {
     struct netd_watch *w = ocb_watch(ocb);
-    int dir = src ? NETD_PARK_WR : NETD_PARK_RD;
+    int dir = p->dir;
     unsigned bit = dir == NETD_PARK_RD ? NETD_WATCH_IN : NETD_WATCH_OUT;
-    struct netd_park *p, **tail;
+    struct netd_park **tail;
     unsigned kick;
 
-    if (netd_unblock_asked(ctp->rcvid))
-        return EINTR;
-    p = malloc(sizeof(*p) + len);
-    if (!p)
-        return ENOMEM;
-    *p = (struct netd_park) {.ocb = ocb,
-                             .scoid = ctp->info.scoid,
-                             .coid = ctp->info.coid,
-                             .rcvid = ctp->rcvid,
-                             .dir = dir,
-                             .len = len,
-                             .base = base};
-    if (src)
-        memcpy(p->data, src, len);
     pthread_mutex_lock(&netd_watch_lock);
     for (tail = &w->park[dir]; *tail; tail = &(*tail)->next)
         ;
@@ -1109,12 +1127,138 @@ static int netd_park(ioserv_context_t *ctp,
         return EINTR;
     }
     w->fd = fd;
+    if (now) {
+        w->serve = true;
+        netd_park_pending = true;
+        pthread_cond_signal(&netd_park_cond);
+        pthread_mutex_unlock(&netd_watch_lock);
+        return IOSERV_NOREPLY;
+    }
     kick = bit & ~w->set;
     pthread_cond_signal(&netd_watch_cond);
     pthread_mutex_unlock(&netd_watch_lock);
     if (kick)
         netd_kick();
     return IOSERV_NOREPLY;
+}
+
+/* Park the request on its slot's socket fd, a read of len bytes (src NULL) or a
+ * write of the len bytes at src after base bytes were sent, and let the watcher
+ * poll the socket for it. A client already asked to be unblocked is answered at
+ * once instead: a signal that came before the request was parked found nothing
+ * to unblock (netd_unblock), so it is honored here.
+ *
+ * Returns IOSERV_NOREPLY, or the errno to answer with.
+ */
+static int netd_park(ioserv_context_t *ctp,
+                     const struct netd_ocb *ocb,
+                     int fd,
+                     const char *src,
+                     size_t len,
+                     size_t base)
+{
+    struct netd_park *p;
+
+    if (netd_unblock_asked(ctp->rcvid))
+        return EINTR;
+    p = netd_park_new(ctp, ocb, src ? NETD_PARK_WR : NETD_PARK_RD, len);
+    if (!p)
+        return ENOMEM;
+    p->base = base;
+    if (src)
+        memcpy(p->data, src, len);
+    return netd_park_queue(ctp, ocb, fd, p, false);
+}
+
+/* What netd_park_send returns when it stopped at its piece with more to read:
+ * the write is served again in the parker's next pass, not left to wait for
+ * POLLOUT, which LKL reports only once a third of the send buffer is free.
+ */
+#define NETD_PARK_MORE (-1)
+
+/* Send what p, a write, holds on the socket fd without waiting, stopping first
+ * when the client asked to be unblocked, as a transfer in pieces does in
+ * lkl-fsd.
+ *
+ * Returns EOK once it is all sent, EAGAIN when the socket is full, EINTR, or
+ * the errno of a failed send.
+ */
+static int netd_park_flush(struct netd_park *p, int fd)
+{
+    while (p->off < p->len) {
+        long ret;
+
+        if (netd_unblock_asked(p->rcvid))
+            return EINTR;
+        ret = lkl_sys_sendto(fd, p->data + p->off, p->len - p->off,
+                             NETD_MSG_DONTWAIT, NULL, 0);
+        if (ret < 0)
+            return ret == -LKL_EAGAIN ? EAGAIN : lkl_errno(ret);
+        p->off += (size_t) ret;
+    }
+    return EOK;
+}
+
+/* Send what p, a write, still holds on the socket fd, then read in and send the
+ * next piece still in the client's message, if any. One piece at most is read
+ * per call, so no request holds the admission lock across a whole large write.
+ * Called with the admission lock held.
+ *
+ * Returns EOK once all is sent, EAGAIN when the socket is full, NETD_PARK_MORE
+ * when the piece read here is sent and more is still to read, EINTR when the
+ * client asked to be unblocked, or the errno of a failed send or read; p's base
+ * and off say how much went out.
+ */
+static int netd_park_send(struct netd_park *p, int fd)
+{
+    int err = netd_park_flush(p, fd);
+
+    if (err != EOK || p->more == 0)
+        return err;
+
+    size_t n = p->more < NETD_PIECE ? p->more : NETD_PIECE;
+    int got = msg_read(p->rcvid, p->data, (int) n, (int) p->from);
+
+    if (got < 0)
+        return errno;
+    if (got == 0) /* the client's message ends early */
+        return EOK;
+    p->base += p->len;
+    p->off = 0;
+    p->len = (size_t) got;
+    p->from += (size_t) got;
+    p->more -= (size_t) got;
+    err = netd_park_flush(p, fd);
+    return err == EOK && p->more > 0 ? NETD_PARK_MORE : err;
+}
+
+static pthread_key_t netd_dgram_key;
+static pthread_once_t netd_dgram_once = PTHREAD_ONCE_INIT;
+static int netd_dgram_key_err;
+
+static void netd_dgram_key_init(void)
+{
+    netd_dgram_key_err = pthread_key_create(&netd_dgram_key, free);
+}
+
+/* This handler thread's buffer for a datagram larger than its receive buffer,
+ * made on first use and kept: ioserv replies from it once the handler returns
+ * and the admission lock is released, before the thread takes another request.
+ */
+static char *netd_dgram_buf(void)
+{
+    char *b;
+
+    pthread_once(&netd_dgram_once, netd_dgram_key_init);
+    if (netd_dgram_key_err != 0)
+        return NULL;
+    b = pthread_getspecific(netd_dgram_key);
+    if (!b && (b = malloc(NETD_DGRAM_MAX)) != NULL &&
+        pthread_setspecific(netd_dgram_key, b) != 0) {
+        free(b);
+        b = NULL;
+    }
+    return b;
 }
 
 static int netd_read(ioserv_context_t *ctp,
@@ -1131,9 +1275,17 @@ static int netd_read(ioserv_context_t *ctp,
         return ENOSYS;
     if (ocb->kind == NETD_DIR)
         return netd_readdir(ctp, msg, ocb);
-    /* buf aliases the receive message; never read past it. */
-    if (nbytes > ioserv_msg_room(ctp))
+
+    /* buf aliases the receive message; never read past it. A datagram is read
+     * whole, into the thread's own buffer when it may not fit (a request with a
+     * rcvid to reply to): what a shorter read leaves of it is lost.
+     */
+    if (ocb->kind == NETD_UDP_DATA && ctp->rcvid > 0) {
+        if (nbytes > NETD_DGRAM_MAX)
+            nbytes = NETD_DGRAM_MAX;
+    } else if (nbytes > ioserv_msg_room(ctp)) {
         nbytes = ioserv_msg_room(ctp);
+    }
     if (ocb->kind == NETD_TCP_DATA || ocb->kind == NETD_UDP_DATA) {
         long ret;
         int *slots = ocb->kind == NETD_TCP_DATA ? tcp_fd : udp_fd;
@@ -1160,6 +1312,8 @@ static int netd_read(ioserv_context_t *ctp,
                 return EAGAIN;
             return netd_park(ctp, ocb, fd, NULL, nbytes, 0);
         }
+        if (nbytes > ioserv_msg_room(ctp) && !(buf = netd_dgram_buf()))
+            return ENOMEM;
         ret = lkl_sys_recvfrom(fd, buf, nbytes, NETD_MSG_DONTWAIT, NULL, NULL);
         if (ret == -LKL_EAGAIN && !netd_nonblock(ocb, msg->i.xtype))
             return netd_park(ctp, ocb, fd, NULL, nbytes, 0);
@@ -1195,6 +1349,65 @@ static int netd_read(ioserv_context_t *ctp,
     ocb->pos += (off_t) nbytes;
     _IO_SET_READ_NBYTES(ctp, nbytes);
     return nbytes > 0 ? IOSERV_PTR(ctp, buf, nbytes) : EOK;
+}
+
+/* A write to a data socket of want bytes, more than the nbytes received at buf
+ * (skip bytes into the message): a datagram, sent whole, or a blocking stream
+ * write, carried in pieces of NETD_PIECE. It sends what the socket takes now of
+ * at most two pieces (netd_park_send) and parks the rest.
+ */
+static int netd_write_large(ioserv_context_t *ctp,
+                            io_write_t *msg,
+                            struct netd_ocb *ocb,
+                            int fd,
+                            const char *buf,
+                            size_t nbytes,
+                            size_t skip,
+                            size_t want)
+{
+    bool dgram = ocb->kind == NETD_UDP_DATA;
+    size_t cap = dgram || want < NETD_PIECE ? want : NETD_PIECE;
+    struct netd_park *p = netd_park_new(ctp, ocb, NETD_PARK_WR, cap);
+    size_t done;
+    int err;
+
+    if (!p)
+        return ENOMEM;
+    memcpy(p->data, buf, nbytes < cap ? nbytes : cap);
+    if (cap > nbytes) {
+        int got = ioserv_msgread(ctp, p->data + nbytes, (int) (cap - nbytes),
+                                 (int) (skip + nbytes));
+
+        /* A message that ends early carries a stream's write as far as it goes,
+         * but not a datagram, which is sent whole or not at all.
+         */
+        if (got < 0 || (dgram && (size_t) got != cap - nbytes)) {
+            int e = got < 0 ? errno : EINVAL;
+
+            free(p);
+            return e;
+        }
+        if ((size_t) got < cap - nbytes)
+            want = p->len = nbytes + (size_t) got;
+    }
+    p->more = want - p->len;
+    p->from = (size_t) ctp->offset + skip + p->len;
+
+    /* The rest of a parked write goes out first, as for a short write. */
+    err = ocb_watch(ocb)->park[NETD_PARK_WR] ? EAGAIN : netd_park_send(p, fd);
+    done = p->base + p->off;
+    if ((err == EAGAIN && !netd_nonblock(ocb, msg->i.xtype)) ||
+        err == NETD_PARK_MORE) {
+        err = netd_park_queue(ctp, ocb, fd, p, err == NETD_PARK_MORE);
+        if (err == IOSERV_NOREPLY || done == 0)
+            return err;
+    } else {
+        free(p);
+        if (done == 0 && err != EOK)
+            return err;
+    }
+    _IO_SET_WRITE_NBYTES(ctp, done);
+    return EOK;
 }
 
 static int netd_write(ioserv_context_t *ctp,
@@ -1309,10 +1522,33 @@ static int netd_write(ioserv_context_t *ctp,
         fd = slots[ocb->slot];
         if (fd < 0)
             return ENOTCONN;
-        if (nbytes == 0) {
+
+        /* All the client sent, past what arrived here: a datagram goes whole
+         * (EMSGSIZE past the IPv4 limit, EINVAL when the message does not carry
+         * all of it, as a part of a combined message may not), and a blocking
+         * stream write in full; a non-blocking one may stop at what arrived.
+         */
+        size_t want = ioserv_payload_sent(ctp, skip);
+
+        if (want > (size_t) msg->i.nbytes)
+            want = (size_t) msg->i.nbytes;
+        if (ocb->kind == NETD_UDP_DATA && want < (size_t) msg->i.nbytes)
+            return EINVAL;
+        if (ocb->kind == NETD_UDP_DATA && want > NETD_DGRAM_MAX)
+            return EMSGSIZE;
+
+        /* msg_read takes an int offset into the message: a stream write that
+         * would run past it is carried that far, a short count.
+         */
+        if (want > (size_t) INT_MAX - ((size_t) ctp->offset + skip))
+            want = (size_t) INT_MAX - ((size_t) ctp->offset + skip);
+        if (want == 0) {
             _IO_SET_WRITE_NBYTES(ctp, 0);
             return EOK;
         }
+        if (want > nbytes &&
+            (ocb->kind == NETD_UDP_DATA || !netd_nonblock(ocb, msg->i.xtype)))
+            return netd_write_large(ctp, msg, ocb, fd, buf, nbytes, skip, want);
         if (ocb_watch(ocb)->park[NETD_PARK_WR]) {
             /* The rest of a parked write goes out first: sending this now would
              * put its bytes ahead of that rest in the stream.
@@ -1595,8 +1831,11 @@ static void park_answer(struct netd_park *done)
  * answered by netd_parker after this). A request that still finds the socket
  * not ready stays parked, and so do those behind it. Called with the admission
  * lock held, which every change to the slot and its parked lists holds too.
+ *
+ * Returns whether a write stopped at its piece with more to read, for the
+ * parker to serve w again in its next pass.
  */
-static void park_service(struct netd_watch *w, int fd, struct netd_park **done)
+static bool park_service(struct netd_watch *w, int fd, struct netd_park **done)
 {
     for (int d = NETD_PARK_RD; d <= NETD_PARK_WR; d++) {
         struct netd_park *p;
@@ -1615,22 +1854,16 @@ static void park_service(struct netd_watch *w, int fd, struct netd_park **done)
                 else
                     p->len = (size_t) ret;
             } else {
-                long ret = lkl_sys_sendto(fd, p->data + p->off, p->len - p->off,
-                                          NETD_MSG_DONTWAIT, NULL, 0);
-
-                if (ret == -LKL_EAGAIN)
+                err = netd_park_send(p, fd);
+                if (err == NETD_PARK_MORE)
+                    return true;
+                if (err == EAGAIN)
                     break;
-                if (ret < 0) {
-                    err = lkl_errno(ret);
-                } else {
-                    p->off += (size_t) ret;
-                    if (p->off < p->len)
-                        break;
-                }
             }
             park_done(&w->park[d], p, err, done);
         }
     }
+    return false;
 }
 
 /* Finish the parked requests of the slots the watcher handed over, then give
@@ -1655,15 +1888,15 @@ static void *netd_parker(void *arg)
         for (int i = 0; i < 2 * NETD_SLOTS; i++) {
             struct netd_watch *w =
                 i < NETD_SLOTS ? &tcp_watch[i] : &udp_watch[i - NETD_SLOTS];
-            bool serve;
+            bool serve, more;
 
             pthread_mutex_lock(&netd_watch_lock);
             serve = w->serve;
             pthread_mutex_unlock(&netd_watch_lock);
             if (!serve)
                 continue;
-            park_service(w, i < NETD_SLOTS ? tcp_fd[i] : udp_fd[i - NETD_SLOTS],
-                         &done);
+            more = park_service(
+                w, i < NETD_SLOTS ? tcp_fd[i] : udp_fd[i - NETD_SLOTS], &done);
             pthread_mutex_lock(&netd_watch_lock);
 
             /* The entries an unblock marked, also those behind one still not
@@ -1684,8 +1917,10 @@ static void *netd_parker(void *arg)
                     done = p;
                 }
             }
-            w->serve = false;
-            again |= w->park[NETD_PARK_RD] || w->park[NETD_PARK_WR];
+            w->serve = more && w->park[NETD_PARK_WR];
+            netd_park_pending |= w->serve;
+            again |=
+                !w->serve && (w->park[NETD_PARK_RD] || w->park[NETD_PARK_WR]);
             pthread_cond_signal(&netd_watch_cond);
             pthread_mutex_unlock(&netd_watch_lock);
         }

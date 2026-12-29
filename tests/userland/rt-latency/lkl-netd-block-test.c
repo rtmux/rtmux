@@ -9,6 +9,8 @@
  *   8004 idle    accepts, reads and says nothing
  *   8009 slow    sends "hello" ten seconds after accept
  *   8010 sink    accepts and never reads
+ *   8013 echo    (UDP) sends each datagram back; answers "?max" with the
+ *                length of the largest one since the last "?max"
  *
  * Cases: a read that blocks ten seconds and then gets the bytes the host sent,
  * while /net/stats and a second connection answer within 50 ms and an
@@ -16,7 +18,9 @@
  * that a signal interrupts, one that a "close" of the slot ends, and one that
  * closing its descriptor ends while a duplicate keeps the open; and a
  * write that blocks on a full send buffer until a signal, which then reports
- * what it sent.
+ * what it sent; and datagrams of 512, 1500, 4096 and 65507 bytes echoed whole
+ * through a connected UDP slot, with one of 65508 refused with EMSGSIZE and
+ * not sent.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -37,6 +41,8 @@
 #define PORT_IDLE 8004
 #define PORT_SLOW 8009
 #define PORT_SINK 8010
+#define PORT_ECHO 8013
+#define DGRAM_MAX 65507
 #define STATS "/net/stats"
 #define SLOW_MS 10000
 #define QUICK_MS 50
@@ -86,15 +92,19 @@ struct sock {
     int data;
 };
 
-/* A new slot, connected to the peer's port, its data file opened with oflag. */
-static int sock_open(struct sock *s, int port, int oflag)
+/* A new slot of proto ("tcp" or "udp"), connected to the peer's port, its data
+ * file opened with oflag.
+ */
+static int sock_open_proto(struct sock *s, const char *proto, int port,
+                           int oflag)
 {
     char id[16], path[48], cmd[64];
     ssize_t n;
     int fd;
 
     s->ctl = s->data = -1;
-    fd = open("/net/tcp/clone", O_RDONLY);
+    snprintf(path, sizeof path, "/net/%s/clone", proto);
+    fd = open(path, O_RDONLY);
     if (fd < 0)
         return -1;
     n = read(fd, id, sizeof id - 1);
@@ -103,12 +113,12 @@ static int sock_open(struct sock *s, int port, int oflag)
         return -1;
     id[n] = '\0';
     id[strcspn(id, "\r\n")] = '\0';
-    snprintf(path, sizeof path, "/net/tcp/%s/ctl", id);
+    snprintf(path, sizeof path, "/net/%s/%s/ctl", proto, id);
     s->ctl = open(path, O_WRONLY);
     snprintf(cmd, sizeof cmd, "connect 10.0.2.2 %d\n", port);
     if (s->ctl < 0 || write(s->ctl, cmd, strlen(cmd)) < 0)
         goto fail;
-    snprintf(path, sizeof path, "/net/tcp/%s/data", id);
+    snprintf(path, sizeof path, "/net/%s/%s/data", proto, id);
     s->data = open(path, oflag);
     if (s->data >= 0)
         return 0;
@@ -122,6 +132,11 @@ fail:
     }
     s->ctl = -1;
     return -1;
+}
+
+static int sock_open(struct sock *s, int port, int oflag)
+{
+    return sock_open_proto(s, "tcp", port, oflag);
 }
 
 static void sock_close(struct sock *s)
@@ -342,6 +357,82 @@ static void case_dup_close(void)
     sock_close(&s);
 }
 
+/* Send len bytes as one datagram and read the echo back into back, which holds
+ * more than len. Returns the echo's length, or -1 with errno set. A read that
+ * gets nothing in 5 s is interrupted (op_wait), and fails EINTR.
+ */
+static ssize_t dgram_echo(int fd, const char *out, size_t len, char *back,
+                          size_t room)
+{
+    struct op op = {.fd = fd, .buf = back, .len = room};
+    ssize_t n = write(fd, out, len);
+
+    if (n < 0)
+        return -1;
+    if ((size_t) n != len) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (op_start(&op) != 0)
+        return -1;
+    op_wait(&op, 5000);
+    errno = op.err;
+    return op.got;
+}
+
+static void case_dgram(void)
+{
+    static const size_t sizes[] = {512, 1500, 4096, DGRAM_MAX};
+    static char out[DGRAM_MAX + 1], back[DGRAM_MAX + 64];
+    struct sock s;
+    char name[48], detail[96];
+    ssize_t n;
+
+    if (sock_open_proto(&s, "udp", PORT_ECHO, O_RDWR) != 0) {
+        tc_fail(&counts, "dgram-connect", strerror(errno));
+        return;
+    }
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        size_t len = sizes[i];
+
+        for (size_t k = 0; k < len; k++)
+            out[k] = (char) (k * 13 + len);
+        n = dgram_echo(s.data, out, len, back, sizeof back);
+        snprintf(name, sizeof name, "dgram-%zu-whole", len);
+        snprintf(detail, sizeof detail, "echo of %zd bytes, errno %d", n,
+                 n < 0 ? errno : 0);
+        if (n == (ssize_t) len && memcmp(out, back, len) == 0)
+            tc_ok(&counts, name);
+        else
+            tc_fail(&counts, name, detail);
+    }
+
+    /* Past the limit nothing is sent: the peer got nothing since this query. */
+    n = dgram_echo(s.data, "?max", 4, back, sizeof back);
+    if (n <= 0) {
+        tc_fail(&counts, "dgram-too-big-unsent", "no answer to ?max");
+        sock_close(&s);
+        return;
+    }
+    n = write(s.data, out, DGRAM_MAX + 1);
+    snprintf(detail, sizeof detail, "returned %zd, errno %d", n,
+             n < 0 ? errno : 0);
+    if (n < 0 && errno == EMSGSIZE)
+        tc_ok(&counts, "dgram-too-big-emsgsize");
+    else
+        tc_fail(&counts, "dgram-too-big-emsgsize", detail);
+    n = dgram_echo(s.data, "?max", 4, back, sizeof back);
+    if (n == 1 && back[0] == '0') {
+        tc_ok(&counts, "dgram-too-big-unsent");
+    } else {
+        /* The answer, or an echo of what the refused write sent instead. */
+        snprintf(detail, sizeof detail, "answer of %zd bytes: %.*s", n,
+                 n > 0 && n < 8 ? (int) n : 0, back);
+        tc_fail(&counts, "dgram-too-big-unsent", detail);
+    }
+    sock_close(&s);
+}
+
 static void case_full(void)
 {
     static char chunk[1024];
@@ -412,6 +503,7 @@ int main(void)
     case_close();
     case_dup_close();
     case_full();
+    case_dgram();
     tc_summary(&counts);
     if (tc_status(&counts, 1)) {
         printf("lkl-netd-block-test: FAIL\n");

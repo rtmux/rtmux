@@ -84,6 +84,23 @@ static inline size_t ioserv_msg_room(const ioserv_context_t *ctp)
     return ctp->msg_max_size - (unsigned) ctp->offset;
 }
 
+/* The bytes of payload the client sent past skip bytes of header: all of its
+ * message for a request of its own, which may run past the receive buffer and
+ * is read with ioserv_msgread, or only those received for a part of a combined
+ * message, which has no rcvid to read the rest with.
+ */
+static inline size_t ioserv_payload_sent(const ioserv_context_t *ctp,
+                                         size_t skip)
+{
+    size_t here = (size_t) ctp->size > skip ? (size_t) ctp->size - skip : 0;
+    size_t whole = (size_t) ctp->offset + skip;
+
+    if (ctp->rcvid > 0 && ctp->info.srcmsglen > whole &&
+        ctp->info.srcmsglen - whole > here)
+        return ctp->info.srcmsglen - whole;
+    return here;
+}
+
 #ifndef IOSERV_HANDLE_T
 #define IOSERV_HANDLE_T void
 #endif
