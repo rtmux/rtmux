@@ -92,6 +92,10 @@ void procfs_target_gone(pid_t pid);
 
 /* devtext.c */
 void devtext_init(void);
+void devtext_rx_start(void);
+
+/* devtext-rx.c: hwres gave [start, end] of memory to a process. */
+void devtext_rx_claimed(uint64_t start, uint64_t end);
 
 /* bootimage-init.c */
 void bootimage_init(void);

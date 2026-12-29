@@ -422,7 +422,9 @@ The containment contract, in dependency order:
    is sealed for contained callers, and no new hwres authority can be created or
    claimed after the seal by a contained caller or for one, while the remaining
    boot/loader roottask-internal `MAP_PHYS` exception is statically kept to
-   cpiofs's read-only ramdisk helper and loader `MAP_SYSRAM` image ranges.
+   cpiofs's read-only ramdisk helper, the one uncached page of the console
+   UART that `/dev/text` takes its RX interrupt from (`path/devtext-rx.c`), and
+   loader `MAP_SYSRAM` image ranges.
    pci-server's MSI-X table helper still
    maps the client BAR under host-bridge authority, but only as a short-lived
    setup map; it bounds-checks the MSI-X BAR/table geometry first and unmaps the

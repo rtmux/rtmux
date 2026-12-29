@@ -134,6 +134,7 @@ PATH_OBJECTS = \
 	path/devnull.o \
 	path/devstd.o \
 	path/devtext.o \
+	path/devtext-rx.o \
 	path/devtty.o \
 	path/devzero.o \
 	path/procfs.o \
