@@ -1,7 +1,8 @@
 /*
  * Host-side test for internal/include/sys/byte-fifo.h: empty and full, copies
  * split across the end of the buffer, FIFO order, short puts on a full FIFO,
- * skipping, initialization, and indices that wrap past UINT_MAX.
+ * skipping, peeking, unpublished writes, 2-byte tokens, initialization, and
+ * indices that wrap past UINT_MAX.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -155,6 +156,130 @@ static void test_skip(unsigned start)
     assert(atomic_load(&f.out) == mark);
 }
 
+/* Room and length track every put, get, prepare, finish and skip. */
+static void test_room_len(unsigned start)
+{
+    struct byte_fifo f;
+    uint8_t buf[SIZE] = {0};
+
+    reset(&f, start);
+    assert(byte_fifo_room(&f) == SIZE && byte_fifo_len(&f) == 0);
+    assert(byte_fifo_put(&f, buf, 5) == 5);
+    assert(byte_fifo_room(&f) == SIZE - 5 && byte_fifo_len(&f) == 5);
+    byte_fifo_in_prepare(&f, 0, buf, SIZE - 5);
+    assert(byte_fifo_room(&f) == SIZE - 5 && byte_fifo_len(&f) == 5);
+    byte_fifo_in_finish(&f, SIZE - 5);
+    assert(byte_fifo_room(&f) == 0 && byte_fifo_len(&f) == SIZE);
+    assert(byte_fifo_skip(&f, 3) == 3);
+    assert(byte_fifo_room(&f) == 3 && byte_fifo_len(&f) == SIZE - 3);
+    assert(byte_fifo_get(&f, buf, SIZE) == SIZE - 3);
+    assert(byte_fifo_room(&f) == SIZE && byte_fifo_len(&f) == 0);
+}
+
+/* Copies out at any offset, across the end of the buffer, consume nothing. */
+static void test_out_prepare(unsigned start)
+{
+    struct byte_fifo f;
+    uint8_t in[SIZE], out[SIZE];
+    size_t advance = (SIZE - 3 - start) & (SIZE - 1);
+
+    reset(&f, start);
+    for (unsigned i = 0; i < SIZE; i++)
+        in[i] = (uint8_t) (0x30 + i);
+
+    /* Move out to the buffer's last 3 bytes, so the data wraps after them. */
+    assert(byte_fifo_put(&f, in, advance) == advance);
+    assert(byte_fifo_skip(&f, advance) == advance);
+    assert((atomic_load(&f.out) & (SIZE - 1)) == SIZE - 3);
+    assert(byte_fifo_put(&f, in, 12) == 12);
+
+    for (size_t off = 0; off <= 12; off++) {
+        size_t n;
+
+        memset(out, 0, sizeof out);
+        n = byte_fifo_out_prepare(&f, off, out, 4);
+        assert(n == (off + 4 <= 12 ? 4 : 12 - off));
+        for (size_t i = 0; i < n; i++)
+            assert(out[i] == in[off + i]);
+    }
+    assert(byte_fifo_out_prepare(&f, 13, out, 4) == 0);
+    assert(byte_fifo_out_prepare(&f, 0, out, SIZE) == 12);
+    assert(byte_fifo_out_prepare(&f, 3, out, 0) == 0);
+    assert(byte_fifo_len(&f) == 12);
+
+    /* A skip moves the base of the offsets, and frees at most what is there. */
+    assert(byte_fifo_skip(&f, 5) == 5);
+    assert(byte_fifo_out_prepare(&f, 0, out, 1) == 1 && out[0] == in[5]);
+    assert(byte_fifo_skip(&f, SIZE) == 7);
+    assert(byte_fifo_len(&f) == 0 && byte_fifo_skip(&f, 1) == 0);
+    assert(byte_fifo_out_prepare(&f, 0, out, 1) == 0);
+}
+
+/* Bytes copied in stay invisible, at any offset and in any order, until one
+ * finish hands them all over.
+ */
+static void test_in_prepare_finish(unsigned start)
+{
+    struct byte_fifo f;
+    uint8_t buf[SIZE];
+
+    reset(&f, start);
+    assert(byte_fifo_put(&f, "ab", 2) == 2);
+    assert(byte_fifo_skip(&f, 2) == 2);
+
+    /* Last part first, then the start: position, not call order, counts. */
+    byte_fifo_in_prepare(&f, 4, "efghijklmnop", 12);
+    byte_fifo_in_prepare(&f, 0, "abcd", 4);
+    assert(byte_fifo_len(&f) == 0);
+    assert(byte_fifo_get(&f, buf, SIZE) == 0);
+    assert(byte_fifo_out_prepare(&f, 0, buf, SIZE) == 0);
+
+    /* Bytes copied in past what is published stay hidden. */
+    byte_fifo_in_finish(&f, 10);
+    assert(byte_fifo_len(&f) == 10);
+    assert(byte_fifo_get(&f, buf, SIZE) == 10);
+    assert(memcmp(buf, "abcdefghij", 10) == 0);
+    byte_fifo_in_finish(&f, 6);
+    assert(byte_fifo_get(&f, buf, SIZE) == 6);
+    assert(memcmp(buf, "klmnop", 6) == 0);
+
+    /* A finish of nothing changes nothing. */
+    byte_fifo_in_finish(&f, 0);
+    assert(byte_fifo_len(&f) == 0 && byte_fifo_room(&f) == SIZE);
+}
+
+/* 16-bit tokens stored as 2 bytes each: a line goes in one token at a time and
+ * is published whole, then is read token by token and consumed in pairs. With
+ * an odd start some tokens straddle the end of the buffer.
+ */
+static void test_tokens(unsigned start)
+{
+    struct byte_fifo f;
+    uint16_t tok;
+
+    reset(&f, start);
+    for (unsigned round = 0; round < 50; round++) {
+        size_t n = 1 + round % (SIZE / 2);
+
+        assert(byte_fifo_room(&f) >= 2 * n);
+        for (size_t i = 0; i < n; i++) {
+            tok = (uint16_t) (0x100 * round + i + 0x8000);
+            byte_fifo_in_prepare(&f, 2 * i, &tok, sizeof tok);
+            assert(byte_fifo_len(&f) == 0);
+        }
+        byte_fifo_in_finish(&f, 2 * n);
+        assert(byte_fifo_len(&f) == 2 * n);
+        for (size_t i = 0; i < n; i++) {
+            assert(byte_fifo_out_prepare(&f, 2 * i, &tok, sizeof tok) ==
+                   sizeof tok);
+            assert(tok == (uint16_t) (0x100 * round + i + 0x8000));
+        }
+        assert(byte_fifo_out_prepare(&f, 2 * n, &tok, sizeof tok) == 0);
+        byte_fifo_out_finish(&f, 2 * n);
+        assert(byte_fifo_len(&f) == 0 && byte_fifo_room(&f) == SIZE);
+    }
+}
+
 static void test_init(void)
 {
     static uint8_t other[SIZE * 2];
@@ -180,6 +305,10 @@ int main(void)
         test_full(starts[i]);
         test_order(starts[i]);
         test_skip(starts[i]);
+        test_room_len(starts[i]);
+        test_out_prepare(starts[i]);
+        test_in_prepare_finish(starts[i]);
+        test_tokens(starts[i]);
     }
     test_index_wrap();
     test_init();

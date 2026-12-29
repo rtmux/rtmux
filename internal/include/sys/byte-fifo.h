@@ -68,6 +68,178 @@ static inline void byte_fifo_init(struct byte_fifo *f,
     atomic_init(&f->out, 0);
 }
 
+/* Copy len bytes to or from position pos, split across the end of the buffer.
+ * len is at most the buffer size.
+ */
+static inline void __byte_fifo_copy_in(struct byte_fifo *f,
+                                       unsigned pos,
+                                       const void *buf,
+                                       size_t len)
+{
+    size_t off = pos & f->mask;
+    size_t first = len < f->mask + 1 - off ? len : f->mask + 1 - off;
+
+    memcpy(f->buf + off, buf, first);
+    memcpy(f->buf, (const uint8_t *) buf + first, len - first);
+}
+
+static inline void __byte_fifo_copy_out(const struct byte_fifo *f,
+                                        unsigned pos,
+                                        void *buf,
+                                        size_t len)
+{
+    size_t off = pos & f->mask;
+    size_t first = len < f->mask + 1 - off ? len : f->mask + 1 - off;
+
+    memcpy(buf, f->buf + off, first);
+    memcpy((uint8_t *) buf + first, f->buf, len - first);
+}
+
+/**
+ * byte_fifo_len - bytes queued
+ * @f: the FIFO
+ *
+ * The producer can only add to it, so the bytes seen stay queued until the
+ * consumer frees them. The count does not order reading them;
+ * byte_fifo_out_prepare() does. byte_fifo_room() also calls it on the producer
+ * side, where it is at most the bytes queued.
+ *
+ * Consumer only.
+ *
+ * Return: the number of bytes the consumer can read, from 0 (empty) to the
+ * size.
+ */
+static inline size_t byte_fifo_len(const struct byte_fifo *f)
+{
+    unsigned out = atomic_load_explicit(&f->out, memory_order_relaxed);
+    unsigned in = atomic_load_explicit(&f->in, memory_order_relaxed);
+
+    return in - out;
+}
+
+/**
+ * byte_fifo_room - free space
+ * @f: the FIFO
+ *
+ * The consumer can only add to it, so the room seen stays free until the
+ * producer publishes.
+ *
+ * Producer only.
+ *
+ * Return: the number of bytes the producer can write, from 0 (full) to the
+ * size.
+ */
+static inline size_t byte_fifo_room(const struct byte_fifo *f)
+{
+    return f->mask + 1 - byte_fifo_len(f);
+}
+
+/**
+ * byte_fifo_in_prepare - copy bytes in without publishing them
+ * @f: the FIFO
+ * @off: where to start, in bytes past in
+ * @buf: the bytes to copy
+ * @len: how many bytes @buf holds
+ *
+ * The consumer does not see the bytes until byte_fifo_in_finish() covers them.
+ * @off + @len must be at most byte_fifo_room(), called before this; the control
+ * dependency on that count orders the write after room()'s load of out.
+ *
+ * Producer only.
+ */
+static inline void byte_fifo_in_prepare(struct byte_fifo *f,
+                                        size_t off,
+                                        const void *buf,
+                                        size_t len)
+{
+    unsigned in = atomic_load_explicit(&f->in, memory_order_relaxed);
+
+    __byte_fifo_copy_in(f, in + (unsigned) off, buf, len);
+}
+
+/**
+ * byte_fifo_in_finish - hand written bytes to the consumer
+ * @f: the FIFO
+ * @n: how many bytes past in to publish
+ *
+ * Publishes at once the @n bytes from in, which byte_fifo_in_prepare() must
+ * already have written. @n must be at most byte_fifo_room().
+ *
+ * Producer only.
+ */
+static inline void byte_fifo_in_finish(struct byte_fifo *f, size_t n)
+{
+    unsigned in = atomic_load_explicit(&f->in, memory_order_relaxed);
+
+    atomic_store_explicit(&f->in, in + (unsigned) n, memory_order_release);
+}
+
+/**
+ * byte_fifo_out_prepare - copy bytes out without consuming them
+ * @f: the FIFO
+ * @off: where to start, in bytes past out
+ * @buf: where to copy them
+ * @len: the most bytes @buf takes
+ *
+ * Consumer only.
+ *
+ * Return: the number of bytes copied, from 0 (none queued past @off) to @len.
+ */
+static inline size_t byte_fifo_out_prepare(const struct byte_fifo *f,
+                                           size_t off,
+                                           void *buf,
+                                           size_t len)
+{
+    size_t fill = byte_fifo_len(f);
+    unsigned out = atomic_load_explicit(&f->out, memory_order_relaxed);
+
+    if (off >= fill)
+        return 0;
+    if (len > fill - off)
+        len = fill - off;
+    atomic_thread_fence(memory_order_acquire);
+    __byte_fifo_copy_out(f, out + (unsigned) off, buf, len);
+    return len;
+}
+
+/**
+ * byte_fifo_out_finish - free the oldest bytes for the producer
+ * @f: the FIFO
+ * @n: how many bytes past out to free
+ *
+ * Frees at once the @n bytes from out, which byte_fifo_out_prepare() may have
+ * copied. @n must be at most byte_fifo_len().
+ *
+ * Consumer only.
+ */
+static inline void byte_fifo_out_finish(struct byte_fifo *f, size_t n)
+{
+    unsigned out = atomic_load_explicit(&f->out, memory_order_relaxed);
+
+    atomic_store_explicit(&f->out, out + (unsigned) n, memory_order_release);
+}
+
+/**
+ * byte_fifo_skip - consume the oldest bytes without copying them
+ * @f: the FIFO
+ * @n: how many bytes to free for the producer
+ *
+ * Frees at most what is queued.
+ *
+ * Consumer only.
+ *
+ * Return: the number of bytes freed, from 0 to @n.
+ */
+static inline size_t byte_fifo_skip(struct byte_fifo *f, size_t n)
+{
+    size_t fill = byte_fifo_len(f);
+
+    if (n > fill)
+        n = fill;
+    byte_fifo_out_finish(f, n);
+    return n;
+}
+
 /**
  * byte_fifo_put - copy bytes in
  * @f: the FIFO
@@ -85,16 +257,11 @@ static inline size_t byte_fifo_put(struct byte_fifo *f,
                                    const void *buf,
                                    size_t len)
 {
-    unsigned in = atomic_load_explicit(&f->in, memory_order_relaxed);
-    unsigned out = atomic_load_explicit(&f->out, memory_order_relaxed);
-    size_t room = f->mask + 1 - (in - out);
+    size_t room = byte_fifo_room(f);
     size_t n = len < room ? len : room;
-    size_t off = in & f->mask;
-    size_t first = n < f->mask + 1 - off ? n : f->mask + 1 - off;
 
-    memcpy(f->buf + off, buf, first);
-    memcpy(f->buf, (const uint8_t *) buf + first, n - first);
-    atomic_store_explicit(&f->in, in + (unsigned) n, memory_order_release);
+    byte_fifo_in_prepare(f, 0, buf, n);
+    byte_fifo_in_finish(f, n);
     return n;
 }
 
@@ -112,16 +279,9 @@ static inline size_t byte_fifo_put(struct byte_fifo *f,
  */
 static inline size_t byte_fifo_get(struct byte_fifo *f, void *buf, size_t len)
 {
-    unsigned out = atomic_load_explicit(&f->out, memory_order_relaxed);
-    unsigned in = atomic_load_explicit(&f->in, memory_order_relaxed);
-    size_t n = len < in - out ? len : in - out;
-    size_t off = out & f->mask;
-    size_t first = n < f->mask + 1 - off ? n : f->mask + 1 - off;
+    size_t n = byte_fifo_out_prepare(f, 0, buf, len);
 
-    atomic_thread_fence(memory_order_acquire);
-    memcpy(buf, f->buf + off, first);
-    memcpy((uint8_t *) buf + first, f->buf, n - first);
-    atomic_store_explicit(&f->out, out + (unsigned) n, memory_order_release);
+    byte_fifo_out_finish(f, n);
     return n;
 }
 
