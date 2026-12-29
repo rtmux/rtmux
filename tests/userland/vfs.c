@@ -16881,7 +16881,7 @@ static long proc_flags(pid_t pid)
 }
 
 /* Wait up to ms for pid to be a zombie; true if it is. */
-static bool proc_zombie_within(pid_t pid, int ms)
+bool proc_zombie_within(pid_t pid, int ms)
 {
     for (int i = 0; i < ms / 10; i++) {
         long f = proc_flags(pid);

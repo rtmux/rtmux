@@ -23,10 +23,13 @@
  * Roottask's own exit cleanup queries the child too, holding the process lock,
  * which the reap waits for: a stall there would race nothing. So only the
  * thread answering this process's fstat can take the arm, claimed on its way
- * into the query. The test reaps once roottask reports that query stalled, and
- * passes only if roottask saw the reap reach the slot inside the stall: its
- * teardown clearing the session under the stalled query, or, with the session
- * read under its lock, an operation of the reap waiting for that lock.
+ * into the query. The cleanup must also be over before the arm: one that meets
+ * the stall while it holds the process lock keeps the reap out of the window.
+ * The child is a zombie only once that lock is free, so the test waits for
+ * that. It reaps once roottask reports that query stalled, and passes only if
+ * roottask saw the reap reach the slot inside the stall: its teardown clearing
+ * the session under the stalled query, or, with the session read under its
+ * lock, an operation of the reap waiting for that lock.
  */
 
 #include <errno.h>
@@ -43,6 +46,7 @@
 #include "test.h"
 
 #define QR_TAKE_MS 2000
+#define QR_ZOMBIE_MS 5000
 
 struct query_reap {
     int fd;
@@ -91,6 +95,12 @@ int query_reap_race(void)
     if (q.fd < 0 || kill(pid, SIGKILL) != 0 ||
         waitid(P_PID, (id_t) pid, &si, WEXITED | WNOWAIT) != 0) {
         test_fail(name, "proc handle or unreaped exit failed");
+        goto out;
+    }
+
+    /* waitid answers while the exit cleanup still runs. */
+    if (!proc_zombie_within(pid, QR_ZOMBIE_MS)) {
+        test_fail(name, "the child never became a zombie");
         goto out;
     }
     if (test_jobctl_debug(PGRP_DEBUG_QUERY_STALL, (int) pid) != EOK) {
