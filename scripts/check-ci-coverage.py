@@ -76,7 +76,6 @@ EXPERIMENTAL = {
     "check-lock-debug": "boots 8 harts with both debug configurations, as smp-invariants does",
     "check-guest-misc": "promote once the serial-unblock handshake has held on runners",
     "check-hart-watchdog": "stalls harts on purpose with interrupts off",
-    "check-debug-inject": "the setpgid-vs-reap, sporadic drop-at-block and capability sweep cases still fail at times",
     "check-leak-gate": "runs the suite three times; the timer storm has a wall-clock deadline",
     "check-reply-claim": "the IMTO sender exit fixture still misses its window at times under load",
     "check-lkl-trace": "the traced LKL guests hit their timeout on a 4 vCPU runner while still progressing",
