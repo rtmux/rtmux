@@ -45,6 +45,7 @@
 #include <generated/autoconf.h>
 
 #include "../dev-nvme/nvme-devctl.h"
+#include "login-check.h"
 #include "toolbox.h"
 
 #define COPY_BUFSZ 4096
@@ -434,15 +435,6 @@ int toolbox_drop_line_tail(FILE *fp, const char *buf, size_t bufsz)
     return dropped;
 }
 
-static int bytes_equal_constant_time(const char *a, const char *b, size_t len)
-{
-    unsigned char diff = 0;
-
-    for (size_t i = 0; i < len; i++)
-        diff |= (unsigned char) ((unsigned char) a[i] ^ (unsigned char) b[i]);
-    return diff == 0;
-}
-
 static const char *shadow_hash_for(const char *name)
 {
     static char hash[TOOLBOX_LINE_MAX];
@@ -487,22 +479,6 @@ static const char *account_hash(const struct passwd *pw)
     if (strcmp(pw->pw_passwd, "x") != 0)
         return pw->pw_passwd;
     return shadow_hash_for(pw->pw_name);
-}
-
-static int password_hash_equal(const char *attempt, const char *stored)
-{
-    size_t len;
-
-    if (!attempt || !stored)
-        return 0;
-    len = strlen(stored);
-    if (strlen(attempt) != len)
-        return 0;
-
-    /* Password hashes are authentication material; compare equal-length hashes
-     * without leaking the first differing byte.
-     */
-    return bytes_equal_constant_time(attempt, stored, len);
 }
 
 static int read_proc_name(pid_t pid, char *buf, size_t len)
@@ -964,7 +940,7 @@ static int applet_authtest(int argc, char **argv)
     struct passwd *pw;
     const char *stored;
     char *guess;
-    char *attempt;
+    bool ok, failed;
 
     if (argc != 2) {
         fprintf(stderr, "usage: authtest USER\n");
@@ -986,18 +962,15 @@ static int applet_authtest(int argc, char **argv)
         fprintf(stderr, "authtest: %s: shadow entry missing\n", argv[1]);
         return 1;
     }
-    if (stored[0] == '\0') {
-        puts("(empty password slot - accepting any input)");
-        return 0;
-    }
     guess = read_password("Password: ");
-    attempt = crypt(guess, stored);
+    ok = login_check(guess, stored);
+    failed = !ok && !crypt(guess, stored);
     memset(guess, 0, strlen(guess));
-    if (!attempt) {
+    if (failed) {
         fprintf(stderr, "authtest: crypt failed\n");
         return 1;
     }
-    if (password_hash_equal(attempt, stored)) {
+    if (ok) {
         puts("OK - password matches.");
         return 0;
     }
@@ -1059,9 +1032,9 @@ static int applet_login(int argc, char **argv)
 {
     char name[LOGIN_NAME_MAX + 1] = "";
     struct passwd *pw = NULL;
-    const char *hash = NULL;
     char *guess;
     int tries = 0;
+    bool ok;
     const char *shell;
     char *shell_argv0;
     pid_t pid;
@@ -1091,20 +1064,11 @@ static int applet_login(int argc, char **argv)
             login_prompt_name(name, sizeof(name));
 
         pw = getpwnam(name);
-        hash = account_hash(pw);
-        if (pw && hash && hash[0] == '\0')
-            break;
-
         guess = read_password("Password: ");
-        if (pw && hash && hash[0] != '\0') {
-            char *enc = crypt(guess, hash);
-
-            if (password_hash_equal(enc, hash)) {
-                memset(guess, 0, strlen(guess));
-                break;
-            }
-        }
+        ok = login_check(guess, account_hash(pw));
         memset(guess, 0, strlen(guess));
+        if (ok)
+            break;
 
         if (++tries >= LOGIN_MAX_TRIES) {
             fputs("Maximum number of tries exceeded.\n", stderr);

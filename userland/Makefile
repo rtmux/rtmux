@@ -27,6 +27,7 @@ TOOLBOX_SRCS = \
     utils/toolbox.c \
     utils/vi.c \
     utils/vi-save.c \
+    utils/login-check.c \
     utils/sh.c \
     utils/sh-parse.c \
     utils/sh-scan.c \
