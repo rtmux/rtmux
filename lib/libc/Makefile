@@ -218,11 +218,13 @@ $(LIBC_A): $(ALL_OBJS)
 # Every PT_LOAD starts on a page of its own. Packed, the writable data and bss
 # start in their first page wherever the sizes of the sections before them leave
 # off, so growth of the text alone can cost every process another private page.
+# One symbol hash table is enough: ld-rtmux.so looks names up in the GNU one and
+# would only search a SysV one again after a miss.
 $(LIBC_SO): $(ALL_OBJS) libc.map
 	@mkdir -p $(@D)
 	$(msg) LD $@
 	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map \
-	    -Wl,-z,separate-loadable-segments -o $@ $(ALL_OBJS)
+	    -Wl,-z,separate-loadable-segments -Wl,--hash-style=gnu -o $@ $(ALL_OBJS)
 
 # Pattern rules by source directory, tried in this order when a name is in
 # more than one. alloc/ also searches its own directory for headers.
