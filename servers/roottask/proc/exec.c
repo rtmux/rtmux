@@ -135,6 +135,7 @@ static void exec_release_old_image(process_t *prp, pid_t pid)
     unsigned i = -1U;
 
     proc_event_destroy(pid);
+    proc_wait_drop_locked(pid);
     (void) ProcessDestroyChancons(pid, TYPE_CHANNEL);
     while (query_object(_QUERY_PROCESS, (unsigned) pid, _QUERY_PROCESS_TIMERS,
                         ++i, &i, 0, 0)) {
@@ -336,8 +337,20 @@ int proc_exec_swap(ioserv_context_t *ctp, struct loader_context *lcp)
 
     /* The old image's threads are gone and its system channel goes next. What
      * was sent to it and not delivered, and what is sent from here until the
-     * new image has a channel, is kept for the new image.
+     * new image has a channel, is kept for the new image. How the old image
+     * took SIGCHLD is its own, and it is gone. The new image reports its own
+     * when it starts; the ignore it inherits is set here, as soon as nothing
+     * can undo the exec (exec keeps SIG_IGN and drops the flags with the
+     * handler), so that a child that exits from now on, before that report, is
+     * decided by the new image's disposition.
      */
+    proc_slot_chld_hold(
+        pid,
+        (lcp->msg.spawn.i.parms.flags & SPAWN_SETSIGIGN) &&
+                sigismember(&lcp->msg.spawn.i.parms.sigignore, SIGCHLD) == 1
+            ? _JOBCTL_CHLD_IGN
+            : 0,
+        -1);
     signal_exec_keep_locked(pid, exec_pending(&lcp->msg.spawn.i.parms));
     exec_release_old_image(prp, pid);
     if ((rc = exec_drop_old_address_space(prp, pid)) == EOK)

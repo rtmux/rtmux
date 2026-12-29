@@ -238,6 +238,18 @@ typedef struct root_process_entry {
      */
     unsigned char cleanup;
 
+    /* The process's SIGCHLD disposition (_JOBCTL_CHLD_* bits), as its libc
+     * reports it through _PROC_JOBCTL_STATE; cleared at exec, after which the
+     * new image reports what it inherits.
+     */
+    unsigned char chld_hold;
+
+    /* The process's parent ignored SIGCHLD or set SA_NOCLDWAIT when it began to
+     * exit: no wait collects it, and it is reaped once cleaned up. Set under
+     * root_proc_lock(pid) before its exit status is visible.
+     */
+    bool reap_unwaited;
+
     /* Job control: which of SIGTTIN/SIGTTOU the process blocks or ignores
      * (_JOBCTL_HOLD_* bits), as its libc reports through _PROC_JOBCTL_STATE. A
      * terminal server reads it to choose between EIO and a stop signal.
@@ -326,6 +338,9 @@ void root_process_boot_session(pid_t pid); /* give pid a session it leads */
 struct session_entry *root_process_fini(pid_t pid);
 void proc_slot_tag(root_process_t *tmp, pid_t pid); /* vm-support.c */
 void proc_slot_new_image(pid_t pid);                /* vm-support.c */
+void proc_slot_chld_hold(pid_t pid,
+                         unsigned bits,
+                         int rcvid); /* vm-support.c */
 void memcap_process_fini(root_process_t *tmp);
 
 /* debug_name access. Spawn, exec and slot release replace or free the name

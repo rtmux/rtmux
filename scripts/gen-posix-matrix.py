@@ -834,13 +834,18 @@ DESIGN_NOTES = {
     "(the lowest-tid registered waiter) with EINTR; with SA_RESTART it interrupts "
     "only a call that is never restarted: poll, select, pselect, ppoll and the "
     "sleeps "
-    "(RTMUX_TCTL_INTERRUPT, signals-test.c eintr_*/restart_read)",
+    "(RTMUX_TCTL_INTERRUPT, signals-test.c eintr_*/restart_read); "
+    "for SIGCHLD, SA_NOCLDSTOP stops SIGCHLD for a child's stop or continue, "
+    "and SIG_IGN or SA_NOCLDWAIT reaps each child as it exits, with no zombie "
+    "(signals-test.c sigchld_*)",
     "signal": "signal handlers are notification-backed and intentionally scoped; "
     "signal() installs without SA_RESTART, so a caught signal interrupts a "
     "blocked call with EINTR",
     "sigprocmask": "signal masks retained for POSIX signal APIs",
     "waitpid": "returns -1/EINTR for a caught signal (signals-test.c eintr_waitpid); "
-    + EXIT_BEFORE_WRITEBACK,
+    "with SIGCHLD ignored or SA_NOCLDWAIT a child is reaped as it exits, and a "
+    "call blocked on it fails with ECHILD once no child it waits for remains "
+    "(signals-test.c sigchld_reap); " + EXIT_BEFORE_WRITEBACK,
     "wait": EXIT_BEFORE_WRITEBACK,
     "waitid": EXIT_BEFORE_WRITEBACK,
     "pthread_cond_timedwait": "a caught signal is a spurious wakeup returning 0, never EINTR",

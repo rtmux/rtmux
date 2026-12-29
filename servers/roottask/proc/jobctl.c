@@ -460,7 +460,10 @@ int proc_jobctl_setpgrp(pid_t server, pid_t pid, pid_t pgrp)
     return rc;
 }
 
-/* Tell the parent a child stopped or continued: SIGCHLD, as for an exit. */
+/* Tell the parent a child stopped or continued: SIGCHLD, as for an exit, unless
+ * the parent set SA_NOCLDSTOP or ignores SIGCHLD. waitpid(WUNTRACED) and
+ * WCONTINUED still report the change.
+ */
 static void jc_notify_parent(pid_t pid)
 {
     struct proc_snap c, p;
@@ -474,7 +477,9 @@ static void jc_notify_parent(pid_t pid)
         /* A parent between images, with no system channel for the moment, gets
          * it when it registers one (signal_post_locked).
          */
-        if (process_query_info(c.ppid, &qinfo) == EOK &&
+        if (!(__atomic_load_n(&root_proc(c.ppid)->chld_hold, __ATOMIC_RELAXED) &
+              (_JOBCTL_CHLD_IGN | _JOBCTL_CHLD_NOCLDSTOP)) &&
+            process_query_info(c.ppid, &qinfo) == EOK &&
             !(qinfo.flags & JC_DEAD))
             signal_post_locked(c.ppid, SIGCHLD, pid);
         root_proc_unlock(c.ppid);
@@ -630,6 +635,12 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
                 &root_proc(caller)->tty_hold,
                 (unsigned) arg2 & (_JOBCTL_HOLD_TTIN | _JOBCTL_HOLD_TTOU),
                 __ATOMIC_RELAXED);
+            root_proc_unlock(caller);
+            return EOK;
+        case _JOBCTL_CHLDMASK:
+            if (!root_proc_lock(caller))
+                return ESRCH;
+            proc_slot_chld_hold(caller, (unsigned) arg2, ctp->rcvid);
             root_proc_unlock(caller);
             return EOK;
         default:

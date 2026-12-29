@@ -19,6 +19,28 @@
 #include "as.h"
 #include "root-mutex.h"
 
+/* Mark pid to be reaped unwaited if its parent ignores SIGCHLD or set
+ * SA_NOCLDWAIT (POSIX: no zombie, and a wait blocks until the last such child
+ * is gone, then fails with ECHILD). Under root_proc_lock(pid), before the exit
+ * status becomes visible to a wait, so that no wait collects it. Its callers
+ * call it once, as the exit begins: a parent that changes its disposition
+ * meanwhile gets either outcome, but not both.
+ */
+static void exit_mark_unwaited(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    pid_t ppid = tmp->parent_pid;
+    root_process_t *parent;
+
+    if (ppid <= 0)
+        return;
+    parent = root_proc(ppid);
+    if (parent && __atomic_load_n(&parent->pid, __ATOMIC_RELAXED) == ppid &&
+        (__atomic_load_n(&parent->chld_hold, __ATOMIC_RELAXED) &
+         (_JOBCTL_CHLD_IGN | _JOBCTL_CHLD_NOCLDWAIT)))
+        __atomic_store_n(&tmp->reap_unwaited, true, __ATOMIC_RELEASE);
+}
+
 /* proc_exit_begin_locked — start the exit of process pid, once.
  *
  * Records the status wait() will report, marks the process terminating and
@@ -50,6 +72,7 @@ int proc_exit_begin_locked(pid_t pid, int status, int by_signal)
 
     if (tmp->exit_begun)
         return 0;
+    exit_mark_unwaited(pid);
     /* Also read without the lock, as a hint (pq_zero). */
     __atomic_store_n(&tmp->exit_begun, 1, __ATOMIC_RELAXED);
     tmp->siginfo.si_signo = SIGCHLD;
@@ -493,6 +516,9 @@ static void proc_terminate_reap(pid_t pid, bool waited)
      */
     root_proc_info_t qinfo;
 
+    /* So is one whose parent ignored SIGCHLD or set SA_NOCLDWAIT. */
+    waited = waited ||
+             __atomic_load_n(&root_proc(pid)->reap_unwaited, __ATOMIC_ACQUIRE);
     if (!waited && process_query_info(pid, &qinfo) == EOK &&
         (qinfo.flags & RTMUX_FLG_PROC_NOZOMBIE))
         waited = true;
@@ -573,6 +599,8 @@ void proc_terminate_pid(pid_t pid)
 {
     process_t *prp;
     session_t *leads;
+    pid_t parent_pid = 0;
+    bool begun, unwaited;
     int woke = 0;
 
     if (!(prp = root_proc_lock(pid)))
@@ -652,8 +680,11 @@ void proc_terminate_pid(pid_t pid)
 
     /* An exit the kernel began (a fault, DESTROYALL) is marked here too, before
      * the unmap below waits for the address-space lock: a MAP still zeroing
-     * pages for the process then stops (pq_zero) instead of holding it.
+     * pages for the process then stops (pq_zero) instead of holding it. An exit
+     * that _exit began has published its status already, and decided there
+     * whether a wait may collect it: that stands.
      */
+    begun = root_proc(pid)->exit_begun;
     __atomic_store_n(&root_proc(pid)->exit_begun, 1, __ATOMIC_RELAXED);
 
     /* Stamp prp's kernel-side flags + siginfo (which now lives in
@@ -687,6 +718,8 @@ void proc_terminate_pid(pid_t pid)
             tmp->siginfo.si_status = 0;
             tmp->siginfo.si_pid = pid;
         }
+        if (!begun)
+            exit_mark_unwaited(pid);
         (void) ProcessExitMark(pid, tmp->siginfo.si_status);
     }
 
@@ -779,7 +812,6 @@ void proc_terminate_pid(pid_t pid)
 
     /* Notify parent */
     {
-        pid_t parent_pid;
         root_process_t *parent_tmp;
 
         (void) root_proc_lock_parent(pid, &parent_pid);
@@ -827,11 +859,17 @@ void proc_terminate_pid(pid_t pid)
     }
 
     /* Done before the reap: a reap notice from here on reaps it itself. */
+    unwaited =
+        __atomic_load_n(&root_proc(pid)->reap_unwaited, __ATOMIC_ACQUIRE);
     if (root_proc_lock(pid)) {
         root_proc(pid)->cleanup = ROOT_CLEANUP_DONE;
         root_proc_unlock(pid);
     }
     proc_terminate_reap(pid, woke > 0);
+
+    /* A wait that only this child kept from failing fails now, with ECHILD. */
+    if (unwaited && parent_pid > 0)
+        proc_wait_recheck(parent_pid, pid);
 
     /* A session leader takes the session's terminal with it. */
     if (leads)
