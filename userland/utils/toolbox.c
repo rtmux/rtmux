@@ -148,7 +148,7 @@
     "stall-detach PID MS | stall-detach-preempt PID MS | "                     \
     "stall-detach-woke PID MS | stall-page-refresh PID MS | "                  \
     "stall-xfer-store PID MS | stall-pi-walk-owner PID MS | "                  \
-    "stall-pi-cycle-confirm PID MS | "                                         \
+    "stall-pi-cycle-confirm PID MS | stall-sync-keyed PID MS | "               \
     "fail-cred-alloc PID | "                                                   \
     "soul-grow POOL PID | soul-grow-status"
 
@@ -4438,6 +4438,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_XFER_STORE] = "xfer-store",
             [STALL_PI_WALK_OWNER] = "pi-walk-owner",
             [STALL_PI_CYCLE_CONFIRM] = "pi-cycle-confirm",
+            [STALL_SYNC_KEYED] = "sync-keyed",
             [STALL_ARM] = "arm",
             [STALL_NETCON_READY] = "netcon-ready",
             [INJECT_SITE_TURNSTILE] = "turnstile",
@@ -5356,6 +5357,13 @@ static int applet_inject(int argc, char **argv)
                              ? INJECT_OP_STALL_PI_WALK_OWNER
                              : INJECT_OP_STALL_PI_CYCLE_CONFIRM,
                          pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-sync-keyed")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_SYNC_KEYED, pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-keydata")) {
         uint64_t pid, ms;
 

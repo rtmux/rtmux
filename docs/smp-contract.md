@@ -777,6 +777,22 @@ The receiver increments that counter only after its own `sfence.vma`, so
 callers may free or recycle page-table storage, or a page they unmapped, only
 after the helper returns.
 
+The kernel therefore treats a user address it has checked as one that can go
+at any time.  Interrupts are on wherever a call holds no spinlock, so an unmap
+on another hart can finish between two of the call's locks, and a translation
+the hart does not hold needs no flush to be gone.  A sync call checks its words
+once (`sync_probe`) and uses them again under its chain locks, so each of those
+accesses goes through `kernel/include/sync-word.h`: a page fault on one is
+skipped by the trap handler.  A load or an atomic then reads a word that is gone,
+and a call that can still be undone fails with `EFAULT`.  A store is dropped and
+reported nowhere: the call had done its work, and the word it was for no longer
+exists.  Two states outlast the page.  A thread already queued waits on, as it
+would had the page gone a moment later, and a mutex handed to a condvar waiter
+before its page went stays that thread's, though its wait reports `EFAULT`.
+`--sync-unmap-window` (mode `debug-inject`) unmaps the word of
+each call in that gap, and `sync calls on a word unmapped meanwhile` (suite
+`user-ptr-negative`) races them with no injection.
+
 A wait for those acknowledgements reports a late hart and goes on waiting.
 `cpu_tlb_flush_complete`, `cpu_tlb_flush_as` and `cpu_tlb_flush_adp` report a
 target hart that has not answered in `TLB_ACK_REPORT_MS` (250 ms,

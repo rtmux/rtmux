@@ -26,6 +26,7 @@
 #ifdef CONFIG_DEBUG_INJECT
 #include <private/inject.h> /* inject_spin_begin/end */
 #endif
+#include <sync-word.h>
 
 static const char *scause_name(uint64_t cause)
 {
@@ -1026,6 +1027,13 @@ void strap_handler_c(CPU_REGISTERS *regs)
         /* An entry filled since this hart cached it invalid: fence, retry. */
         if (user_fault_stale(r_stval(), scause, regs->sstatus))
             return;
+
+        /* A sync call's word, unmapped since the call checked it. */
+        if ((regs->sstatus & SSTATUS_SPP) && r_stval() < KERNEL_VIRT_BASE &&
+            sync_word_fault(regs->pc)) {
+            regs->pc += 4;
+            return;
+        }
         if (fh && fh->fault) {
             uint64_t fault_addr = r_stval();
             if (fault_addr < KERNEL_VIRT_BASE) {
