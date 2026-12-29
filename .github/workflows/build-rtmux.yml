@@ -297,6 +297,10 @@ jobs:
             run: make check-timer-overdue
           - name: wait-many
             run: make check-wait-many
+          # Every fault-injection stage of the suite in one boot of up to
+          # 1500 s, so a case added to the debug-inject mode blocks a merge.
+          - name: debug-inject
+            run: make check-debug-inject
           - name: reply-claim
             run: make check-reply-claim
             experimental: true # New timing-sensitive fixtures still need stability runs.
@@ -331,13 +335,6 @@ jobs:
           - name: hart-watchdog
             timeout: 55
             run: make check-hart-watchdog
-            experimental: true
-          # Every fault-injection stage of the suite in one boot of up to
-          # 1500 s. Non-blocking until its intermittent cases stop failing on
-          # shared runners; promoting it makes every case added to the
-          # debug-inject mode block a merge.
-          - name: debug-inject
-            run: make check-debug-inject
             experimental: true
           - name: trace-modes
             run: make check-trace-modes QEMU_TRACE_TIMEOUT=300

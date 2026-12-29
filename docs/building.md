@@ -151,8 +151,7 @@ it requires every case to pass and fails on a skip. `make check-debug-inject`
 boots `scripts/qemu-regress.sh --mode debug-inject` on a `CONFIG_DEBUG_INJECT`
 kernel with four harts and runs the suite's fault-injection stages in order. It
 stops at the first stage that fails and names it in the verdict. The
-`runtime (debug-inject)` CI leg runs it, and is non-blocking until its
-intermittent cases stop failing on shared runners. The testing entry
+`runtime (debug-inject)` CI leg runs it and blocks a merge. The testing entry
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
 
