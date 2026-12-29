@@ -242,6 +242,10 @@ HOST_TESTS += vi-save-test
 vi-save-test_DEPS = ../../userland/utils/vi-save.c ../../userland/utils/vi-save.h
 vi-save-test_FLAGS = $(HOST_CFLAGS)
 
+HOST_TESTS += login-check-test
+login-check-test_DEPS = ../../userland/utils/login-check.c ../../userland/utils/login-check.h
+login-check-test_FLAGS = $(HOST_CFLAGS)
+
 # Outcome accounting (pass/fail/gap/skip) shared with the guest suite.
 HOST_TESTS += outcomes-test
 outcomes-test_FLAGS = -I../../tests/userland $(HOST_CFLAGS)
