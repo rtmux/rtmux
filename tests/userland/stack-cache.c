@@ -982,10 +982,17 @@ void test_stack_cache(void)
           "stack cache freed with its process",
           "memory kept by exited processes");
 
-    sc_reclaim(SC_NEED_MAP);
-    sc_reclaim(SC_NEED_SHM);
-    sc_reclaim(SC_NEED_OWN);
+    /* Each takes all the memory there is, which a soak's census would report
+     * as lost.
+     */
+    for (enum sc_need need = SC_NEED_MAP; need <= SC_NEED_OWN; need++) {
+        soak_census_hold();
+        sc_reclaim(need);
+        soak_census_release();
+    }
     sc_oversized();
     sc_child_eof();
+    soak_census_hold();
     sc_reclaim_churn();
+    soak_census_release();
 }
