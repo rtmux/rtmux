@@ -1909,8 +1909,8 @@ static void test_sys_kstats(void)
     char snap[8192], key[64];
     pthread_barrier_t bar;
     pthread_t th;
-    long base, during = -1, after = -1, live_base, live_during = -1;
-    long tmo_base, tmo_during = -1, timer_base, timer_during = -1;
+    long base = -1, during = -1, after = -1, live_base = -1, live_during = -1;
+    long tmo_base = -1, tmo_during = -1, timer_base = -1, timer_during = -1;
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
     int fd, bad = 0, lines = 0, rt_heap, precheck_fields = 0;
     bool inject_image = access("/bin/inject", F_OK) == 0;
@@ -2086,37 +2086,45 @@ static void test_sys_kstats(void)
               "spawn did not reach the last-reference callback");
     }
 
-    /* Two warm-up reads, then +1 thread while one waits on a barrier. */
+    /* A warm-up read, then +1 thread while one waits on a barrier. The counts are
+     * of the whole system, so a thread that leaves meanwhile (roottask's pool
+     * gives up a worker, say) spoils them: measure again. Nothing excuses a count
+     * that ends above its start, which is what a leak looks like.
+     */
     (void) kstats_read(fd, snap, sizeof snap);
-    (void) kstats_read(fd, snap, sizeof snap);
-    base = kstats_get(snap, "soul.thread.used");
-    live_base = kstats_get(snap, "thread.live");
-    tmo_base = kstats_get(snap, "timeout.live");
-    timer_base = kstats_get(snap, "soul.timer.used");
-    if (pthread_barrier_init(&bar, NULL, 2) != 0 ||
-        pthread_create(&th, NULL, kstats_thread_body, &bar) != 0) {
-        test_fail("sys_kstats_thread_delta fixture", strerror(errno));
-        (void) close(fd);
-        return;
-    }
-    (void) pthread_barrier_wait(&bar); /* thread is alive and parked */
-    (void) kstats_read(fd, snap, sizeof snap);
-    during = kstats_get(snap, "soul.thread.used");
-    live_during = kstats_get(snap, "thread.live");
-    tmo_during = kstats_get(snap, "timeout.live");
-    timer_during = kstats_get(snap, "soul.timer.used");
-    (void) pthread_barrier_wait(&bar);
-    (void) pthread_join(th, NULL);
-    for (int i = 0; i < 10; i++) { /* returns to baseline within 100 ms */
-        struct timespec ts = {.tv_nsec = 10000000L};
-
+    for (int lap = 0; lap < 5; lap++) {
         (void) kstats_read(fd, snap, sizeof snap);
-        after = kstats_get(snap, "soul.thread.used");
-        if (after == base)
+        base = kstats_get(snap, "soul.thread.used");
+        live_base = kstats_get(snap, "thread.live");
+        tmo_base = kstats_get(snap, "timeout.live");
+        timer_base = kstats_get(snap, "soul.timer.used");
+        if (pthread_barrier_init(&bar, NULL, 2) != 0 ||
+            pthread_create(&th, NULL, kstats_thread_body, &bar) != 0) {
+            test_fail("sys_kstats_thread_delta fixture", strerror(errno));
+            (void) close(fd);
+            return;
+        }
+        (void) pthread_barrier_wait(&bar); /* thread is alive and parked */
+        (void) kstats_read(fd, snap, sizeof snap);
+        during = kstats_get(snap, "soul.thread.used");
+        live_during = kstats_get(snap, "thread.live");
+        tmo_during = kstats_get(snap, "timeout.live");
+        timer_during = kstats_get(snap, "soul.timer.used");
+        (void) pthread_barrier_wait(&bar);
+        (void) pthread_join(th, NULL);
+        for (int i = 0; i < 10; i++) { /* returns to baseline within 100 ms */
+            struct timespec ts = {.tv_nsec = 10000000L};
+
+            (void) kstats_read(fd, snap, sizeof snap);
+            after = kstats_get(snap, "soul.thread.used");
+            if (after == base)
+                break;
+            (void) nanosleep(&ts, NULL);
+        }
+        (void) pthread_barrier_destroy(&bar);
+        if (after > base || (during == base + 1 && after == base))
             break;
-        (void) nanosleep(&ts, NULL);
     }
-    (void) pthread_barrier_destroy(&bar);
     (void) close(fd);
     snprintf(key, sizeof key, "base %ld during %ld after %ld", base, during, after);
     check(base >= 0 && during == base + 1 && after == base,
