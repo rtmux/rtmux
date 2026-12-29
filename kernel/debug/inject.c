@@ -2385,13 +2385,29 @@ static int inject_soul_grow_op(uint64_t pool, uint64_t pid)
     return ret;
 }
 
+/* A STALL_FORCE_JOIN hold: its thread, and whether it has made its wake. */
+struct force_join_hold {
+    thread_t *thp;
+    bool woken;
+};
+
 /* STALL_FORCE_JOIN's end test: the held thread is dead. Only a hold sees it
  * (INJECT_SITE_FORCE_JOIN_DEAD); afterwards the soul may be reused.
+ *
+ * The held wake may be the last one due, and then nothing would end the wait
+ * inside the hold. So the hold makes the other waker's wake itself, once the
+ * thread is being killed.
  */
-static bool inject_thread_dead(void *arg)
+static bool inject_force_join_dead(void *arg)
 {
-    if (__atomic_load_n(&((const thread_t *) arg)->state, __ATOMIC_ACQUIRE) !=
-        STATE_DEAD)
+    struct force_join_hold *hold = arg;
+
+    if (!hold->woken && (__atomic_load_n(&hold->thp->flags, __ATOMIC_ACQUIRE) &
+                         RTMUX_FLG_THR_KILLSELF)) {
+        hold->woken = true;
+        (void) force_ready(hold->thp, _FORCE_KILL_SELF);
+    }
+    if (__atomic_load_n(&hold->thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD)
         return false;
     atomic_store_explicit(&stall_site[STALL_FORCE_JOIN].finished, true,
                           memory_order_release);
@@ -2404,10 +2420,12 @@ static bool inject_thread_dead(void *arg)
  */
 void inject_force_join_window(const thread_t *thp)
 {
+    struct force_join_hold hold = {.thp = (thread_t *) thp};
+
     if (__atomic_load_n(&thp->destroy_claim, __ATOMIC_ACQUIRE))
         return;
     (void) inject_stall_pred(STALL_FORCE_JOIN, thp->process->pid, NULL, NULL,
-                             inject_thread_dead, (void *) thp);
+                             inject_force_join_dead, &hold);
 }
 
 /* Thread-exit kcall, before its vec_slock (held by STALL_EXIT_HEIR). */
