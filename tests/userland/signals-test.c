@@ -472,6 +472,7 @@ static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
 static int wait_many_child(void);
 static int wait_dead_child(int report_fd);
+static int wait_stop_killed_child(void);
 static int waitid_bad_args(int with_child);
 
 int kill_child(int argc, char **argv)
@@ -508,6 +509,8 @@ int kill_child(int argc, char **argv)
         sleep(30); /* killed with its group long before */
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-stop"))
+        return wait_stop_killed_child();
     if (argc == 3 && !strcmp(argv[1], "--kill-waitid-args"))
         return waitid_bad_args(atoi(argv[2]));
     if (argc >= 3 && !strcmp(argv[1], "--kill-jc"))
@@ -2826,6 +2829,133 @@ static void test_wait_dead_parent(void)
         check(freed, name, why);
 }
 
+/* waitid(P_PID, pid) with options | WNOHANG until it reports pid, at most ms:
+ * 1 with *si once it did, 0 if it did not, -1 (errno set) if a call failed.
+ */
+static int stop_kill_waitid(pid_t pid, int options, siginfo_t *si, int ms)
+{
+    for (int t = 0; t < ms / 10; t++) {
+        memset(si, 0, sizeof *si);
+        if (waitid(P_PID, (id_t) pid, si, options | WNOHANG) != 0)
+            return -1;
+        if (si->si_pid == pid)
+            return 1;
+        sleep_ms(10);
+    }
+    return 0;
+}
+
+/* A stopped child killed before its stop was collected has ended: a wait for
+ * stops alone must not report it (the stop record is gone, replaced by the
+ * kill's: it finds nothing, or ECHILD as Linux answers for a child that can
+ * report no stop), and must leave the kill for the wait that collects the
+ * exit. A stop
+ * match on the stale flag used to report the kill as a stop and clear the
+ * record, so the exit read as a clean one.
+ */
+static void test_wait_stop_after_kill(void)
+{
+    static const char name[] =
+        "waitid: a stopped child killed before the stop was collected";
+    char *argv[] = {"sleep", "30", NULL};
+    siginfo_t si;
+    char why[128];
+    pid_t pid;
+    int st = 0, stop_seen, err;
+    bool stopped, dead, reaped;
+
+    if (posix_spawn(&pid, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "fixture: spawn");
+        return;
+    }
+    stopped = kill(pid, SIGSTOP) == 0 &&
+              stop_kill_waitid(pid, WSTOPPED | WNOWAIT, &si, 5000) == 1 &&
+              si.si_code == CLD_STOPPED;
+    dead = kill(pid, SIGKILL) == 0 &&
+           stop_kill_waitid(pid, WEXITED | WNOWAIT, &si, 5000) == 1;
+    if (!stopped || !dead) {
+        (void) test_kill_reap_ms(pid, &st, 5000);
+        test_fail(name, "fixture: the child did not stop, or did not end");
+        return;
+    }
+    stop_seen = stop_kill_waitid(pid, WSTOPPED, &si, 100);
+    err = stop_seen < 0 ? errno : 0;
+    reaped = test_waitpid_ms(pid, &st, 5000);
+    if (!reaped)
+        (void) test_kill_reap_ms(pid, &st, 5000);
+    snprintf(why, sizeof why,
+             "stop wait %d (errno %d, code %d); reaped %d status 0x%x",
+             stop_seen, err, si.si_code, reaped, (unsigned) st);
+    check((stop_seen == 0 || (stop_seen < 0 && err == ECHILD)) && reaped &&
+              WIFSIGNALED(st) &&
+              WTERMSIG(st) == SIGKILL,
+          name, why);
+}
+
+static _Atomic int stop_killed_rc = -2;
+
+static void *stop_killed_waiter(void *arg)
+{
+    siginfo_t si;
+
+    stop_killed_rc = waitid(P_PID, (id_t) * (pid_t *) arg, &si, WSTOPPED) == 0
+                         ? 0
+                         : errno;
+    return NULL;
+}
+
+/* The process --kill-wait-stop runs: a thread blocked in a wait for the stops
+ * of a child, which is then killed. 0 once the wait failed with ECHILD within
+ * 3 s, 1 if it was still waiting, 2 if it ended otherwise, 3 or more if the
+ * fixture failed. A thread left waiting ends with this process.
+ */
+static int wait_stop_killed_child(void)
+{
+    static pid_t sleeper;
+    char *argv[] = {"sleep", "30", NULL};
+    pthread_t t;
+
+    if (posix_spawn(&sleeper, "/bin/sleep", NULL, NULL, argv, NULL) !=
+        0)
+        return 3;
+    if (pthread_create(&t, NULL, stop_killed_waiter, &sleeper) != 0 ||
+        !test_thread_blocked(t, STATE_REPLY)) {
+        (void) kill(sleeper, SIGKILL);
+        return 4;
+    }
+    if (kill(sleeper, SIGKILL) != 0)
+        return 5;
+    for (int i = 0; i < 300 && stop_killed_rc == -2; i++)
+        sleep_ms(10);
+    return stop_killed_rc == -2 ? 1 : stop_killed_rc == ECHILD ? 0 : 2;
+}
+
+/* A wait for a child's stops alone, already queued when the child is killed,
+ * fails with ECHILD: the child can report no stop again. The exit answered
+ * only waits for exits, and left this one waiting for good.
+ */
+static void test_wait_stop_only_killed(void)
+{
+    static const char name[] = "waitid: a queued stop wait ends when the child is "
+                               "killed";
+    char *argv[] = {"syscall_testing", "--kill-wait-stop", NULL};
+    char why[64];
+    pid_t pid;
+    int st = 0;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "fixture: spawn");
+        return;
+    }
+    if (!test_waitpid_ms(pid, &st, 10000)) {
+        (void) test_kill_reap_ms(pid, &st, 5000);
+        test_fail(name, "fixture: the helper did not end");
+        return;
+    }
+    snprintf(why, sizeof why, "helper status 0x%x", (unsigned) st);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
+}
+
 static void test_wait_many_children(void)
 {
     static const char name[] =
@@ -3355,6 +3485,8 @@ void test_signals(void)
     test_waitpid_nohang_no_eintr();
     test_wait_many_children();
     test_wait_dead_parent();
+    test_wait_stop_after_kill();
+    test_wait_stop_only_killed();
     test_waitid_bad_args();
     test_jobctl();
 }

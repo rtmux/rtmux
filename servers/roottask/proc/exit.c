@@ -75,10 +75,12 @@ int proc_exit_begin_locked(pid_t pid, int status, int by_signal)
     exit_mark_unwaited(pid);
     /* Also read without the lock, as a hint (pq_zero). */
     __atomic_store_n(&tmp->exit_begun, 1, __ATOMIC_RELAXED);
+    root_proc_record_lock();
     tmp->siginfo.si_signo = SIGCHLD;
     tmp->siginfo.si_code = by_signal ? CLD_KILLED : CLD_EXITED;
     tmp->siginfo.si_status = status;
     tmp->siginfo.si_pid = pid;
+    root_proc_record_unlock();
     (void) ProcessExitMark(pid, status);
     return 1;
 }
@@ -694,16 +696,24 @@ void proc_terminate_pid(pid_t pid)
     {
         root_process_t *tmp = root_proc(pid);
         root_proc_info_t fault_info;
+        bool fault;
 
-        /* A stop or continue nobody collected is not how the process died. */
+        /* A stop or continue nobody collected is not how the process died. With
+         * no record left, the kernel's fault is read out of the record's lock
+         * (a kernel call).
+         */
+        root_proc_record_lock();
         if (tmp->siginfo.si_signo == SIGCHLD &&
             (tmp->siginfo.si_code == CLD_STOPPED ||
              tmp->siginfo.si_code == CLD_CONTINUED)) {
             memset(&tmp->siginfo, 0, sizeof tmp->siginfo);
         }
-        if (!tmp->siginfo.si_signo &&
-            process_query_info(pid, &fault_info) == EOK &&
-            fault_info.siginfo.si_signo != 0) {
+        fault = !tmp->siginfo.si_signo;
+        root_proc_record_unlock();
+        fault = fault && process_query_info(pid, &fault_info) == EOK &&
+                fault_info.siginfo.si_signo != 0;
+        root_proc_record_lock();
+        if (!tmp->siginfo.si_signo && fault) {
             tmp->siginfo = fault_info.siginfo;
             tmp->siginfo.si_pid = pid;
 
@@ -718,6 +728,7 @@ void proc_terminate_pid(pid_t pid)
             tmp->siginfo.si_status = 0;
             tmp->siginfo.si_pid = pid;
         }
+        root_proc_record_unlock();
         if (!begun)
             exit_mark_unwaited(pid);
         (void) ProcessExitMark(pid, tmp->siginfo.si_status);
@@ -842,6 +853,10 @@ void proc_terminate_pid(pid_t pid)
             }
         }
 
+        /* The waits for this child's stops or continues alone, which it can
+         * report no more, fail now.
+         */
+        proc_wait_drop_stops(parent_pid, pid);
         root_proc_unlock(parent_pid);
     }
 

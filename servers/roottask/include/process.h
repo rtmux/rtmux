@@ -98,6 +98,7 @@ int proc_wait_check(pid_t prp_pid,
                     int event);
 int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg);
 void proc_wait_recheck(pid_t parent_pid, pid_t gone_pid);
+void proc_wait_drop_stops(pid_t parent_pid, pid_t pid);
 int proc_stop_or_continue(message_context_t *ctp,
                           int code,
                           unsigned flags,

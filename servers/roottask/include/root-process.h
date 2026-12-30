@@ -327,6 +327,13 @@ void root_session_set_fg(const root_process_t *p, pid_t pgrp, bool bound);
 struct session_entry *root_session_swap(root_process_t *p,
                                         struct session_entry *sep);
 
+/* The lock of every slot's siginfo record (root-process.c), and a wait's take
+ * of a stop or continue record under it.
+ */
+void root_proc_record_lock(void);
+void root_proc_record_unlock(void);
+bool root_proc_record_take(pid_t pid, int code, siginfo_t *out);
+
 /* The one rule for a process group: a process that joined none is in its own.
  */
 pid_t root_process_pgrp(const root_process_t *p);

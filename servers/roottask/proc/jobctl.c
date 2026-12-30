@@ -549,10 +549,12 @@ static int jc_state(pid_t pid, int event, int arg)
         root_proc_unlock(pid);
         return ESRCH;
     }
+    root_proc_record_lock();
     tmp->siginfo.si_signo = SIGCHLD;
     tmp->siginfo.si_code = stopped ? CLD_STOPPED : CLD_CONTINUED;
     tmp->siginfo.si_status = stopped ? arg : SIGCONT;
     tmp->siginfo.si_pid = pid;
+    root_proc_record_unlock();
 
     /* Continuing must clear the flag first: the kernel refuses to release the
      * threads of a stopped process. Set under the lock, with the liveness
