@@ -443,9 +443,10 @@ enum {
 
 /* STALL_FORCE_JOIN(pid, ms): the next force_ready of a pid thread in
  * STATE_WAITTHREAD or STATE_JOIN spins before taking vec_slock, until the
- * thread reads STATE_DEAD or ms; force_ready from thread_destroy (holding the
- * destroy claim) is skipped. SITE_STATUS(INJECT_SITE_FORCE_JOIN_DEAD): ended on
- * STATE_DEAD.
+ * thread reads STATE_DEAD or ms. A thread being killed is readied from inside
+ * the hold, as another waker would; force_ready from thread_destroy (holding
+ * the destroy claim) is skipped. SITE_STATUS(INJECT_SITE_FORCE_JOIN_DEAD):
+ * ended on STATE_DEAD.
  */
 #define INJECT_OP_STALL_FORCE_JOIN 89
 

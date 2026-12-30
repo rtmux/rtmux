@@ -104,7 +104,7 @@
 #define KILL_CREATE_JOIN_MS KB_STR(KILL_CREATE_JOIN_MS_N)
 #define KILL_CREATE_JOIN_NS (KILL_CREATE_JOIN_MS_N * 1000000ULL)
 #define KILL_CREATE_JOIN_ROUNDS 6
-/* The held interleaving is rare (about one round in four): the rounds go on,
+/* Not every round is held (test_kill_create_join): the rounds go on,
  * up to this many, until one is held.
  */
 #define KILL_CREATE_JOIN_ROUNDS_MAX 24
@@ -2385,15 +2385,15 @@ void test_kill_create(void)
 }
 
 /* The case again, with the kill's wake of the creator, which waits in the
- * create for its new thread to start, held until the creator has died: another
- * waker ends that wait first (the new thread, or a second kill pass), the
- * creator runs and reaps itself, and the held wake must then leave it alone.
- * Readied again, the creator ran on in user mode once it had been freed, in an
- * address space already gone, and its faults were charged to whichever process
- * had the freed process_t next (a debug kernel now stops at the first such
- * fault). A round whose only wake comes from the kill's own destroy pass, which
- * holds the creator's destroy claim, is not held; one round in all must be. A
- * plain round afterwards must still be reaped as SIGKILL.
+ * create for its new thread to start, held until the creator has died. The hold
+ * also readies the creator once itself, as another waker would, which ends that
+ * wait: the creator runs and reaps itself, and the held wake must then leave it
+ * alone. Readied again, the creator ran on in user mode once it had been freed,
+ * in an address space already gone, and its faults were charged to whichever
+ * process had the freed process_t next (a debug kernel now stops at the first
+ * such fault). A round whose only wake comes from the kill's own destroy pass,
+ * which holds the creator's destroy claim, is not held; one round in all must
+ * be. A plain round afterwards must still be reaped as SIGKILL.
  */
 void test_kill_create_join(void)
 {
