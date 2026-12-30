@@ -2774,6 +2774,7 @@ static const struct mode modes[] = {
     WINDOW("--lost-death-notice", "lost_death_notice", test_lost_death_notice, FI_NONE),
     CHILD0("--exit-hold-child", exit_hold_child),
     WINDOW("--exit-unmap-failure", "exit_unmap_failure", test_exit_unmap_failure, FI_NONE),
+    WINDOW("--wait-exit-once", "wait_exit_once", test_wait_exit_once, FI_NONE),
     WINDOW("--query-reap-race", "query_reap_race", query_reap_race, FI_NONE),
     WINDOW("--exit-reap-race", "exit_reap_race", exit_reap_race, FI_NONE),
     WINDOW("--syschan-start-failure", "syschan_start_failure",

@@ -41,6 +41,7 @@
 #include <termios.h>
 
 #include "test.h"
+#include "inject-reap.h"
 
 /* Handlers can only safely touch volatile sig_atomic_t under POSIX. */
 static volatile sig_atomic_t flag_usr1;
@@ -473,6 +474,9 @@ static int jc_child(int argc, char **argv);
 static int wait_many_child(void);
 static int wait_dead_child(int report_fd);
 static int wait_stop_killed_child(void);
+static int wait_two_child(void);
+static int wait_detach_child(void);
+static int detach_37_child(void);
 static int waitid_bad_args(int with_child);
 
 int kill_child(int argc, char **argv)
@@ -509,6 +513,12 @@ int kill_child(int argc, char **argv)
         sleep(30); /* killed with its group long before */
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-detach"))
+        return wait_detach_child();
+    if (argc == 2 && !strcmp(argv[1], "--kill-detach-37"))
+        return detach_37_child();
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-two"))
+        return wait_two_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-stop"))
         return wait_stop_killed_child();
     if (argc == 3 && !strcmp(argv[1], "--kill-waitid-args"))
@@ -2934,11 +2944,12 @@ static int wait_stop_killed_child(void)
  * fails with ECHILD: the child can report no stop again. The exit answered
  * only waits for exits, and left this one waiting for good.
  */
-static void test_wait_stop_only_killed(void)
+/* Run "syscall_testing mode", a helper that checks one case and exits 0 when it
+ * holds, within 10 s.
+ */
+static void run_kill_helper(const char *name, const char *mode)
 {
-    static const char name[] = "waitid: a queued stop wait ends when the child is "
-                               "killed";
-    char *argv[] = {"syscall_testing", "--kill-wait-stop", NULL};
+    char *argv[] = {"syscall_testing", (char *) mode, NULL};
     char why[64];
     pid_t pid;
     int st = 0;
@@ -2954,6 +2965,235 @@ static void test_wait_stop_only_killed(void)
     }
     snprintf(why, sizeof why, "helper status 0x%x", (unsigned) st);
     check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
+}
+
+static void test_wait_stop_only_killed(void)
+{
+    static const char name[] = "waitid: a queued stop wait ends when the child is "
+                               "killed";
+    run_kill_helper(name, "--kill-wait-stop");
+}
+
+static pid_t wait_two_pid;
+static _Atomic int wait_two_rc[2] = {-2, -2};
+
+static void *wait_two_waiter(void *arg)
+{
+    siginfo_t si;
+
+    memset(&si, 0, sizeof si);
+    wait_two_rc[(intptr_t) arg] =
+        waitid(P_PID, (id_t) wait_two_pid, &si, WEXITED) != 0 ? errno
+        : si.si_code == CLD_KILLED && si.si_status == SIGKILL  ? 0
+                                                          : EPROTO;
+    return NULL;
+}
+
+/* The process --kill-wait-two runs: two threads wait for the exit of one child,
+ * both queued (roottask.wait_entries counts them) before it is killed. 0 once
+ * one took the exit and the other failed with ECHILD within 5 s, 1 if one
+ * still waits, 2 if they ended otherwise, 3 or more if the fixture failed. A
+ * thread left waiting ends with this process.
+ */
+static int wait_two_child(void)
+{
+    static const char *const key = "roottask.wait_entries";
+    char *argv[] = {"sleep", "30", NULL};
+    long before = -1, held = -1;
+    pthread_t t[2];
+    int a, b;
+
+    if (kstats_quiet(-1, &key, &before, 1) != 0 ||
+        posix_spawn(&wait_two_pid, "/bin/sleep", NULL, NULL, argv, NULL) != 0)
+        return 3;
+    for (intptr_t i = 0; i < 2; i++) {
+        if (pthread_create(&t[i], NULL, wait_two_waiter, (void *) i) != 0 ||
+            !test_thread_blocked(t[i], STATE_REPLY)) {
+            (void) kill(wait_two_pid, SIGKILL);
+            return 4;
+        }
+    }
+    if (kstats_wait(-1, key, before + 2, 1, &held) != 0 ||
+        kill(wait_two_pid, SIGKILL) != 0) {
+        (void) kill(wait_two_pid, SIGKILL);
+        return 5;
+    }
+    for (int i = 0; i < 500 && (wait_two_rc[0] == -2 || wait_two_rc[1] == -2);
+         i++)
+        sleep_ms(10);
+    a = wait_two_rc[0];
+    b = wait_two_rc[1];
+    if (a == -2 || b == -2)
+        return 1;
+    return (a == 0 && b == ECHILD) || (a == ECHILD && b == 0) ? 0 : 2;
+}
+
+/* Two waits queued for one child's exit: one takes it, and the other fails
+ * with ECHILD. The exit went to the first before the child was a zombie, which
+ * the exit could not tell from a wait that only looked, so it went on, and the
+ * second stayed queued for good once the child was reaped.
+ */
+static void test_wait_two_waiters(void)
+{
+    static const char name[] =
+        "waitid: a second wait for a taken exit fails with ECHILD";
+    run_kill_helper(name, "--kill-wait-two");
+}
+
+/* Poll a debug call until it answers EOK, for up to ms: EOK, or its last
+ * answer.
+ */
+static int wait_debug_until(unsigned arg, int arg2, int ms)
+{
+    int err = EBUSY;
+
+    for (int i = 0; (err = test_jobctl_debug(arg, arg2)) == EBUSY && i < ms / 10;
+         i++)
+        sleep_ms(10);
+    return err;
+}
+
+/* An exit is taken by one wait only. One that _exit began is marked again when
+ * its cleanup runs (proc_terminate); a wait that took it before that mark must
+ * not see it offered once more after it. The exit is held at gates before and
+ * after that mark (PGRP_DEBUG_EXIT_MARK_GATE): taken at the first, and looked
+ * for again at the second. A debug-inject stage: the gates need
+ * CONFIG_DEBUG_INJECT.
+ */
+int test_wait_exit_once(void)
+{
+    static const char name[] = "waitid: an exit taken before its second mark is "
+                               "not reported again";
+    char *argv[] = {"sleep", "1", NULL};
+    char why[96];
+    siginfo_t first, again;
+    bool held, gone;
+    pid_t pid;
+    int rc, err = 0;
+
+    if ((rc = test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, 0)) == ENOSYS)
+        return TC_EXIT_SKIP;
+    if (rc != EOK || posix_spawn(&pid, "/bin/sleep", NULL, NULL, argv, NULL)) {
+        test_fail(name, "fixture: arm or spawn");
+        return 1;
+    }
+    memset(&first, 0, sizeof first);
+    memset(&again, 0, sizeof again);
+    rc = 1;
+    if (test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, (int) pid) != EOK ||
+        wait_debug_until(PGRP_DEBUG_EXIT_MARK_STAGE, 1, 5000) != EOK) {
+        test_fail(name, "fixture: the exit did not reach the first gate");
+        goto out;
+    }
+    if (waitid(P_PID, (id_t) pid, &first, WEXITED | WNOHANG) != 0 ||
+        first.si_pid != pid) {
+        test_fail(name, "fixture: the exit was not there to take");
+        goto out;
+    }
+    (void) test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, -1);
+    if (wait_debug_until(PGRP_DEBUG_EXIT_MARK_STAGE, 2, 5000) != EOK) {
+        test_fail(name, "fixture: the exit did not reach the second gate");
+        goto out;
+    }
+    if (waitid(P_PID, (id_t) pid, &again, WEXITED | WNOHANG) != 0)
+        err = errno;
+    held = test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_STAGE, 0) == EOK;
+    (void) test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, 0);
+
+    /* The exit taken before the child was a zombie still frees it. */
+    gone = inject_wait_reaped(pid);
+    snprintf(why, sizeof why,
+             "second wait: errno %d, pid %d code %d; gates held %d; freed %d",
+             err, (int) again.si_pid, again.si_code, held, gone);
+    rc = !((err == ECHILD || (err == 0 && again.si_pid == 0)) && held && gone);
+    check(rc == 0, name, why);
+    return rc;
+out:
+    (void) test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, 0);
+    (void) test_kill_reap_ms(pid, NULL, 2000);
+    return rc;
+}
+
+/* The process --kill-detach-37 runs: on a byte from stdin it detaches with
+ * status 37, says so on stdout, and exits once stdin closes.
+ */
+static int detach_37_child(void)
+{
+    char c;
+
+    if (read(0, &c, 1) != 1 || rtmux_detach(37) != 0)
+        return 3;
+    if (write(1, "D", 1) != 1)
+        return 4;
+    while (read(0, &c, 1) > 0)
+        ;
+    return 0;
+}
+
+static pid_t wait_detach_pid;
+static _Atomic int wait_detach_rc = -2;
+static siginfo_t wait_detach_si;
+
+static void *wait_detach_waiter(void *arg)
+{
+    (void) arg;
+    wait_detach_rc = waitid(P_PID, (id_t) wait_detach_pid, &wait_detach_si,
+                            WEXITED) == 0
+                         ? 0
+                         : errno;
+    return NULL;
+}
+
+/* The process --kill-wait-detach runs: a thread waits for a child's exit, and
+ * the child then detaches with status 37 and stays: released once the wait is
+ * queued (roottask.wait_entries). 0 once the wait reported
+ * CLD_EXITED with status 37 for that child within 5 s and the child was still
+ * there, 1 if it still waited, 2 if it reported something else, 3 or more if
+ * the fixture failed.
+ */
+static int wait_detach_child(void)
+{
+    static const char *const key = "roottask.wait_entries";
+    long before = -1, held = -1;
+    int hold, rfd, rc = 4;
+    pthread_t t;
+    char c;
+
+    wait_detach_pid = pipe_spawn("--kill-detach-37", &hold, &rfd);
+    if (wait_detach_pid < 0)
+        return 3;
+    if (kstats_quiet(-1, &key, &before, 1) != 0 ||
+        pthread_create(&t, NULL, wait_detach_waiter, NULL) != 0 ||
+        !test_thread_blocked(t, STATE_REPLY) ||
+        kstats_wait(-1, key, before + 1, 1, &held) != 0 ||
+        write(hold, "g", 1) != 1)
+        goto out;
+    for (int i = 0; i < 500 && wait_detach_rc == -2; i++)
+        sleep_ms(10);
+    if (wait_detach_rc == -2)
+        rc = 1;
+    else if (wait_detach_rc != 0 || wait_detach_si.si_code != CLD_EXITED ||
+             wait_detach_si.si_status != 37 ||
+             wait_detach_si.si_pid != wait_detach_pid)
+        rc = 2;
+    else
+        rc = test_read_full(rfd, &c, 1, 5000) && c == 'D' ? 0 : 5;
+out:
+    (void) close(hold); /* the child exits */
+    (void) close(rfd);
+    return rc;
+}
+
+/* A child that detaches with a wait for its exit queued: the wait reports
+ * CLD_EXITED with the detach status (37), for a child that lives on. Before,
+ * it was given the child's wait record, which a live child has none of, and
+ * read CLD_KILLED with signal 0.
+ */
+static void test_wait_detach_status(void)
+{
+    static const char name[] =
+        "waitid: a detaching child's waiter gets its status";
+    run_kill_helper(name, "--kill-wait-detach");
 }
 
 static void test_wait_many_children(void)
@@ -3487,6 +3727,8 @@ void test_signals(void)
     test_wait_dead_parent();
     test_wait_stop_after_kill();
     test_wait_stop_only_killed();
+    test_wait_two_waiters();
+    test_wait_detach_status();
     test_waitid_bad_args();
     test_jobctl();
 }
