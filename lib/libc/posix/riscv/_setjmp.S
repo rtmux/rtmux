@@ -71,9 +71,13 @@ _setjmp:
     ret
 .size _setjmp, . - _setjmp
 
-.globl _longjmp
-.type _longjmp, @function
-_longjmp:
+/* __jmp_restore: the register restore of _longjmp and siglongjmp
+ * (setjmp.c), which first leave the frames the jump discards.
+ */
+.globl __jmp_restore
+.hidden __jmp_restore
+.type __jmp_restore, @function
+__jmp_restore:
     ld  ra,    0(a0)
     ld  sp,    8(a0)
     ld  s0,   16(a0)
@@ -92,7 +96,7 @@ _longjmp:
     bnez a1, 1f
     li  a0, 1               /* longjmp must never return 0 */
 1:  ret
-.size _longjmp, . - _longjmp
+.size __jmp_restore, . - __jmp_restore
 
 /*
  * Mark the stack as non-executable (silences linker warnings on

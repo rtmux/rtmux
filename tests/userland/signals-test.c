@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
@@ -31,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/poll.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/states.h>
@@ -477,6 +479,7 @@ static int wait_dead_child(int report_fd);
 static int wait_stop_killed_child(void);
 static int wait_two_child(void);
 static int wait_detach_child(void);
+static int mask_scope_child(const char *mode);
 static int detach_37_child(void);
 static int cont_twice_child(void);
 static int exec_wait_old(void);
@@ -526,6 +529,8 @@ int kill_child(int argc, char **argv)
     if (argc == 5 && !strcmp(argv[1], "--kill-exec-wait-new"))
         return exec_wait_new((pid_t) atoi(argv[2]), (pid_t) atoi(argv[3]),
                              atol(argv[4]));
+    if (argc == 3 && !strcmp(argv[1], "--kill-mask-scope"))
+        return mask_scope_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-detach"))
         return wait_detach_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-detach-37"))
@@ -3070,9 +3075,10 @@ static int wait_stop_killed_child(void)
 /* Run "syscall_testing mode", a helper that checks one case and exits 0 when it
  * holds, within 10 s.
  */
-static void run_kill_helper(const char *name, const char *mode)
+/* arg: a further argument for the helper, or NULL. */
+static void run_kill_helper(const char *name, const char *mode, const char *arg)
 {
-    char *argv[] = {"syscall_testing", (char *) mode, NULL};
+    char *argv[] = {"syscall_testing", (char *) mode, (char *) arg, NULL};
     char why[64];
     pid_t pid;
     int st = 0;
@@ -3094,7 +3100,7 @@ static void test_wait_stop_only_killed(void)
 {
     static const char name[] = "waitid: a queued stop wait ends when the child is "
                                "killed";
-    run_kill_helper(name, "--kill-wait-stop");
+    run_kill_helper(name, "--kill-wait-stop", NULL);
 }
 
 static pid_t wait_two_pid;
@@ -3160,7 +3166,7 @@ static void test_wait_two_waiters(void)
 {
     static const char name[] =
         "waitid: a second wait for a taken exit fails with ECHILD";
-    run_kill_helper(name, "--kill-wait-two");
+    run_kill_helper(name, "--kill-wait-two", NULL);
 }
 
 /* Poll a debug call until it answers EOK, for up to ms: EOK, or its last
@@ -3621,7 +3627,7 @@ static void test_wait_detach_status(void)
 {
     static const char name[] =
         "waitid: a detaching child's waiter gets its status";
-    run_kill_helper(name, "--kill-wait-detach");
+    run_kill_helper(name, "--kill-wait-detach", NULL);
 }
 
 static void test_wait_many_children(void)
@@ -4130,6 +4136,325 @@ static void test_signalled_exit(void)
     }
 }
 
+/* ---- The signal mask of a handler, a pselect and a jump out of a handler ----
+ *
+ * The process keeps one mask. Each child below ends with what it changed
+ * undone and checks that SIGUSR1 and SIGUSR2 are delivered again (exit 0), or
+ * exits with the step that went wrong.
+ */
+static _Atomic int scope_entered, scope_release, scope_returned, scope_runs;
+static _Atomic int scope_hits, scope_queued, scope_cleanup_saw;
+static _Atomic pid_t scope_queued_pid;
+static pthread_t scope_main, scope_thread;
+static int scope_pipe[2] = {-1, -1};
+static sigjmp_buf scope_jmp;
+
+/* Ends the pselect it started during, by making its pipe readable, and is
+ * held until that pselect has returned.
+ */
+static void scope_held_handler(int signo)
+{
+    (void) signo;
+    scope_entered = 1;
+    (void) write(scope_pipe[1], "x", 1);
+    while (!scope_release)
+        sleep_ms(5); /* the parent's watchdog bounds the fixture */
+    scope_returned = 1;
+}
+
+/* Runs on the thread that unblocked the signal, which is cancelled in it. */
+static void scope_cancel_handler(int signo)
+{
+    (void) signo;
+    scope_runs += pthread_equal(pthread_self(), scope_thread);
+    scope_entered = 1;
+    for (;;)
+        (void) sleep(10); /* a cancellation point */
+}
+
+static void scope_jump_handler(int signo)
+{
+    (void) signo;
+    scope_runs++;
+    if (scope_runs == 1)
+        siglongjmp(scope_jmp, 1);
+}
+
+static void scope_exit_handler(int signo)
+{
+    (void) signo;
+    scope_runs++;
+    pthread_exit(NULL);
+}
+
+static void scope_count_handler(int signo)
+{
+    (void) signo;
+    scope_hits++;
+}
+
+/* SIGUSR2 queued behind the cancelled handler's mask. */
+static void scope_queued_handler(int signo, siginfo_t *si, void *uc)
+{
+    (void) signo;
+    (void) uc;
+    scope_queued_pid = si->si_pid;
+    scope_queued++;
+}
+
+/* Raise SIGUSR1 once the main thread waits in its pselect. */
+static void *scope_kill_waiting(void *arg)
+{
+    (void) arg;
+    if (test_thread_blocked(scope_main, STATE_RECEIVE))
+        (void) kill(getpid(), SIGUSR1);
+    return NULL;
+}
+
+/* Block SIGUSR1, raise it, and unblock it: this thread delivers it itself (a
+ * signal sent to the own process is taken by the sender).
+ */
+static void scope_take_here(void)
+{
+    sigset_t s;
+
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    (void) sigprocmask(SIG_BLOCK, &s, NULL);
+    (void) kill(getpid(), SIGUSR1);
+    (void) sigprocmask(SIG_UNBLOCK, &s, NULL);
+}
+
+/* The cancelled thread's outer cleanup: the queued SIGUSR2 is delivered while
+ * it still runs, not by the thread once its cleanups are done.
+ */
+static void scope_cleanup_wait(void *arg)
+{
+    (void) arg;
+    scope_cleanup_saw = test_wait_flag(&scope_queued, 1, 3000);
+}
+
+static void *scope_cancel_thread(void *arg)
+{
+    (void) arg;
+    scope_thread = pthread_self();
+    pthread_cleanup_push(scope_cleanup_wait, NULL);
+    scope_take_here();
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static void *scope_jump_thread(void *arg)
+{
+    (void) arg;
+    if (sigsetjmp(scope_jmp, 1) == 0)
+        scope_take_here();
+    /* Left the first run by the jump: a second must still be taken, and a
+     * cancel now finds nothing of the run left to clean up.
+     */
+    (void) kill(getpid(), SIGUSR1);
+    scope_entered = 1;
+    for (;;)
+        (void) sleep(10); /* a cancellation point */
+    return NULL;
+}
+
+/* SIGUSR1 pending when a pselect lets it through: its setup delivers it here,
+ * and the handler ends the thread.
+ */
+static void *scope_exit_thread(void *arg)
+{
+    struct timespec ts = {.tv_sec = 1};
+    sigset_t s, none;
+
+    (void) arg;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    sigemptyset(&none);
+    (void) sigprocmask(SIG_BLOCK, &s, NULL);
+    (void) kill(getpid(), SIGUSR1);
+    (void) pselect(0, NULL, NULL, NULL, &ts, &none);
+    return NULL; /* not reached */
+}
+
+/* abort()'s own handler: the run ends here, passed. */
+static void scope_abort_handler(int signo)
+{
+    (void) signo;
+    _exit(0);
+}
+
+/* Waits in a pselect that blocks SIGABRT, until the process ends. */
+static void *scope_abort_thread(void *arg)
+{
+    sigset_t pm;
+
+    (void) arg;
+    sigemptyset(&pm);
+    sigaddset(&pm, SIGABRT);
+    for (;;)
+        (void) pselect(0, NULL, NULL, NULL, NULL, &pm);
+    return NULL; /* not reached */
+}
+
+/* 0 if SIGUSR1 and SIGUSR2 are delivered, 20 + the first that is not. */
+static int scope_mask_clear(void)
+{
+    static const int sigs[] = {SIGUSR1, SIGUSR2};
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = scope_count_handler;
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        int before = scope_hits;
+
+        if (sigaction(sigs[i], &sa, NULL) != 0)
+            return 19;
+        (void) raise(sigs[i]);
+        if (scope_hits != before + 1)
+            return 20 + sigs[i];
+    }
+    return 0;
+}
+
+static int mask_scope_child(const char *mode)
+{
+    struct sigaction sa;
+    pthread_t t;
+
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    scope_main = pthread_self();
+    if (!strcmp(mode, "pselect")) {
+        sigset_t pm;
+        fd_set rd;
+
+        /* The handler starts during the wait, which blocks SIGUSR2, ends it
+         * with the pipe, and returns only once the wait returned.
+         */
+        sa.sa_handler = scope_held_handler;
+        sigemptyset(&pm);
+        sigaddset(&pm, SIGUSR2);
+        if (pipe(scope_pipe) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0 ||
+            pthread_create(&t, NULL, scope_kill_waiting, NULL) != 0)
+            return 2;
+        FD_ZERO(&rd);
+        FD_SET(scope_pipe[0], &rd);
+        if (pselect(scope_pipe[0] + 1, &rd, NULL, NULL, NULL, &pm) != 1)
+            return 3;
+        if (!scope_entered)
+            return 4;
+        scope_release = 1;
+        (void) pthread_join(t, NULL); /* its kill returns with the run ended */
+        if (!scope_returned)
+            return 5;
+        return scope_mask_clear();
+    }
+    if (!strcmp(mode, "cancel")) {
+        struct sigaction qa;
+
+        /* The handler's mask holds SIGUSR2 back; once the handler's thread is
+         * cancelled it is delivered, with its sender, and no call of this
+         * thread's to deliver it.
+         */
+        memset(&qa, 0, sizeof qa);
+        sigemptyset(&qa.sa_mask);
+        qa.sa_sigaction = scope_queued_handler;
+        qa.sa_flags = SA_SIGINFO | SA_NODEFER; /* no block of its own */
+        sa.sa_handler = scope_cancel_handler;
+        sigaddset(&sa.sa_mask, SIGUSR2);
+        if (sigaction(SIGUSR2, &qa, NULL) != 0 ||
+            sigaction(SIGUSR1, &sa, NULL) != 0 ||
+            pthread_create(&t, NULL, scope_cancel_thread, NULL) != 0)
+            return 2;
+        if (!test_wait_flag(&scope_entered, 1, 3000))
+            return 3;
+        if (scope_runs != 1)
+            return 4; /* not run on the thread that unblocked it */
+        (void) raise(SIGUSR2);
+        if (scope_queued)
+            return 6; /* not held back by the handler's mask */
+        if (pthread_cancel(t) != 0 || pthread_join(t, NULL) != 0)
+            return 5;
+        if (!test_wait_flag(&scope_queued, 1, 3000))
+            return 7;
+        if (scope_queued_pid != getpid())
+            return 8;
+        if (!scope_cleanup_saw)
+            return 9; /* left to the thread, after its cleanups */
+        return scope_mask_clear();
+    }
+    if (!strcmp(mode, "jump")) {
+        sa.sa_handler = scope_jump_handler;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0 ||
+            pthread_create(&t, NULL, scope_jump_thread, NULL) != 0)
+            return 2;
+        if (!test_wait_flag(&scope_entered, 1, 3000))
+            return 3;
+        if (scope_runs != 2)
+            return 4;
+        if (pthread_cancel(t) != 0 || pthread_join(t, NULL) != 0)
+            return 5;
+        return scope_mask_clear();
+    }
+    if (!strcmp(mode, "abort")) {
+        /* Another thread's wait blocks SIGABRT, not this thread: abort()
+         * runs the handler, which ends the run with 0.
+         */
+        sa.sa_handler = scope_abort_handler;
+        if (sigaction(SIGABRT, &sa, NULL) != 0 ||
+            pthread_create(&t, NULL, scope_abort_thread, NULL) != 0)
+            return 2;
+        if (!test_thread_blocked(t, STATE_RECEIVE))
+            return 3; /* not in the wait */
+        abort();
+    }
+    if (!strcmp(mode, "pselect-exit")) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000};
+        sigset_t none;
+
+        sa.sa_handler = scope_exit_handler;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0 ||
+            pthread_create(&t, NULL, scope_exit_thread, NULL) != 0)
+            return 2;
+        if (pthread_join(t, NULL) != 0 || scope_runs != 1)
+            return 3;
+        /* The worker's own block of SIGUSR1 is the process's, and stays. */
+        sigemptyset(&none);
+        sigaddset(&none, SIGUSR1);
+        (void) sigprocmask(SIG_UNBLOCK, &none, NULL);
+        /* The ended wait gave back its wake slot: another can wait. */
+        sigemptyset(&none);
+        if (pselect(0, NULL, NULL, NULL, &ts, &none) != 0)
+            return 4;
+        return scope_mask_clear();
+    }
+    return 1;
+}
+
+/* A handler that starts during a pselect and ends after it puts back the mask
+ * from before both, not the pselect's; a handler whose thread is cancelled in
+ * it, or that is left by siglongjmp, leaves no block of its own behind, one
+ * that ends its thread from a pselect's setup leaves no wait claimed, and
+ * another thread's wait does not keep abort() from its handler.
+ */
+static void test_signal_mask_scopes(void)
+{
+    static const char *const modes[][2] = {
+        {"pselect",
+         "sigmask: a handler ending after a pselect restores the base mask"},
+        {"cancel", "sigmask: a handler cancelled in its run leaves no block"},
+        {"jump", "sigmask: a handler left by siglongjmp leaves no block"},
+        {"pselect-exit",
+         "sigmask: a thread ended in a pselect's setup leaves no wait"},
+        {"abort", "sigmask: another thread's pselect mask spares abort"},
+    };
+
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++)
+        run_kill_helper(modes[i][1], "--kill-mask-scope", modes[i][0]);
+}
+
 void test_signals(void)
 {
     test_signalled_exit();
@@ -4158,5 +4483,6 @@ void test_signals(void)
     test_wait_two_waiters();
     test_wait_detach_status();
     test_waitid_bad_args();
+    test_signal_mask_scopes();
     test_jobctl();
 }

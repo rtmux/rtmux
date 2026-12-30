@@ -32,7 +32,12 @@ int pthread_kill(pthread_t thread, int sig)
         return EINVAL;
     if (sig == 0) /* existence probe: deliver nothing */
         return 0;
-    if (__libc_signal_raise(sig) < 0)
+
+    /* Of the caller: raise() (POSIX defines that so), whose handler runs before
+     * it returns.
+     */
+    if ((pthread_equal(thread, pthread_self()) ? __libc_signal_raise_own(sig)
+                                               : __libc_signal_raise(sig)) < 0)
         return errno;
     return 0;
 }

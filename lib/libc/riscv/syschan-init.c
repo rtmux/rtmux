@@ -87,12 +87,9 @@ static alignas(16) char __systhrd_stack[SYSTHRD_STACK_SIZE];
  * (msg_receive_notification). Does NOT use msg_receive — that would trigger
  * pool thread growth.
  */
-static void __systhrd_entry(void)
+static void systhrd_loop(void)
 {
     struct _notification notification;
-
-    if (__rtmux_syschan_chid < 0)
-        return;
 
     for (;;) {
         int rcvid, err;
@@ -138,6 +135,24 @@ static void __systhrd_entry(void)
     }
 }
 
+/* The system thread ended by a handler it ran (pthread_exit, or a cancel): an
+ * exec then no longer waits for it to park.
+ */
+static void systhrd_gone(void *arg)
+{
+    (void) arg;
+    __libc_signal_recv_gone();
+}
+
+static void __systhrd_entry(void)
+{
+    if (__rtmux_syschan_chid < 0)
+        return;
+    pthread_cleanup_push(systhrd_gone, NULL);
+    systhrd_loop();
+    pthread_cleanup_pop(0);
+}
+
 extern long SysCpupageGet_r(int index) __hidden;
 extern struct syspage_entry *_syspage_ptr;
 
@@ -181,8 +196,10 @@ void __rtmux_syschan_init(void)
             (struct syspage_entry *) SysCpupageGet_r(CPUPAGE_SYSPAGE);
 
     /* Roottask (pid 1) does not need a system channel — it IS the system */
-    if (getpid() == ROOTTASK_PID)
+    if (getpid() == ROOTTASK_PID) {
+        __libc_signal_recv_gone();
         return;
+    }
 
     /* Create the system channel Fixed priority: a posted signal must not
      * rewrite the system thread's priority, or every handler would run at the

@@ -685,7 +685,8 @@ STUB_OVERRIDES = {
         "select() with a timespec, POSIX nfds/timeout validation, and an atomic "
         "temporary signal-mask swap around the poll-backed wait under RTMux's "
         "process-wide signal-mask model; timeout, ready-fd, signal-interrupt, "
-        "and descriptor-error paths restore the caller mask",
+        "descriptor-error, cancellation and jump-out paths end the wait's mask "
+        "scope, leaving any other thread's handler mask in place",
     ),
     "select": (
         "implemented",
@@ -1496,7 +1497,16 @@ def generate(drift):
         "",
         "- `pthread_sigmask` operates on the one process-wide mask.  For a",
         "  single-threaded process this equals `sigprocmask`; with multiple threads",
-        "  the mask is shared rather than per-thread.",
+        "  the mask is shared rather than per-thread.  A running handler's mask",
+        "  (and what it changes with `sigprocmask`) and a `pselect` wait's mask",
+        "  are kept as scopes of their own thread: each ends with its thread's",
+        "  return, cancellation, `pthread_exit`, or `siglongjmp` or `_longjmp`",
+        "  out of it, whatever ended",
+        "  first, and the old mask a call reports is the caller's own, without",
+        "  another thread's scopes.  A block made outside a handler takes effect",
+        "  at once, whatever scope is open; an unblock made there waits for the",
+        "  open scopes that block the signal to end.  Scopes of different",
+        "  threads compose in the order they opened.",
         "- `pthread_kill` cannot target an individual thread: it delivers the",
         "  signal process-wide (as `kill(getpid(), sig)` would) and runs the",
         "  handler in the caller.  A non-positive thread id is rejected with",
