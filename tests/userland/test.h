@@ -241,6 +241,7 @@ int test_exit_never_dying(void);
 int exit_hold_child(void);
 int test_exit_unmap_failure(void);
 int query_reap_race(void);
+bool proc_zombie_within(pid_t pid, int ms);
 int exit_reap_race(void);
 int syschan_start_failure(void);
 int syschan_exec_child(void);
