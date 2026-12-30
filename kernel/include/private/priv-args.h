@@ -236,10 +236,6 @@ struct kcall_args_proc_wait_finalize {
 
 struct kcall_args_proc_nozombie_mark {
     pid_t pid;
-    int signo;
-    int code;
-    pid_t si_proc_pid;
-    int status;
 };
 
 struct kcall_args_proc_exit_mark {

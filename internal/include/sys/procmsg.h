@@ -687,6 +687,13 @@ enum {
  * MSYNC_DISCARD: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
  * sends 0, unmaps every mapping of its range and drops the clean cached pages
  * there, so that the next access has to initialize them again.
+ *
+ * EXIT_MARK_GATE: arg2 names a pid whose exit cleanup is held at two gates, the
+ * first before its second exit mark (proc_terminate) and the second after it,
+ * each until opened or five seconds pass; -1 opens the first gate, -2 the
+ * second, and 0 disarms. EXIT_MARK_STAGE with arg2 1 or 2 succeeds once that
+ * gate is reached (EBUSY until then); with arg2 0 it succeeds if every gate
+ * held until opened and fails with ETIMEDOUT if one gave up.
  */
 #define PGRP_DEBUG_SELECTORS(W, S)    \
     W(PGRP_WINDOW_NONE, 0)            \
@@ -719,7 +726,9 @@ enum {
     S(PGRP_DEBUG_SPAWN_NO_LOADER, 19) \
     S(PGRP_DEBUG_QUERY_STALL, 20)     \
     S(PGRP_DEBUG_EXIT_REAP, 21)       \
-    S(PGRP_DEBUG_REAPED, 22)
+    S(PGRP_DEBUG_REAPED, 22)          \
+    S(PGRP_DEBUG_EXIT_MARK_GATE, 24)  \
+    S(PGRP_DEBUG_EXIT_MARK_STAGE, 25)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

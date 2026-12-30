@@ -75,11 +75,8 @@ static bool wait_byte(int fd, char *c)
     return false;
 }
 
-/* Spawn "syscall_testing mode" with a pipe on its stdin, which it stays alive
- * on until *hold is closed, and one on its stdout, whose read end is *rfd (or
- * closed, if rfd is NULL). Returns its pid, or -1.
- */
-static pid_t pipe_spawn(const char *mode, int *hold, int *rfd)
+/* Declared in test.h. */
+pid_t pipe_spawn(const char *mode, int *hold, int *rfd)
 {
     char *argv[] = {"syscall_testing", (char *) mode, NULL};
     posix_spawn_file_actions_t fa;

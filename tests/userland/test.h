@@ -183,6 +183,11 @@ bool test_child_blocked(pid_t pid, int state, int ms);
 bool test_thread_sent(pthread_t tid, int coid);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
+/* Spawn "syscall_testing mode" with a pipe on its stdin, which it stays alive
+ * on until *hold is closed, and one on its stdout, whose read end is *rfd (or
+ * closed, if rfd is NULL). Returns its pid, or -1.
+ */
+pid_t pipe_spawn(const char *mode, int *hold, int *rfd);
 /* Reap pid as waitpid with no options does, retrying when a caught signal
  * interrupts the wait.
  */
@@ -240,6 +245,7 @@ int test_exit_thread_report(void);
 int test_exit_never_dying(void);
 int exit_hold_child(void);
 int test_exit_unmap_failure(void);
+int test_wait_exit_once(void);
 int query_reap_race(void);
 bool proc_zombie_within(pid_t pid, int ms);
 int exit_reap_race(void);

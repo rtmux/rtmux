@@ -29,13 +29,12 @@
  */
 int proc_detach(ioserv_context_t *ctp, proc_detach_t *msg)
 {
-    process_t *prp;
     root_proc_info_t qinfo;
     pid_t pid;
     int rc;
 
     pid = ctp->info.pid;
-    if (!(prp = root_proc_lock(pid)))
+    if (!root_proc_lock(pid))
         return ESRCH;
 
     /* prp is in kernel heap (PTE_U=0); read parent_pid via the
@@ -52,21 +51,21 @@ int proc_detach(ioserv_context_t *ctp, proc_detach_t *msg)
         return EOK;
     }
 
-    /* Deliver status to the parent's waitpid without holding the child lock.
-     * proc_nozombie() locks the parent wait list; holding child here can
-     * deadlock against a parent thread concurrently polling waitpid(WNOHANG).
+    /* Claim the detach, answer the parent and reparent in one hold of the
+     * child's lock, which an exit begins under: an exit that began first is
+     * reported as one (the child stays with its parent), and a second detach
+     * finds the first done (its parent is roottask). A detached child offers
+     * its exit to no wait of the parent it left (proc_wait_check). The
+     * reparent's priv body is kext_reparent in kernel/ext/process.c.
      */
-    root_proc_unlock(pid);
-    proc_nozombie(pid, msg->i.status);
-
-    /* Reparent to pid 1 (priv body is kext_reparent in kernel/ext/process.c).
-     */
-    if ((prp = root_proc_lock(pid))) {
-        rc = process_reparent(pid);
+    if (root_proc(pid)->exit_begun ||
+        proc_nozombie(pid, msg->i.status,
+                      qinfo.flags & RTMUX_FLG_PROC_NOZOMBIE) != EOK) {
         root_proc_unlock(pid);
-    } else {
-        rc = ESRCH;
+        return EOK;
     }
+    rc = process_reparent(pid);
+    root_proc_unlock(pid);
 
     /* The child has left its parent, or is exiting, unwaitable since its status
      * above (ESRCH): a wait of the parent that only it kept waiting, and that

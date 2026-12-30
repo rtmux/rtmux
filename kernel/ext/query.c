@@ -548,20 +548,24 @@ void kext_proc_wait_finalize(void *data)
 
     switch (match) {
     case WEXITED:
-        if (prp->flags & RTMUX_FLG_PROC_WAITINFO) {
-            uint64_t run = prp->running_time;
-
-            parent->kids_running_time += run + prp->kids_running_time;
-            parent->kids_system_time +=
-                process_system_time(prp, run) + prp->kids_system_time;
-            PROC_FLG_CLR(prp, RTMUX_FLG_PROC_WAITINFO);
-            PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITDONE);
+        /* The exit is taken once: by the wait that moves it from WAITINFO to
+         * WAITDONE here. Another that read the same status before that gets 0
+         * and must not report it. A zombie taken is reaped (PROC_CODE_TERM);
+         * one taken before it is a zombie is reaped by its own exit, which
+         * finds WAITDONE.
+         */
+        if (!(prp->flags & RTMUX_FLG_PROC_WAITINFO)) {
+            kap->ret_match = 0;
+            break;
         }
+        parent->kids_running_time += prp->running_time + prp->kids_running_time;
+        parent->kids_system_time +=
+            process_system_time(prp, prp->running_time) + prp->kids_system_time;
+        PROC_FLG_CLR(prp, RTMUX_FLG_PROC_WAITINFO);
+        PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITDONE);
         if (prp->flags & RTMUX_FLG_PROC_ZOMBIE) {
             kap->send_term_notification = 1;
             kap->terming_priority = prp->terming_priority;
-        } else {
-            kap->ret_match = WNOWAIT;
         }
         break;
     case WUNTRACED: /* roottask clears si_signo itself */
@@ -580,9 +584,7 @@ void kext_proc_wait_finalize(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* Set WAITINFO | NOZOMBIE on a process. Roottask stamps siginfo itself; the
- * field names avoid si_*, which <sys/siginfo.h> defines as macros.
- */
+/* Set NOZOMBIE on a detaching process (roottask's proc_nozombie). */
 void kext_proc_nozombie_mark(void *data)
 {
     struct kcall_args_proc_nozombie_mark *kap = data;
@@ -592,20 +594,26 @@ void kext_proc_nozombie_mark(void *data)
     if (!prp)
         return;
 
-    (void) kap->signo;
-    (void) kap->code;
-    (void) kap->si_proc_pid;
-    (void) kap->status;
+    /* No WAITINFO: the process lives on, and a wait must not read it as one
+     * with an exit to take (roottask answers the waits for its detach status
+     * itself). One whose exit began reports that exit instead (EBUSY).
+     */
     kspinlock_lock(&prp->vec_slock);
-    PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITINFO);
+    if (prp->flags & RTMUX_FLG_PROC_TERMING) {
+        kspinlock_unlock(&prp->vec_slock);
+        rcu_read_unlock(&process_rcu);
+        kcall_err(act, EBUSY);
+        return;
+    }
     PROC_FLG_SET(prp, RTMUX_FLG_PROC_NOZOMBIE);
     kspinlock_unlock(&prp->vec_slock);
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);
 }
 
-/* Stamp prp at the start of process exit: TERMING | DESTROYALL | WAITINFO,
- * boundary_addr clamped to VM_KERN_SPACE_BOUNDARY.
+/* Stamp prp at the start of process exit: TERMING | DESTROYALL, WAITINFO unless
+ * a wait took the exit already, boundary_addr clamped to
+ * VM_KERN_SPACE_BOUNDARY.
  */
 void kext_proc_exit_mark(void *data)
 {
@@ -619,7 +627,12 @@ void kext_proc_exit_mark(void *data)
     PROC_FLG_SET(prp, RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL);
     prp->boundary_addr = VM_KERN_SPACE_BOUNDARY;
     (void) kap->exit_status;
-    PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITINFO);
+
+    /* An exit marked a second time (proc_terminate after _exit) may have been
+     * taken in between: it is not offered again.
+     */
+    if (!(prp->flags & RTMUX_FLG_PROC_WAITDONE))
+        PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITINFO);
     kspinlock_unlock(&prp->vec_slock);
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);

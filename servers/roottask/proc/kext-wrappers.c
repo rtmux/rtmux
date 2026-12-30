@@ -647,33 +647,16 @@ int ProcessWaitFinalize(pid_t child_pid,
     return r;
 }
 
-/* ProcessNozombieMark — stamp a child's siginfo + set WAITINFO/NOZOMBIE. (Field
- * names avoid si_*: those are macros from <sys/siginfo.h>.)
- */
-
-/* ProcessNozombieMark — stamp a child's siginfo and set WAITINFO/NOZOMBIE.
- * Wraps __KSYS_PRIV_PROC_NOZOMBIE_MARK; see the struct comment above.
+/* ProcessNozombieMark — set NOZOMBIE on a detaching child, which keeps no
+ * zombie and gives its parent no exit. Wraps __KSYS_PRIV_PROC_NOZOMBIE_MARK.
  * Parameters:
- *   pid           : target child process pid
- *   signo         : signal number to record
- *   code          : signal code to record
- *   pid_for_si    : sending pid recorded in the siginfo
- *   status_for_si : exit status recorded in the siginfo
- * Return value: EOK on success, errno on failure.
+ *   pid : target child process pid
+ * Return value: EOK, EBUSY if its exit began, or ESRCH if pid is gone.
  */
-int ProcessNozombieMark(pid_t pid,
-                        int signo,
-                        int code,
-                        pid_t pid_for_si,
-                        int status_for_si)
+int ProcessNozombieMark(pid_t pid)
 {
-    struct kcall_args_proc_nozombie_mark data;
+    struct kcall_args_proc_nozombie_mark data = {.pid = pid};
 
-    data.pid = pid;
-    data.signo = signo;
-    data.code = code;
-    data.si_proc_pid = pid_for_si;
-    data.status = status_for_si;
     return (int) syscall_priv(__KSYS_PRIV_PROC_NOZOMBIE_MARK, &data);
 }
 

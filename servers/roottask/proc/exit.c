@@ -268,6 +268,68 @@ void proc_exit_init(void)
 }
 
 #ifdef CONFIG_DEBUG_INJECT
+/* PGRP_DEBUG_EXIT_MARK_GATE: the pid whose proc_terminate stops at the gates
+ * before (1) and after (2) the exit mark it makes, the last gate it reached,
+ * and the last one opened. A gate left shut opens after EXIT_MARK_GATE_MS.
+ */
+#define EXIT_MARK_GATE_MS 5000
+
+static _Atomic pid_t mark_gate_pid;
+static _Atomic int mark_gate_reached;
+static _Atomic int mark_gate_open;
+static _Atomic bool mark_gate_timed_out;
+
+/* arg > 0 arms that pid with both gates shut, -1 or -2 opens that gate, 0
+ * disarms (every gate opens).
+ */
+int proc_exit_mark_gate_arm(int arg)
+{
+    if (arg == -1 || arg == -2) {
+        atomic_store(&mark_gate_open, -arg);
+        return EOK;
+    }
+    if (arg < 0)
+        return EINVAL;
+    atomic_store(&mark_gate_reached, 0);
+    atomic_store(&mark_gate_open, 0);
+    atomic_store(&mark_gate_timed_out, false);
+    atomic_store(&mark_gate_pid, arg);
+    return EOK;
+}
+
+/* EOK once the armed exit reached gate stage, EBUSY until then; stage 0 asks
+ * whether every gate held until it was opened (ETIMEDOUT if one gave up).
+ */
+int proc_exit_mark_stage(int stage)
+{
+    if (stage == 0)
+        return atomic_load(&mark_gate_timed_out) ? ETIMEDOUT : EOK;
+    return atomic_load(&mark_gate_reached) >= stage ? EOK : EBUSY;
+}
+
+/* Stop pid's exit at gate n until it is opened or disarmed. No lock is held. */
+static void exit_mark_gate(pid_t pid, int n)
+{
+    static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+
+    if (atomic_load(&mark_gate_pid) != pid)
+        return;
+    atomic_store(&mark_gate_reached, n);
+    for (int ms = 0;
+         atomic_load(&mark_gate_pid) == pid && atomic_load(&mark_gate_open) < n;
+         ms++) {
+        if (ms == EXIT_MARK_GATE_MS) {
+            atomic_store(&mark_gate_timed_out, true);
+            return;
+        }
+        (void) nanosleep(&ts, NULL);
+    }
+}
+#else
+#define exit_mark_gate(pid, n) ((void) 0)
+#endif
+
+#ifdef CONFIG_DEBUG_INJECT
 /* PGRP_DEBUG_EXIT_REAP: the armed pid, how far its exit and its destroy have
  * come, and the pid of the last pass that held the lock, negated if the kernel
  * lost the process meanwhile.
@@ -731,7 +793,9 @@ void proc_terminate_pid(pid_t pid)
         root_proc_record_unlock();
         if (!begun)
             exit_mark_unwaited(pid);
+        exit_mark_gate(pid, 1);
         (void) ProcessExitMark(pid, tmp->siginfo.si_status);
+        exit_mark_gate(pid, 2);
     }
 
     /* No debugger will see this process stop again. */
@@ -834,17 +898,21 @@ void proc_terminate_pid(pid_t pid)
         (void) ProcessExitFinalize(pid);
 
         struct wait_entry **pwap, *wap;
+        bool taken = false;
+
         for (pwap = &parent_tmp->wap; (wap = *pwap);) {
             int status = proc_wait_check(pid, parent_pid, wap, WEXITED);
             if (status > 0) {
                 *pwap = wap->next;
                 proc_object_free(&wait_souls, wap);
 
-                /* Only a waiter that took the status lets the child go. One
-                 * dropped or failed (WNOHANG) or one that only looked (WNOWAIT)
-                 * leaves it for the next, and the child a zombie until then.
+                /* Only a waiter that took the status lets the child go: the
+                 * exit is taken once (WAITDONE), so the reap below destroys it.
+                 * One dropped or failed (WNOHANG) or one that only looked
+                 * (WNOWAIT) leaves it for the next.
                  */
                 if (status == WEXITED) {
+                    taken = true;
                     woke++;
                     break;
                 }
@@ -854,9 +922,13 @@ void proc_terminate_pid(pid_t pid)
         }
 
         /* The waits for this child's stops or continues alone, which it can
-         * report no more, fail now.
+         * report no more, fail now; once its exit is taken, so does every wait
+         * no other child can answer (a recheck that cannot list the children
+         * fails none, so the stop waits go first).
          */
         proc_wait_drop_stops(parent_pid, pid);
+        if (taken)
+            proc_wait_recheck(parent_pid, pid);
         root_proc_unlock(parent_pid);
     }
 
