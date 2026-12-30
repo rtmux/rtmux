@@ -472,6 +472,7 @@ static int eintr_remote_child(void);
 static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
 static int wait_many_child(void);
+static int wait_reserve_child(void);
 static int wait_dead_child(int report_fd);
 static int wait_stop_killed_child(void);
 static int wait_two_child(void);
@@ -507,6 +508,8 @@ int kill_child(int argc, char **argv)
         return eintr_remote_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-many"))
         return wait_many_child();
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-reserve"))
+        return wait_reserve_child();
     if (argc == 3 && !strcmp(argv[1], "--kill-wait-dead"))
         return wait_dead_child(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-sleeper")) {
@@ -2719,6 +2722,116 @@ static int wait_many_child(void)
     if (!rc && (waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD))
         rc = 103; /* a child left over */
     return rc;
+}
+
+static _Atomic int wait_reserve_rc = -2;
+
+static void *wait_reserve_waiter(void *arg)
+{
+    int st;
+
+    wait_reserve_rc =
+        waitpid(*(pid_t *) arg, &st, 0) == -1 ? errno : 0; /* ECHILD wanted */
+    return NULL;
+}
+
+/* The process --kill-wait-reserve runs, with SIGCHLD ignored so that its
+ * children are reaped unwaited: a waitpid for one child beside another, then
+ * the recheck that the first one's kill makes is armed to list the children
+ * with no heap (PGRP_DEBUG_WAIT_LIST_FAIL). The arm takes once the wait is
+ * queued, and the kill comes after it. 0 once the wait failed with ECHILD
+ * within 5 s and a recheck took the arm, 1 if it was still waiting, 2 if it
+ * ended otherwise, 3 if the arm was not taken, 4 or more if the fixture
+ * failed.
+ */
+static int wait_reserve_child(void)
+{
+    static pid_t gone;
+    char *argv[] = {"sleep", "30", NULL};
+    pid_t lasting = -1;
+    pthread_t t;
+    int rc = 4;
+
+    if (signal(SIGCHLD, SIG_IGN) == SIG_ERR ||
+        posix_spawn(&lasting, "/bin/sleep", NULL, NULL, argv, NULL) != 0)
+        return rc;
+    gone = -1;
+    if (posix_spawn(&gone, "/bin/sleep", NULL, NULL, argv, NULL) != 0)
+        goto out;
+    rc = 5;
+    if (pthread_create(&t, NULL, wait_reserve_waiter, &gone) != 0)
+        goto out;
+    rc = 6;
+    for (int i = 0; i < 500; i++) {
+        int err = test_jobctl_debug(PGRP_DEBUG_WAIT_LIST_FAIL, (int) getpid());
+
+        if (err == EOK) {
+            rc = 7;
+            break;
+        }
+        if (err != EBUSY)
+            goto out;
+        sleep_ms(10);
+    }
+    if (rc != 7 || kill(gone, SIGKILL) != 0)
+        goto out;
+    for (int i = 0; i < 500 && wait_reserve_rc == -2; i++)
+        sleep_ms(10);
+    rc = wait_reserve_rc == -2       ? 1
+         : wait_reserve_rc != ECHILD ? 2
+         : test_jobctl_debug(PGRP_DEBUG_WAIT_LIST_FAIL, -(int) getpid()) !=
+                 EOK
+             ? 3
+             : 0;
+out:
+    (void) test_jobctl_debug(PGRP_DEBUG_WAIT_LIST_FAIL, 0);
+    (void) kill(lasting, SIGKILL);
+    if (gone > 0)
+        (void) kill(gone, SIGKILL);
+    return rc;
+}
+
+/* A wait that only a child reaped unwaited kept waiting fails with ECHILD when
+ * that child goes, also when the listing of the parent's other children finds
+ * no heap for a larger buffer (more than the first snapshot holds): the list
+ * has a reserve it takes then. Without one the recheck gave up and the wait
+ * stayed queued for good. A debug-inject stage: the arm needs
+ * CONFIG_DEBUG_INJECT.
+ */
+int test_wait_list_reserve(void)
+{
+    static const char name[] =
+        "waitpid: the recheck lists children with no heap";
+    char *argv[] = {"syscall_testing", "--kill-wait-reserve", NULL};
+    posix_spawnattr_t attr;
+    char why[64];
+    pid_t pid;
+    int st = 0, rc;
+
+    if ((rc = test_jobctl_debug(PGRP_DEBUG_WAIT_LIST_FAIL, 0)) == ENOSYS)
+        return TC_EXIT_SKIP;
+    if (rc != EOK) {
+        test_fail(name, "fixture: the debug call failed");
+        return 1;
+    }
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, &attr, argv, NULL);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        test_fail(name, "fixture: spawn");
+        return 1;
+    }
+    if (!test_waitpid_ms(pid, &st, 15000)) {
+        (void) kill(-pid, SIGKILL);
+        (void) test_kill_reap_ms(pid, &st, 5000);
+        test_fail(name, "fixture: the helper did not end");
+        return 1;
+    }
+    snprintf(why, sizeof why, "helper status 0x%x", (unsigned) st);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
 }
 
 /* A process killed with waits queued: roottask must free them with it. */

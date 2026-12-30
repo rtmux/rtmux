@@ -11,12 +11,82 @@
 #include "externs.h"
 #include "private.h"
 #include "root-process.h"
+#include "root-mutex.h"
 
 #define ROOT_WAIT_OPT_MASK \
     (WEXITED | WUNTRACED | WCONTINUED | WNOHANG | WNOWAIT | RTMUX_WTRAPPED)
 #define WAIT_CHILD_PID_COUNT 256
 
 soul_t wait_souls INITSOUL(-1, struct wait_entry, 2, 8, ~0);
+
+/* A list of a parent's children that needs no heap: what wait_list_children
+ * takes when the heap has no buffer large enough, one caller at a time. It has
+ * room for a child in every process slot. Its mutex comes after the parent's
+ * process lock and before the locks the caller's probes, reaps and replies take
+ * (session_lock, pgtab_lock, ioserv's handle table lock, the allocator's): a
+ * caller with no heap waits for another that had none either, for one list's
+ * probes. It inherits priority (proc_wait_boot).
+ */
+static pthread_mutex_t wait_reserve_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pid_t wait_reserve[ROOT_PROCESS_MAX];
+
+void proc_wait_boot(void)
+{
+    root_mutex_init_pi(&wait_reserve_mutex);
+}
+
+#ifdef CONFIG_DEBUG_INJECT
+/* The parent whose next recheck lists its children as one with more children
+ * than the first snapshot holds and no heap for a larger one would, or 0; and
+ * the last parent that took it (_PROC_JOBCTL_DEBUG, PGRP_DEBUG_WAIT_LIST_FAIL).
+ */
+static _Atomic pid_t wait_list_fail_pid;
+static _Atomic pid_t wait_list_taken_pid;
+
+/* Arm pid once it has a wait queued, so that the recheck the arm is for finds
+ * one (EBUSY until then; 0 disarms), or with -pid ask whether a recheck of
+ * pid's children took the arm: EOK if one did, EBUSY if not.
+ */
+int proc_wait_list_fail_arm(pid_t pid)
+{
+    bool queued;
+
+    if (pid == INT32_MIN)
+        return EINVAL;
+    if (pid < 0)
+        return atomic_load(&wait_list_taken_pid) == -pid ? EOK : EBUSY;
+    if (pid > 0) {
+        if (!root_proc_lock(pid))
+            return ESRCH;
+
+        /* Under the lock, so no recheck drains the queue in between. An arm
+         * that fails leaves none behind from an earlier one.
+         */
+        queued = root_proc(pid)->wap != NULL;
+        atomic_store(&wait_list_fail_pid, queued ? pid : 0);
+        root_proc_unlock(pid);
+        return queued ? EOK : EBUSY;
+    }
+    atomic_store(&wait_list_fail_pid, 0);
+    return EOK;
+}
+
+/* Whether this allocation for pid's children fails: true once for an armed pid,
+ * which disarms it.
+ */
+static bool wait_list_fails(pid_t pid)
+{
+    pid_t armed = pid;
+
+    if (pid <= 0 ||
+        !atomic_compare_exchange_strong(&wait_list_fail_pid, &armed, 0))
+        return false;
+    atomic_store(&wait_list_taken_pid, pid);
+    return true;
+}
+#else
+#define wait_list_fails(pid) false
+#endif
 
 /* wait_unblock — io-unblock handler for a thread blocked in wait().
  *
@@ -346,23 +416,51 @@ int proc_wait_check(pid_t prp_pid,
     return ret_match;
 }
 
+/* Every child of parent_pid in the reserve, which *pids is set to: EOK with the
+ * reserve held, ESRCH if the parent is gone, or EAGAIN if it is full. The
+ * kernel frees a process's slot before it takes it off its parent's list, so a
+ * list in teardown can hold more children than there are slots for a while, and
+ * a full reserve may have left one out. A recheck that meets one leaves its
+ * waits queued, as one with no list at all did: that needs a parent holding
+ * every other slot while more of its children are in teardown.
+ */
+static int wait_list_reserve(pid_t parent_pid, pid_t **pids, size_t *nchildren)
+{
+    int err = EOK;
+
+    root_mutex_lock(&wait_reserve_mutex);
+    if (ProcessListChildren(parent_pid, wait_reserve, ROOT_PROCESS_MAX,
+                            nchildren) != EOK)
+        err = ESRCH;
+    else if (*nchildren == ROOT_PROCESS_MAX)
+        err = EAGAIN;
+    if (err) {
+        pthread_mutex_unlock(&wait_reserve_mutex);
+        return err;
+    }
+    *pids = wait_reserve;
+    return EOK;
+}
+
 /* Every child of parent_pid, in *pids: buf when its count entries hold them,
- * else a heap buffer the caller frees. A snapshot that fills its buffer may
- * have left children out, and one of them may be the child a waiter asks for (a
+ * else a heap buffer, or the reserve when the heap has none large enough;
+ * wait_children_done gives it back. A snapshot that fills its buffer may have
+ * left children out, and one of them may be the child a waiter asks for (a
  * spurious ECHILD) or a zombie it would take: take it again in a buffer twice
  * the size until one has room to spare. A parent has fewer children than there
  * are pids, so this ends.
  *
- * A larger buffer that cannot be had is EAGAIN, not ENOMEM, which wait()
- * documents nowhere: an additional error (XSH 2.3) that says the call may be
- * made again, as poll() says for its own allocation failure. Waiting on what a
- * full snapshot holds instead could miss the asked-for child (a false ECHILD)
- * or a zombie the call should take.
+ * The heap failing is no error: a wait that ended for that (an error no caller
+ * could act on but by asking again) or a recheck that gave up (leaving a wait
+ * no child can answer queued for good) would be wrong. EAGAIN is left for a
+ * reserve that is full (wait_list_reserve). With no_heap the heap is not tried,
+ * as if it had failed (PGRP_DEBUG_WAIT_LIST_FAIL).
  * Return value: EOK, ESRCH if the parent is gone, or EAGAIN.
  */
 static int wait_list_children(pid_t parent_pid,
                               pid_t *buf,
                               size_t count,
+                              bool no_heap,
                               pid_t **pids,
                               size_t *nchildren)
 {
@@ -378,9 +476,18 @@ static int wait_list_children(pid_t parent_pid,
         if (*pids != buf)
             free(*pids);
         count *= 2;
-        if (!(*pids = malloc(count * sizeof **pids)))
-            return EAGAIN;
+        if (no_heap || !(*pids = malloc(count * sizeof **pids)))
+            return wait_list_reserve(parent_pid, pids, nchildren);
     }
+}
+
+/* Give back the list wait_list_children put in pids, buf being the caller's. */
+static void wait_children_done(pid_t *pids, const pid_t *buf)
+{
+    if (pids == wait_reserve)
+        pthread_mutex_unlock(&wait_reserve_mutex);
+    else if (pids != buf)
+        free(pids);
 }
 
 /* proc_wait — handle a _PROC_WAIT message (waitpid / waitid).
@@ -443,7 +550,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
 
     if ((err = wait_list_children(locked_pid, child_pids,
                                   sizeof child_pids / sizeof child_pids[0],
-                                  &pids, &child_count)) != EOK) {
+                                  false, &pids, &child_count)) != EOK) {
         return proc_error(err, locked_pid);
     }
     for (i_child = 0; i_child < child_count; i_child++) {
@@ -459,8 +566,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
         case -1:
             break;
         default:
-            if (pids != child_pids)
-                free(pids);
+            wait_children_done(pids, child_pids);
 
             /* A taken exit is gone: waits queued for it alone end. */
             if (r == WEXITED)
@@ -468,8 +574,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
             return proc_error(IOSERV_NOREPLY, locked_pid);
         }
     }
-    if (pids != child_pids)
-        free(pids);
+    wait_children_done(pids, child_pids);
 
     if (alive == 0) {
         return proc_error(ECHILD, locked_pid);
@@ -481,7 +586,9 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     }
 
     /* nothing waiting, so add to queue sorted so pid match has higher priority.
-     * No room to queue the wait is EAGAIN, as for the child list above.
+     * No room to queue the wait is EAGAIN, which wait() documents nowhere: an
+     * additional error (XSH 2.3) that says the call may be made again, as
+     * poll() says for its own allocation failure.
      */
     if (!(wap = proc_object_alloc(&wait_souls))) {
         return proc_error(EAGAIN, locked_pid);
@@ -593,13 +700,24 @@ void proc_wait_recheck(pid_t parent_pid, pid_t gone_pid)
     pid_t *pids;
     size_t n = 0;
     struct wait_entry *wap, **pwap;
+    bool no_heap;
 
     if (!root_proc_lock(parent_pid))
         return;
-    if (!root_proc(parent_pid)->wap ||
-        wait_list_children(parent_pid, child_pids,
-                           sizeof child_pids / sizeof child_pids[0], &pids,
-                           &n) != EOK) {
+
+    if (!root_proc(parent_pid)->wap) {
+        root_proc_unlock(parent_pid);
+        return;
+    }
+
+    /* An armed recheck starts with room for one child, so that a child fills it
+     * and takes it to the heap, which then fails.
+     */
+    no_heap = wait_list_fails(parent_pid);
+    if (wait_list_children(
+            parent_pid, child_pids,
+            no_heap ? 1 : sizeof child_pids / sizeof child_pids[0], no_heap,
+            &pids, &n) != EOK) {
         root_proc_unlock(parent_pid);
         return;
     }
@@ -620,8 +738,7 @@ void proc_wait_recheck(pid_t parent_pid, pid_t gone_pid)
         }
         wait_fail_echild(parent_pid, pwap);
     }
-    if (pids != child_pids)
-        free(pids);
+    wait_children_done(pids, child_pids);
     root_proc_unlock(parent_pid);
 }
 
