@@ -553,6 +553,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A wait only a child reaped unwaited kept must fail when that child goes,
     # also when its parent's other children cannot be listed on the heap.
     stage suite --wait-list-reserve
+    # A continue reported while a wait that took the one before it is still
+    # finishing is reported too.
+    stage suite --wait-continue-twice
     # A process query served for a caller that holds no process lock must
     # survive the reap of that process.
     stage suite --query-reap-race

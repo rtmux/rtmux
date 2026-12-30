@@ -201,15 +201,73 @@ static bool wait_reply(struct wait_entry *wap,
     return msg_reply(wap->rcvid, 0, &siginfo, sizeof siginfo) != -1;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* PGRP_DEBUG_WAIT_TAKE_GATE: a wait that took the armed child's stop or
+ * continue record stops at gate 1, before it finalizes the report. The child's
+ * stop and continue reports that were wholly recorded (jc_state), and their
+ * notices handled (proc_stop_or_continue), are counted from the arm.
+ */
+static struct proc_gate proc_wait_take_gate = {.gates = 1};
+
+/* Each count with the pid it counts for in its upper half, so one made for a
+ * pid armed before cannot land on a later arm's count.
+ */
+static _Atomic uint64_t wait_take_reports;
+static _Atomic uint64_t wait_take_notices;
+#define WAIT_TAKE_TAG(pid) ((uint64_t) (uint32_t) (pid) << 32)
+
+/* Count a report (jc_state) or a notice of the armed child. */
+void proc_wait_take_count(pid_t pid, bool notice)
+{
+    _Atomic uint64_t *count = notice ? &wait_take_notices : &wait_take_reports;
+    uint64_t v = atomic_load(count);
+
+    while ((pid_t) (v >> 32) == pid &&
+           !atomic_compare_exchange_weak(count, &v, v + 1))
+        ;
+}
+
+/* Arm as proc_gate_arm, the counts from zero. */
+int proc_wait_take_arm(int arg)
+{
+    if (arg > 0) {
+        atomic_store(&wait_take_reports, WAIT_TAKE_TAG(arg));
+        atomic_store(&wait_take_notices, WAIT_TAKE_TAG(arg));
+    }
+    return proc_gate_arm(&proc_wait_take_gate, arg);
+}
+
+/* As proc_gate_stage for 1 and 0; -n, n from 1 to 15, succeeds once n reports
+ * were recorded, -(16 + n) once n notices were handled (EBUSY until then); -16
+ * names no count.
+ */
+int proc_wait_take_stage(int stage)
+{
+    if (stage >= 0)
+        return proc_gate_stage(&proc_wait_take_gate, stage);
+    if (stage < -31 || stage == -16)
+        return EINVAL;
+    _Atomic uint64_t *count =
+        stage >= -15 ? &wait_take_reports : &wait_take_notices;
+    int n = stage >= -15 ? -stage : -stage - 16;
+
+    return n > 0 && (uint32_t) atomic_load(count) >= (uint32_t) n ? EOK : EBUSY;
+}
+
+/* Under the parent's lock. */
+#define wait_take_gate(pid) proc_gate_hold(&proc_wait_take_gate, pid, 1)
+#else
+#define wait_take_gate(pid) ((void) 0)
+#endif
+
 /* proc_wait_check — test one child against a waiter's criteria and, if it
  * matches, unblock the waiter with the child's exit status.
  *
  * Takes pid_t (not process_t*) so the caller never dereferences the
  * kernel-allocated process_t (heap PTE_U=0). All reads come from the
  * process_query_info snapshot; the terminal writes (clear WAITINFO, set
- * WAITDONE, fold cpu times, clear CONTINUED) happen kernel-side via
- * ProcessWaitFinalize, and a reported stop or continue clears its si_signo
- * here, in root_proc.
+ * WAITDONE, fold cpu times) happen kernel-side via ProcessWaitFinalize, and a
+ * reported stop or continue clears its si_signo here, in root_proc.
  *
  * See the return-value legend in the comment block above.
  */
@@ -222,7 +280,6 @@ int proc_wait_check(pid_t prp_pid,
     root_proc_info_t qinfo;
     int send_term_notification = 0;
     unsigned terming_priority = 0;
-    int finalized = EOK;
     int ret_match;
     siginfo_t siginfo;
     bool unwaited, has_status;
@@ -353,6 +410,9 @@ int proc_wait_check(pid_t prp_pid,
     if (msg_info(wap->rcvid, &info) == -1)
         return WNOHANG;
 
+    /* Only an exit is finalized, which may downgrade what is reported. */
+    ret_match = match;
+
     /* A child collected here is gone from its group, and reads as reaped
      * (WAITDONE, so its /proc/<pid>/wait handles read stale), before its waiter
      * is told, so that what the waiter does next (join that group, ask for it,
@@ -366,18 +426,21 @@ int proc_wait_check(pid_t prp_pid,
          * kill, or a later stop or continue, that replaced it since qinfo was
          * read is left in place, and the wait goes on for it.
          */
-        if ((match == WUNTRACED || match == WCONTINUED) &&
-            !root_proc_record_take(prp_pid, rec_code, &qinfo.siginfo))
-            return 0;
-        finalized =
-            ProcessWaitFinalize(prp_pid, parent_pid, match, &ret_match,
-                                &send_term_notification, &terming_priority);
+        if (match == WUNTRACED || match == WCONTINUED) {
+            if (!root_proc_record_take(prp_pid, rec_code, &qinfo.siginfo))
+                return 0;
+            wait_take_gate(prp_pid);
+        }
 
-        /* An exit is taken once. One another wait took since qinfo was read is
-         * not this one's to report, and the child has nothing more to give; nor
-         * has one already gone (ESRCH).
+        /* An exit is taken once, in the kernel. One another wait took since
+         * qinfo was read is not this one's to report, and the child has nothing
+         * more to give; nor has one already gone (ESRCH). A stop or continue
+         * has nothing kernel-side to finalize: its record is the report.
          */
         if (match == WEXITED) {
+            int finalized =
+                ProcessWaitFinalize(prp_pid, parent_pid, match, &ret_match,
+                                    &send_term_notification, &terming_priority);
             if (finalized != EOK || !ret_match)
                 return -1;
             proc_pgrp_reap(prp_pid);
@@ -405,9 +468,6 @@ int proc_wait_check(pid_t prp_pid,
     /* A WNOWAIT report leaves the status in place to be reported again. */
     if (wap->options & WNOWAIT) {
         return WNOWAIT;
-    }
-    if (finalized != EOK) {
-        return match; /* prp gone — caller still treats as matched */
     }
     if (send_term_notification) {
         msg_send_notification(ROOTTASK_COID, (int) terming_priority,
@@ -790,6 +850,7 @@ int proc_stop_or_continue(message_context_t *ctp,
             root_proc_unlock(parent_pid);
         }
         root_proc_unlock(prp_pid);
+        wait_take_count(prp_pid, true);
     }
     return 0;
 }

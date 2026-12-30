@@ -478,6 +478,7 @@ static int wait_stop_killed_child(void);
 static int wait_two_child(void);
 static int wait_detach_child(void);
 static int detach_37_child(void);
+static int cont_twice_child(void);
 static int waitid_bad_args(int with_child);
 
 int kill_child(int argc, char **argv)
@@ -516,6 +517,8 @@ int kill_child(int argc, char **argv)
         sleep(30); /* killed with its group long before */
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--kill-cont-twice"))
+        return cont_twice_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-detach"))
         return wait_detach_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-detach-37"))
@@ -3224,6 +3227,151 @@ int test_wait_exit_once(void)
 out:
     (void) test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, 0);
     (void) test_kill_reap_ms(pid, NULL, 2000);
+    return rc;
+}
+
+/* A job-control report the caller sends about itself (_PROC_JOBCTL_STATE),
+ * from its own thread, so that one held in roottask holds no other.
+ */
+static void *cont_twice_report(void *arg)
+{
+    (void) jc_raw(_PROC_JOBCTL_STATE, 0, (int) (intptr_t) arg, 0, NULL);
+    return NULL;
+}
+
+/* The process --kill-cont-twice runs: for each byte on stdin it reports a
+ * continue about itself, 'c' one it waits out and 'C' one from a thread of its
+ * own that it does not wait for, and answers 'k'; it exits once stdin closes.
+ * The reports change no thread: they only stand for the ones its continues
+ * would send.
+ */
+static int cont_twice_child(void)
+{
+    pthread_t t;
+    char c;
+
+    while (read(0, &c, 1) == 1) {
+        void *event = (void *) (intptr_t) _JOBCTL_CONTINUED;
+
+        if (c == 'c')
+            (void) cont_twice_report(event);
+        else if (pthread_create(&t, NULL, cont_twice_report, event) != 0)
+            return 3;
+        if (write(1, "k", 1) != 1)
+            return 4;
+    }
+    return 0;
+}
+
+static pid_t cont_twice_pid;
+static _Atomic int cont_twice_rc = -2;
+static siginfo_t cont_twice_si;
+
+static void *cont_twice_waiter(void *arg)
+{
+    (void) arg;
+    cont_twice_rc =
+        waitid(P_PID, (id_t) cont_twice_pid, &cont_twice_si, WCONTINUED) == 0
+            ? 0
+            : errno;
+    return NULL;
+}
+
+/* Send the child byte c and read its 'k'. */
+static bool cont_twice_send(int hold, int rfd, char c)
+{
+    char k;
+
+    return write(hold, &c, 1) == 1 && test_read_full(rfd, &k, 1, 5000) &&
+           k == 'k';
+}
+
+/* A continue is reported once per continue. A wait that took one finished it
+ * (ProcessWaitFinalize) by clearing the child's continued flag, which a second
+ * continue reported meanwhile had set again: that continue was then never
+ * reported, its record left without the flag a wait matches. The wait is held
+ * at a gate (PGRP_DEBUG_WAIT_TAKE_GATE) after it took the first continue, while
+ * the child reports a second. In life a stop comes between the two, which
+ * clears the flag the second sets again; it is left out, as the notice of a
+ * stop waits for the parent's lock the gate holds, with the child's held. A
+ * debug-inject stage: the gate needs CONFIG_DEBUG_INJECT.
+ */
+int test_wait_continue_twice(void)
+{
+    static const char name[] =
+        "waitid: a continue reported while one is being taken is reported";
+    static const char *const steps[] = {
+        "gate",        "first continue",  "its notice",          "waiter",
+        "the wait held", "second continue", "its report recorded",
+    };
+    siginfo_t again;
+    int hold, rfd, rc = 1, step = 0, err = 0, code = 0;
+    bool held = false, second = false;
+    pthread_t t;
+    char why[160];
+
+    if (test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, 0) == ENOSYS)
+        return TC_EXIT_SKIP;
+    cont_twice_pid = pipe_spawn("--kill-cont-twice", &hold, &rfd);
+    if (cont_twice_pid < 0) {
+        test_fail(name, "fixture: spawn");
+        return 1;
+    }
+
+    /* The first continue's notice (-17: one handled, which comes after its
+     * report) is handled before the wait is held: it takes the child's lock,
+     * then the parent's, which the gate holds, and would keep the second
+     * continue's report from the child's lock meanwhile. -2: two reports
+     * recorded, flags included.
+     */
+    if ((err = test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, cont_twice_pid)) !=
+            EOK ||
+        (step = 1, !cont_twice_send(hold, rfd, 'c')) ||
+        (step = 2, err = wait_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, -17,
+                                          3000)) != EOK ||
+        (step = 3, err = pthread_create(&t, NULL, cont_twice_waiter, NULL)) !=
+            0 ||
+        (step = 4, err = wait_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, 1,
+                                          5000)) != EOK ||
+        (step = 5, !cont_twice_send(hold, rfd, 'C')) ||
+        (step = 6, err = wait_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, -2,
+                                          3000)) != EOK) {
+        (void) test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, 0);
+        snprintf(why, sizeof why, "fixture: %s failed (%d)", steps[step], err);
+        test_fail(name, why);
+        goto out;
+    }
+
+    /* The second continue is wholly recorded, its flag set: let the first wait
+     * finish.
+     */
+    (void) test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, -1);
+    for (int i = 0; i < 300 && cont_twice_rc == -2; i++)
+        sleep_ms(10);
+    held = test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_STAGE, 0) == EOK;
+    (void) test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, 0);
+    if (cont_twice_rc != -2)
+        code = cont_twice_si.si_code;
+
+    /* The second continue's notice may still be waking the parent's waits. */
+    for (int i = 0; i < 100 && !second; i++) {
+        memset(&again, 0, sizeof again);
+        second = waitid(P_PID, (id_t) cont_twice_pid, &again,
+                        WCONTINUED | WNOHANG) == 0 &&
+                 again.si_pid == cont_twice_pid &&
+                 again.si_code == CLD_CONTINUED;
+        if (!second)
+            sleep_ms(10);
+    }
+    snprintf(why, sizeof why,
+             "first wait rc %d code %d; gate held %d; second continue %s",
+             cont_twice_rc, code, held, second ? "reported" : "lost");
+    rc = !(cont_twice_rc == 0 && code == CLD_CONTINUED && held && second);
+    check(rc == 0, name, why);
+out:
+    (void) close(hold); /* the child exits */
+    (void) close(rfd);
+    (void) test_kill_reap_ms(cont_twice_pid, NULL, 2000);
     return rc;
 }
 

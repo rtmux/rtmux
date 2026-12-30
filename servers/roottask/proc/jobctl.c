@@ -568,6 +568,7 @@ static int jc_state(pid_t pid, int event, int arg)
                               RTMUX_FLG_PROC_STOPPED);
     if (!stopped)
         tmp->jc_stopping = 0;
+    wait_take_count(pid, false);
     root_proc_unlock(pid);
     (void) msg_send_notification(
         ROOTTASK_COID, -1, stopped ? PROC_CODE_STOP : PROC_CODE_CONT, pid);
@@ -667,9 +668,13 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
         if ((unsigned) arg == PGRP_DEBUG_EXIT_REAP)
             return proc_exit_reap_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_EXIT_MARK_GATE)
-            return proc_exit_mark_gate_arm(arg2);
+            return proc_gate_arm(&proc_exit_mark_gate, arg2);
         if ((unsigned) arg == PGRP_DEBUG_EXIT_MARK_STAGE)
-            return proc_exit_mark_stage(arg2);
+            return proc_gate_stage(&proc_exit_mark_gate, arg2);
+        if ((unsigned) arg == PGRP_DEBUG_WAIT_TAKE_GATE)
+            return proc_wait_take_arm(arg2);
+        if ((unsigned) arg == PGRP_DEBUG_WAIT_TAKE_STAGE)
+            return proc_wait_take_stage(arg2);
         if ((unsigned) arg == PGRP_DEBUG_WAIT_LIST_FAIL)
             return proc_wait_list_fail_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)

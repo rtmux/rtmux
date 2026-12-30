@@ -594,12 +594,8 @@ void kext_proc_wait_finalize(void *data)
             kap->terming_priority = prp->terming_priority;
         }
         break;
-    case WUNTRACED: /* roottask clears si_signo itself */
-        break;
-    case WCONTINUED:
-        PROC_FLG_CLR(prp, RTMUX_FLG_PROC_CONTINUED);
-        break;
-    default:
+    default: /* a stop or continue: its record is what a wait takes (roottask)
+              */
         break;
     }
     if (prp != parent)

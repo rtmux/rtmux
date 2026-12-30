@@ -228,7 +228,7 @@ struct kcall_args_proc_list_children {
 struct kcall_args_proc_wait_finalize {
     pid_t child_pid;
     pid_t parent_pid;
-    int match;     /* in: WEXITED / WUNTRACED / RTMUX_WTRAPPED / WCONTINUED */
+    int match;     /* in: WEXITED (roottask finalizes only exits) */
     int ret_match; /* out: possibly downgraded to WNOWAIT */
     int send_term_notification; /* out: 1 if caller should notify term */
     unsigned terming_priority;  /* out: priority of that notification */
