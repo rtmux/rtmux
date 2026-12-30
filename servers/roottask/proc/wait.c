@@ -256,9 +256,59 @@ int proc_wait_take_stage(int stage)
 
 /* Under the parent's lock. */
 #define wait_take_gate(pid) proc_gate_hold(&proc_wait_take_gate, pid, 1)
+
+/* PGRP_DEBUG_WAIT_ENTRY_GATE: the armed pid's first wait request since the arm
+ * stops at gate 1 before it takes its process's lock, and at gate 2 once it was
+ * found current or not, the lock still held; later ones pass.
+ */
+struct proc_gate proc_wait_entry_gate = {.gates = 2};
+
+/* Gate 1 of the pid's first request (the one that finds no gate reached since
+ * the arm); true if this was it. No lock is held.
+ */
+static bool wait_entry_gate(pid_t pid)
+{
+    int none = 0;
+
+    if (atomic_load(&proc_wait_entry_gate.pid) != pid ||
+        !atomic_compare_exchange_strong(&proc_wait_entry_gate.reached, &none,
+                                        1))
+        return false;
+    proc_gate_hold(&proc_wait_entry_gate, pid, 1);
+    return true;
+}
+
+#define wait_entry_checked(pid, first) \
+    ((first) ? proc_gate_hold(&proc_wait_entry_gate, pid, 2) : (void) 0)
 #else
 #define wait_take_gate(pid) ((void) 0)
+#define wait_entry_gate(pid) false
+#define wait_entry_checked(pid, first) ((void) (first))
 #endif
+
+/* Whether the request rcvid names is still the one this thread received under
+ * it. A request held up across its process's exec names, once the thread that
+ * sent it is gone, whichever thread of the new image reuses its number: that
+ * one must not get this request's answer, nor have it queued. Under the
+ * process's lock, which the exec holds until the new image can run, so a
+ * request that is current here stays its sender's until the lock is released.
+ */
+static bool wait_request_current(int rcvid)
+{
+    struct _msg_info info;
+
+    return msg_info(rcvid, &info) != -1 && !(info.flags & RTMUX_MI_STALE);
+}
+
+/* Answer the caller's own request with status, as the dispatcher would, but
+ * before the process's lock is released (wait_request_current), then release
+ * it.
+ */
+static int wait_answer(ioserv_context_t *ctp, int status, pid_t pid)
+{
+    (void) proc_status(ctp, status);
+    return proc_error(IOSERV_NOREPLY, pid);
+}
 
 /* proc_wait_check — test one child against a waiter's criteria and, if it
  * matches, unblock the waiter with the child's exit status.
@@ -578,6 +628,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     size_t child_count = 0;
     size_t i_child;
     int err;
+    bool first, current;
 
     root_trace("proc_wait: ENTER pid=%d idtype=%d id=%ld options=%x\n",
                ctp->info.pid, msg->i.idtype, (long) msg->i.id, msg->i.options);
@@ -588,6 +639,20 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
         ENDIAN_SWAP32(&msg->i.id);
     }
 
+    /* Every answer, a refusal included, is given under the lock, once the
+     * request is known to be current (wait_request_current).
+     */
+    alive = 0;
+    locked_pid = ctp->info.pid;
+    first = wait_entry_gate(locked_pid);
+    if (!(prp = root_proc_lock(locked_pid))) {
+        return EL2HLT;
+    }
+    current = wait_request_current(ctp->rcvid);
+    wait_entry_checked(locked_pid, first);
+    if (!current)
+        return proc_error(IOSERV_NOREPLY, locked_pid);
+
     /* Refuse what no child could change before looking at the children: an
      * unknown idtype, unknown option bits, and a wait for no state change.
      */
@@ -595,23 +660,17 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
          msg->i.idtype != P_PGID) ||
         (msg->i.options & ~ROOT_WAIT_OPT_MASK) ||
         !(msg->i.options & (WEXITED | WSTOPPED | WCONTINUED))) {
-        return EINVAL;
+        return wait_answer(ctp, EINVAL, locked_pid);
     }
     waitl.rcvid = ctp->rcvid;
     waitl.idtype = msg->i.idtype;
     waitl.options = (short) msg->i.options;
     waitl.id = msg->i.id;
 
-    alive = 0;
-    locked_pid = ctp->info.pid;
-    if (!(prp = root_proc_lock(locked_pid))) {
-        return EL2HLT;
-    }
-
     if ((err = wait_list_children(locked_pid, child_pids,
                                   sizeof child_pids / sizeof child_pids[0],
                                   false, &pids, &child_count)) != EOK) {
-        return proc_error(err, locked_pid);
+        return wait_answer(ctp, err, locked_pid);
     }
     for (i_child = 0; i_child < child_count; i_child++) {
         root_trace("proc_wait: pid=%d checking child=%d\n", ctp->info.pid,
@@ -637,12 +696,13 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     wait_children_done(pids, child_pids);
 
     if (alive == 0) {
-        return proc_error(ECHILD, locked_pid);
+        return wait_answer(ctp, ECHILD, locked_pid);
     }
 
     if (waitl.options & WNOHANG) {
         memset(&msg->o, 0x00, sizeof msg->o);
-        return proc_error(IOSERV_PTR(ctp, &msg->o, sizeof msg->o), locked_pid);
+        return wait_answer(ctp, IOSERV_PTR(ctp, &msg->o, sizeof msg->o),
+                           locked_pid);
     }
 
     /* nothing waiting, so add to queue sorted so pid match has higher priority.
@@ -651,7 +711,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
      * poll() says for its own allocation failure.
      */
     if (!(wap = proc_object_alloc(&wait_souls))) {
-        return proc_error(EAGAIN, locked_pid);
+        return wait_answer(ctp, EAGAIN, locked_pid);
     }
     for (pwap = &root_proc(locked_pid)->wap; (waitl.next = *pwap);
          pwap = &waitl.next->next) {
@@ -677,7 +737,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
 
         *pwap = wap->next;
         proc_object_free(&wait_souls, wap);
-        return proc_error(err, locked_pid);
+        return wait_answer(ctp, err, locked_pid);
     }
     return proc_error(IOSERV_NOREPLY, locked_pid);
 }
