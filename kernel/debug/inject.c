@@ -2050,6 +2050,29 @@ void inject_sync_probed_window(const thread_t *act)
     inject_stall_once(STALL_SYNC_PROBED, act->process, NULL);
 }
 
+/* HOLD_REAP: the pid armed, and the time at which its hold ends. */
+static atomic_int reap_hold_pid;
+static atomic_ullong reap_hold_end;
+
+bool inject_reap_held(const process_t *prp)
+{
+    return prp &&
+           atomic_load_explicit(&reap_hold_pid, memory_order_acquire) ==
+               (int) prp->pid &&
+           r_time() <
+               atomic_load_explicit(&reap_hold_end, memory_order_relaxed);
+}
+
+/* DROP_DEATH_NOTICE: the pid armed, 0 when taken. */
+static atomic_int drop_death_notice;
+
+bool inject_drop_death_notice(const process_t *prp)
+{
+    int pid = (int) prp->pid;
+
+    return atomic_compare_exchange_strong(&drop_death_notice, &pid, 0);
+}
+
 /* thread_create: new thread published, not yet counted active. */
 INJECT_PRP_HOOK(inject_thread_create_published,
                 STALL_THREAD_CREATE,
@@ -4037,6 +4060,29 @@ void kext_debug_inject(void *data)
         if (arg1)
             atomic_store_explicit(&ss_watched, arg0 << 32 | arg1,
                                   memory_order_release);
+        ret = EOK;
+        break;
+    case INJECT_OP_DROP_DEATH_NOTICE:
+        if (arg0 > INT32_MAX) {
+            ret = EINVAL;
+            break;
+        }
+        ret = EOK;
+        if (arg0)
+            atomic_store(&drop_death_notice, (int) arg0);
+        else if (atomic_load(&drop_death_notice))
+            ret = EAGAIN;
+        break;
+    case INJECT_OP_HOLD_REAP:
+        if (!inject_stall_args_valid(arg0, arg1) || arg0 == 0) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&reap_hold_pid, 0, memory_order_relaxed);
+        atomic_store_explicit(
+            &reap_hold_end, r_time() + arg1 * (qtimeptr->cycles_per_sec / 1000),
+            memory_order_relaxed);
+        atomic_store_explicit(&reap_hold_pid, (int) arg0, memory_order_release);
         ret = EOK;
         break;
     case INJECT_OP_SWITCH_UNBLOCK:

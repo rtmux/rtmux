@@ -565,6 +565,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # An exec given up in its first step must leave the caller able to start
     # threads and exec.
     stage suite --exec-abandon
+    # A dropped last-thread notification: roottask must find the process and end
+    # it, and must not take a slow reap for one.
+    stage suite --lost-death-notice
     if test -z "$failed"; then
         echo "RTMux debug-inject: PASS"
     else

@@ -151,6 +151,7 @@
     "stall-xfer-store PID MS | stall-pi-walk-owner PID MS | "                  \
     "stall-pi-cycle-confirm PID MS | stall-sync-keyed PID MS | "               \
     "stall-sync-probed PID MS | "                                              \
+    "drop-death-notice PID | hold-reap PID MS | "                              \
     "fail-cred-alloc PID | "                                                   \
     "soul-grow POOL PID | soul-grow-status"
 
@@ -5323,6 +5324,19 @@ static int applet_inject(int argc, char **argv)
                              ? INJECT_OP_STALL_PI_WALK_OWNER
                              : INJECT_OP_STALL_PI_CYCLE_CONFIRM,
                          pid, ms);
+    } else if (argc == 3 && !strcmp(argv[1], "drop-death-notice")) {
+        uint64_t pid;
+
+        if (inject_parse_u64(argv[2], &pid))
+            return 2;
+        rc = inject_call(INJECT_OP_DROP_DEATH_NOTICE, pid, 0);
+    } else if (argc == 4 && !strcmp(argv[1], "hold-reap")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_HOLD_REAP, pid, ms);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-sync-keyed") ||
                              !strcmp(argv[1], "stall-sync-probed"))) {
         uint64_t pid, ms;

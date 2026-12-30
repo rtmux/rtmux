@@ -2047,6 +2047,9 @@ static void test_sys_kstats(void)
               kstats_get(snap, "exit.reap_max_ns") >= 0 &&
               kstats_get(snap, "exit.reap_over_100ms") >= 0 &&
               kstats_get(snap, "exit.terminate_repeats") >= 0 &&
+              /* A dropped notice needs the inject image; 0 anywhere else. */
+              (inject_image ? kstats_get(snap, "exit.lost_notices") >= 0
+                            : kstats_get(snap, "exit.lost_notices") == 0) &&
               kstats_get(snap, "loader.fds") >= 0 &&
               kstats_get(snap, "loader.fd_calls") >=
                   kstats_get(snap, "loader.fds") &&
@@ -2066,7 +2069,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "timer.expiry.walk_instret") >= 0 &&
               kstats_get(snap, "timer.expiry.recompute_instret") >= 0 &&
               kstats_get(snap, "timer.expiry.drain_instret") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 62 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 63 +
                               (size_t) rt_heap + (size_t) precheck_fields +
                               (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",

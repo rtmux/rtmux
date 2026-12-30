@@ -1225,6 +1225,8 @@ static void thread_notify_last_out(process_t *prp)
     pid_t pid = prp->pid; /* prp may be freed once roottask is readied */
     int nrc;
 
+    if (inject_drop_death_notice(prp))
+        return;
     proc_threads_destroyed(prp, &ev);
     nrc = sigevent_notification_roottask_reserved(
         ev.sigev_code, (unsigned) ev.sigev_priority,
@@ -1310,7 +1312,8 @@ static bool thread_reap_ready(thread_t *thp)
     uint64_t online = cpu_online_snapshot();
     bool active = false;
 
-    if (__atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE) != 0)
+    if (__atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE) != 0 ||
+        inject_reap_held(thp->process))
         return false;
     for (unsigned cpu = 0; cpu < num_processors; cpu++) {
         if (!cpu_in_mask(online, cpu) ||
@@ -1854,6 +1857,7 @@ void rdecl thread_destroy(thread_t *thp)
         if (kopt.disable_timer) {
             rcu_sched_synchronize();
         } else if (!rcu_sched_try_synchronize(THREAD_REAP_WAIT_NS, &gp) ||
+                   inject_reap_held(prp) ||
                    (sched_set_handed(thp) &&
                     __atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE))) {
             thread_reap_queue(thp, &gp);

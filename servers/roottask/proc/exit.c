@@ -624,9 +624,8 @@ void proc_terminate_pid(pid_t pid)
         }
 
         if (qinfo_term.num_total_threads != 0) {
-            /* Threads still alive — not ready for cleanup yet.
-             * num_total_threads = threads.nentries - threads.nfree was the
-             * original check (inverted: alive when != 0).
+            /* A thread is alive or still being reaped: the notice sent when the
+             * last one is gone runs the cleanup.
              */
             root_proc_unlock(pid);
             return;
@@ -675,7 +674,8 @@ void proc_terminate_pid(pid_t pid)
                 proc_terminate_reap(pid, false);
             return;
         }
-        root_proc(pid)->cleanup = ROOT_CLEANUP_RUNNING;
+        __atomic_store_n(&root_proc(pid)->cleanup, ROOT_CLEANUP_RUNNING,
+                         __ATOMIC_RELAXED);
     }
 
     root_trace("proc_terminate: pid=%d abnormal cleanup\n", pid);
@@ -877,7 +877,8 @@ void proc_terminate_pid(pid_t pid)
     unwaited =
         __atomic_load_n(&root_proc(pid)->reap_unwaited, __ATOMIC_ACQUIRE);
     if (root_proc_lock(pid)) {
-        root_proc(pid)->cleanup = ROOT_CLEANUP_DONE;
+        __atomic_store_n(&root_proc(pid)->cleanup, ROOT_CLEANUP_DONE,
+                         __ATOMIC_RELAXED);
         root_proc_unlock(pid);
     }
     proc_terminate_reap(pid, woke > 0);

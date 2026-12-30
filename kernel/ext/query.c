@@ -70,6 +70,20 @@ void kext_query_object_done(void *data)
     rcu_read_unlock(&process_rcu); /* no KSTATUS: the caller is void */
 }
 
+/* The threads of prp that have left the vector and are still being reaped:
+ * while there are any, its last-thread notification is not yet due. Read under
+ * the lock a thread leaves the vector under, once none is left there.
+ */
+static __attribute__((noinline, cold)) uint32_t threads_in_reap(process_t *prp)
+{
+    uint32_t n;
+
+    kspinlock_lock(&prp->vec_slock);
+    n = prp->reap_inflight;
+    kspinlock_unlock(&prp->vec_slock);
+    return n;
+}
+
 /* Snapshot the kernel-half process_t fields into roottask's buffer (layout in
  * private/root-proc-info.h). The read is lockless except for the rlimit arrays,
  * so a field the target mutates concurrently may be torn; every field is
@@ -82,6 +96,7 @@ void kext_proc_query(void *data)
     thread_t *act = get_active_thread(get_cpunum());
     process_t *prp = lookup_pid_rcu(kap->pid);
     root_proc_info_t *out = kap->info;
+    uint32_t threads;
 
     if (!prp || !out) {
         rcu_read_unlock(&process_rcu);
@@ -102,7 +117,10 @@ void kext_proc_query(void *data)
     }
     out->flags = __atomic_load_n(&prp->flags, __ATOMIC_RELAXED);
     out->num_active_threads = prp->num_active_threads;
-    out->num_total_threads = prp->threads.nentries - prp->threads.nfree;
+    threads = prp->threads.nentries - prp->threads.nfree;
+    if (threads == 0)
+        threads = threads_in_reap(prp);
+    out->num_total_threads = threads;
     out->terming_priority = prp->terming_priority;
     out->process_priority = prp->process_priority;
     out->may_set_priv_priority = (prp->priv_caps & RTMUX_PRIV_CAP_SCHED) != 0;
@@ -128,14 +146,22 @@ void kext_proc_query(void *data)
      * spinlock held.
      */
     {
-        unsigned long soft[RLIM_NLIMITS], hard[RLIM_NLIMITS];
+        /* The hard limits follow the soft ones on both sides: one copy each. */
+        unsigned long limits[2 * RLIM_NLIMITS];
 
+        _Static_assert(
+            offsetof(process_t, rlimit_vals_hard) ==
+                    offsetof(process_t, rlimit_vals_soft) + sizeof limits / 2 &&
+                offsetof(root_proc_info_t, rlimit_vals_hard) ==
+                    offsetof(root_proc_info_t, rlimit_vals_soft) +
+                        sizeof limits / 2,
+            "the hard limits do not follow the soft ones");
         kspinlock_lock(&prp->vec_slock);
-        memcpy(soft, prp->rlimit_vals_soft, sizeof soft);
-        memcpy(hard, prp->rlimit_vals_hard, sizeof hard);
+        memcpy(limits, (char *) prp + offsetof(process_t, rlimit_vals_soft),
+               sizeof limits);
         kspinlock_unlock(&prp->vec_slock);
-        memcpy(out->rlimit_vals_soft, soft, sizeof soft);
-        memcpy(out->rlimit_vals_hard, hard, sizeof hard);
+        memcpy((char *) out + offsetof(root_proc_info_t, rlimit_vals_soft),
+               limits, sizeof limits);
     }
 
     if (prp->cred) {

@@ -62,7 +62,8 @@ static void sleep_msec(unsigned msec)
  *
  * Once roottask is serving, emit a single '+' to the kernel console every five
  * seconds via the __KSYS_PRIV_HEARTBEAT privileged call — a simple liveness
- * signal that the PRIV path stays alive. Parameters:
+ * signal that the PRIV path stays alive. Then look for processes whose end was
+ * never reported (proc_reaper_pass). Parameters:
  *   arg : unused
  * Return value: never returns.
  */
@@ -72,6 +73,7 @@ static void *root_heartbeat_thread(void *arg)
     for (;;) {
         sleep_msec(5000);
         (void) syscall_priv(__KSYS_PRIV_HEARTBEAT, NULL);
+        proc_reaper_pass();
     }
     return NULL;
 }

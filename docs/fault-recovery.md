@@ -25,6 +25,11 @@ Every recoverable fault decision has these fields:
   force-ready waiters, but it must not allocate dynamically to decide the fault.
 - A user thread that takes an unrecoverable CPU exception is reported through
   wait status before the parent can reap it.
+- A process whose last thread is gone is ended by one kernel notification. Were
+  it lost, roottask's heartbeat finds the process and sends the notice again: a
+  pass every five seconds asks about at most 256 processes, and one found with no
+  thread and no cleanup on two passes running is taken as lost. With up to 256
+  processes that takes 5 to 10 seconds, and 5 more for each further 256.
 - Capability denial returns an errno and leaves object authority unchanged.
 - Service restart is user-mode policy. A replacement service must reacquire its
   resources and publish a fresh generation; stale handles must fail closed.
