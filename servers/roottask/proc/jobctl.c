@@ -670,6 +670,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_exit_mark_gate_arm(arg2);
         if ((unsigned) arg == PGRP_DEBUG_EXIT_MARK_STAGE)
             return proc_exit_mark_stage(arg2);
+        if ((unsigned) arg == PGRP_DEBUG_WAIT_LIST_FAIL)
+            return proc_wait_list_fail_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
             return proc_spawn_no_loader_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_QUERY_STALL)

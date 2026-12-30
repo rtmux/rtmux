@@ -233,6 +233,7 @@ void root_process_init(pid_t pid, pid_t parent_pid)
     if (pid == ROOTTASK_PID) {
         root_mutex_init_pi(&session_lock);
         root_mutex_init_pi(&record_lock);
+        proc_wait_boot();
     }
 
     session_t *sep = NULL;

@@ -5945,7 +5945,10 @@ The rows below are the segments gated so far:
   `__libc_timeout_arm`, and rose to 9307 when it came to saturate its deadline
   (a negative check and two bound compares) rather than wrap a far one, and
   fell to 9287 when the kernel came to read the semaphore through
-  `sync-word.h`, whose inline accesses replaced a call;
+  `sync-word.h`, whose inline accesses replaced a call, and to 9280 with no
+  change to the kernel when roottask came to keep a static reserve for listing
+  a parent's children (the timer-disarm-earliest rows moved with it, 909 to 902
+  and 921 to 920): where the system's own timers fall still moves these rows;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -6125,7 +6128,7 @@ The rows below are the segments gated so far:
   and 1024 other timers armed far behind it. Disarming the earliest timer
   rebuilds the cached earliest deadline by a walk that stops at the first
   hardware timer of each of the wheel's sorted slots, so its count does not
-  grow with the armed count (909 with 1 other armed, 921 with 16, 128 and
+  grow with the armed count (902 with 1 other armed, 920 with 16, 128 and
   1024); disarming a timer behind the others walks nothing and costs 832 at
   any load. The arm rows put a timer in the middle of the others, which the
   sorted insert reaches by a walk from the slot's ends, so they grow (1027,
@@ -6189,7 +6192,12 @@ The rows below are the segments gated so far:
   each fire also puts its timer back on the wheel inside the walk
   (`timer_rearm`, a sorted insert into the slot a second on, which holds the
   timers that fire put back before it): 1 slot, 51 timers, 51 fires, and a walk
-  of 10591 against 6525, about 80 more a fire. The probe reads the record before
+  of 10591 against 6525, about 80 more a fire. The periodic rebuild rose from
+  83 to 84 with no change to the kernel when roottask came to keep a static
+  reserve for listing a parent's children: the rebuild reads every slot of
+  every queue the system's own timers occupy, and where they fall moves with
+  the boot's timing, so these recompute rows can move by a few instructions
+  with a change that adds no work on the path. The probe reads the record before
   and after each sample, and a sample is dropped unless a newer expiry was
   published (two for a burst: its pacing timer's and its own), no timer was
   armed on a queue other than the current monotonic one as the expiry began
@@ -6390,9 +6398,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9287
-p99-count: 9287
-budget-count: 9287
+max-count: 9280
+p99-count: 9280
+budget-count: 9280
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6409,9 +6417,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9287
-p99-count: 9287
-budget-count: 9287
+max-count: 9280
+p99-count: 9280
+budget-count: 9280
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6751,9 +6759,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 909
-p99-count: 909
-budget-count: 909
+max-count: 902
+p99-count: 902
+budget-count: 902
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6770,9 +6778,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 921
-p99-count: 921
-budget-count: 921
+max-count: 920
+p99-count: 920
+budget-count: 920
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6789,9 +6797,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 921
-p99-count: 921
-budget-count: 921
+max-count: 920
+p99-count: 920
+budget-count: 920
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6808,9 +6816,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 921
-p99-count: 921
-budget-count: 921
+max-count: 920
+p99-count: 920
+budget-count: 920
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7017,9 +7025,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 83
-p99-count: 83
-budget-count: 83
+max-count: 84
+p99-count: 84
+budget-count: 84
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7126,7 +7134,7 @@ slots, whatever the armed count:
 
 | Armed timers besides the one disarmed | 1 | 16 | 128 | 1024 |
 | --- | --- | --- | --- | --- |
-| Disarm of the earliest timer | 909 | 921 | 921 | 921 |
+| Disarm of the earliest timer | 902 | 920 | 920 | 920 |
 | The walk alone | 77 | 89 | 89 | 89 |
 | Arm into the middle | 1027 | 1063 | 1315 | 3277 |
 | Clock interrupt that fires a timer (lowest of 40, not gated) | 1825 | 1837 | 1837 | 1837 |

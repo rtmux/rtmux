@@ -150,9 +150,10 @@ int vm_fd_relocked_query(int arg);          /* PGRP_DEBUG_FDMEM_RELOCKED */
 int vm_map_hold_arm(pid_t pid, bool early); /* PGRP_DEBUG_MAP_HOLD(_EARLY) */
 int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
-int proc_exit_reap_arm(pid_t pid);    /* PGRP_DEBUG_EXIT_REAP */
-int proc_exit_mark_gate_arm(int arg); /* PGRP_DEBUG_EXIT_MARK_GATE */
-int proc_exit_mark_stage(int stage);  /* PGRP_DEBUG_EXIT_MARK_STAGE */
+int proc_exit_reap_arm(pid_t pid);      /* PGRP_DEBUG_EXIT_REAP */
+int proc_exit_mark_gate_arm(int arg);   /* PGRP_DEBUG_EXIT_MARK_GATE */
+int proc_exit_mark_stage(int stage);    /* PGRP_DEBUG_EXIT_MARK_STAGE */
+int proc_wait_list_fail_arm(pid_t pid); /* PGRP_DEBUG_WAIT_LIST_FAIL */
 void proc_exit_reap_meet(pid_t pid);
 int proc_spawn_no_loader_arm(pid_t pid); /* PGRP_DEBUG_SPAWN_NO_LOADER */
 int root_process_query_stall_arm(int arg, pid_t caller); /* QUERY_STALL */
