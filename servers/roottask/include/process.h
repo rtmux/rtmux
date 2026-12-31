@@ -151,9 +151,17 @@ int vm_map_hold_arm(pid_t pid, bool early); /* PGRP_DEBUG_MAP_HOLD(_EARLY) */
 int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
 int proc_exit_reap_arm(pid_t pid);      /* PGRP_DEBUG_EXIT_REAP */
-int proc_exit_mark_gate_arm(int arg);   /* PGRP_DEBUG_EXIT_MARK_GATE */
-int proc_exit_mark_stage(int stage);    /* PGRP_DEBUG_EXIT_MARK_STAGE */
 int proc_wait_list_fail_arm(pid_t pid); /* PGRP_DEBUG_WAIT_LIST_FAIL */
+/* Debug gates (struct proc_gate, root-process.h). */
+struct proc_gate;
+extern struct proc_gate proc_exit_mark_gate; /* PGRP_DEBUG_EXIT_MARK_* */
+int proc_gate_arm(struct proc_gate *g, int arg);
+int proc_gate_stage(struct proc_gate *g, int stage);
+void proc_gate_hold(struct proc_gate *g, pid_t pid, int n);
+int proc_wait_take_arm(int arg);     /* PGRP_DEBUG_WAIT_TAKE_GATE */
+int proc_wait_take_stage(int stage); /* PGRP_DEBUG_WAIT_TAKE_STAGE */
+void proc_wait_take_count(pid_t pid, bool notice);
+#define wait_take_count(pid, notice) proc_wait_take_count(pid, notice)
 void proc_exit_reap_meet(pid_t pid);
 int proc_spawn_no_loader_arm(pid_t pid); /* PGRP_DEBUG_SPAWN_NO_LOADER */
 int root_process_query_stall_arm(int arg, pid_t caller); /* QUERY_STALL */
@@ -166,6 +174,7 @@ int mm_sync_fail_arm(int stage); /* PGRP_DEBUG_MSYNC_FAIL */
 #define proc_pgrp_window(where) ((void) 0)
 #define proc_pgrp_loader_window(where, parent) ((void) 0)
 #define root_process_query_stall_claim(pid, client) ((void) 0)
+#define wait_take_count(pid, notice) ((void) 0)
 #endif
 
 /* session.c: a process's link on its session ends, and with the last one the

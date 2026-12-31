@@ -694,6 +694,14 @@ enum {
  * second, and 0 disarms. EXIT_MARK_STAGE with arg2 1 or 2 succeeds once that
  * gate is reached (EBUSY until then); with arg2 0 it succeeds if every gate
  * held until opened and fails with ETIMEDOUT if one gave up.
+ *
+ * WAIT_TAKE_GATE: arg2 names a pid whose stop or continue, once a wait took its
+ * record, is held at gate 1 before the wait finalizes it, with the parent's
+ * lock held, until opened (-1) or five seconds pass; 0 disarms. WAIT_TAKE_STAGE
+ * answers as EXIT_MARK_STAGE does for 1 and 0; with arg2 -n (n up to 15) it
+ * succeeds once n stop or continue reports of the pid since the arm were
+ * wholly recorded, flags included, and with -(16 + n) once the notices of n
+ * were handled (EBUSY until then).
  */
 #define PGRP_DEBUG_SELECTORS(W, S)    \
     W(PGRP_WINDOW_NONE, 0)            \
@@ -729,7 +737,9 @@ enum {
     S(PGRP_DEBUG_REAPED, 22)          \
     S(PGRP_DEBUG_WAIT_LIST_FAIL, 23)  \
     S(PGRP_DEBUG_EXIT_MARK_GATE, 24)  \
-    S(PGRP_DEBUG_EXIT_MARK_STAGE, 25)
+    S(PGRP_DEBUG_EXIT_MARK_STAGE, 25) \
+    S(PGRP_DEBUG_WAIT_TAKE_GATE, 26)  \
+    S(PGRP_DEBUG_WAIT_TAKE_STAGE, 27)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

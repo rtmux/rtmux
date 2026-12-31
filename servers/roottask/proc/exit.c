@@ -268,63 +268,65 @@ void proc_exit_init(void)
 }
 
 #ifdef CONFIG_DEBUG_INJECT
-/* PGRP_DEBUG_EXIT_MARK_GATE: the pid whose proc_terminate stops at the gates
- * before (1) and after (2) the exit mark it makes, the last gate it reached,
- * and the last one opened. A gate left shut opens after EXIT_MARK_GATE_MS.
- */
-#define EXIT_MARK_GATE_MS 5000
+/* A gate left shut opens after this long. */
+#define PROC_GATE_MS 5000
 
-static _Atomic pid_t mark_gate_pid;
-static _Atomic int mark_gate_reached;
-static _Atomic int mark_gate_open;
-static _Atomic bool mark_gate_timed_out;
-
-/* arg > 0 arms that pid with both gates shut, -1 or -2 opens that gate, 0
- * disarms (every gate opens).
+/* PGRP_DEBUG_EXIT_MARK_GATE: proc_terminate stops at gates before (1) and after
+ * (2) the exit mark it makes.
  */
-int proc_exit_mark_gate_arm(int arg)
+struct proc_gate proc_exit_mark_gate = {.gates = 2};
+
+/* arg > 0 arms that pid with every gate shut, -n opens gate n (up to g->gates),
+ * 0 disarms (every gate opens).
+ */
+int proc_gate_arm(struct proc_gate *g, int arg)
 {
-    if (arg == -1 || arg == -2) {
-        atomic_store(&mark_gate_open, -arg);
+    if (arg < -g->gates)
+        return EINVAL;
+    if (arg < 0) {
+        atomic_store(&g->open, -arg);
         return EOK;
     }
-    if (arg < 0)
-        return EINVAL;
-    atomic_store(&mark_gate_reached, 0);
-    atomic_store(&mark_gate_open, 0);
-    atomic_store(&mark_gate_timed_out, false);
-    atomic_store(&mark_gate_pid, arg);
+    atomic_store(&g->reached, 0);
+    atomic_store(&g->open, 0);
+    atomic_store(&g->timed_out, false);
+    atomic_store(&g->pid, arg);
     return EOK;
 }
 
-/* EOK once the armed exit reached gate stage, EBUSY until then; stage 0 asks
- * whether every gate held until it was opened (ETIMEDOUT if one gave up).
+/* EOK once the armed pid reached gate stage, EBUSY until then; stage 0 asks
+ * whether every gate held until it was opened (ETIMEDOUT if one gave up). A
+ * stage the gate does not have is EINVAL.
  */
-int proc_exit_mark_stage(int stage)
+int proc_gate_stage(struct proc_gate *g, int stage)
 {
+    if (stage < 0 || stage > g->gates)
+        return EINVAL;
     if (stage == 0)
-        return atomic_load(&mark_gate_timed_out) ? ETIMEDOUT : EOK;
-    return atomic_load(&mark_gate_reached) >= stage ? EOK : EBUSY;
+        return atomic_load(&g->timed_out) ? ETIMEDOUT : EOK;
+    return atomic_load(&g->reached) >= stage ? EOK : EBUSY;
 }
 
-/* Stop pid's exit at gate n until it is opened or disarmed. No lock is held. */
-static void exit_mark_gate(pid_t pid, int n)
+/* Hold pid at gate n until it is opened or the gate disarmed. */
+void proc_gate_hold(struct proc_gate *g, pid_t pid, int n)
 {
     static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
 
-    if (atomic_load(&mark_gate_pid) != pid)
+    if (atomic_load(&g->pid) != pid)
         return;
-    atomic_store(&mark_gate_reached, n);
-    for (int ms = 0;
-         atomic_load(&mark_gate_pid) == pid && atomic_load(&mark_gate_open) < n;
+    atomic_store(&g->reached, n);
+    for (int ms = 0; atomic_load(&g->pid) == pid && atomic_load(&g->open) < n;
          ms++) {
-        if (ms == EXIT_MARK_GATE_MS) {
-            atomic_store(&mark_gate_timed_out, true);
+        if (ms == PROC_GATE_MS) {
+            atomic_store(&g->timed_out, true);
             return;
         }
         (void) nanosleep(&ts, NULL);
     }
 }
+
+/* No lock is held. */
+#define exit_mark_gate(pid, n) proc_gate_hold(&proc_exit_mark_gate, pid, n)
 #else
 #define exit_mark_gate(pid, n) ((void) 0)
 #endif

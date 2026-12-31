@@ -402,4 +402,18 @@ void root_process_query_policy(pid_t pid, root_proc_info_t *info);
 struct kcall_args_soul_stats;
 int soul_stats(struct kcall_args_soul_stats *args);
 
+#ifdef CONFIG_DEBUG_INJECT
+/* A debug gate: an armed pid is held at each of its gates (1 to gates) it
+ * reaches until a test opens that gate or PROC_GATE_MS pass (proc_gate_*,
+ * proc/exit.c).
+ */
+struct proc_gate {
+    int gates;
+    _Atomic pid_t pid;
+    _Atomic int reached;
+    _Atomic int open;
+    _Atomic bool timed_out;
+};
+#endif
+
 #endif /* _ROOTTASK_ROOT_PROCESS_H */
