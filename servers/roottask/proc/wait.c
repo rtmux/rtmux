@@ -263,20 +263,8 @@ int proc_wait_take_stage(int stage)
  */
 struct proc_gate proc_wait_entry_gate = {.gates = 2};
 
-/* Gate 1 of the pid's first request (the one that finds no gate reached since
- * the arm); true if this was it. No lock is held.
- */
-static bool wait_entry_gate(pid_t pid)
-{
-    int none = 0;
-
-    if (atomic_load(&proc_wait_entry_gate.pid) != pid ||
-        !atomic_compare_exchange_strong(&proc_wait_entry_gate.reached, &none,
-                                        1))
-        return false;
-    proc_gate_hold(&proc_wait_entry_gate, pid, 1);
-    return true;
-}
+/* Gate 1 of the pid's first request; true if this was it. No lock is held. */
+#define wait_entry_gate(pid) proc_gate_first(&proc_wait_entry_gate, pid)
 
 #define wait_entry_checked(pid, first) \
     ((first) ? proc_gate_hold(&proc_wait_entry_gate, pid, 2) : (void) 0)

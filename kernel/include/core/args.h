@@ -88,6 +88,7 @@ typedef union kcall_args {
         KARGSLOT(int32_t status);
         KARGSLOT(iov_t *smsg);
         KARGSLOT(int32_t sparts);
+        KARGSLOT(uint32_t flags); /* RTMUX_REPLY_OWN (msg_request_current) */
     } msg_replyv;
 
     struct kcall_args_msg_readv {
@@ -149,6 +150,7 @@ typedef union kcall_args {
     struct kcall_args_msg_error {
         KARGSLOT(int32_t rcvid);
         KARGSLOT(int32_t err);
+        KARGSLOT(uint32_t flags); /* as msg_replyv's */
     } msg_error;
 
     struct kcall_args_msg_current {

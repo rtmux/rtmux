@@ -251,6 +251,7 @@ int test_wait_exit_once(void);
 int test_wait_list_reserve(void);
 int test_wait_continue_twice(void);
 int test_wait_exec_reuse(void);
+int test_rlimit_exec_reuse(void);
 int query_reap_race(void);
 bool proc_zombie_within(pid_t pid, int ms);
 int exit_reap_race(void);

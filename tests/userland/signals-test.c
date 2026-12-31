@@ -34,6 +34,7 @@
 #include <sys/poll.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/states.h>
 #include <sys/rtmux-core.h>
@@ -1508,11 +1509,12 @@ static void test_sigchld_reap(const char *name,
         }
         started = 1;
         snprintf(what, sizeof what, "%s: waitpid blocks while it runs", name);
-        /* Blocked in roottask; the margin after it is for roottask to queue
-         * the wait, which no state shows, so that the reap below finds it
-         * queued rather than failing a later wait at its start. It makes that
-         * likely, not certain: a wait that comes after the reap fails with
-         * ECHILD at its start and passes too.
+
+        /* Blocked in roottask; the margin after it is for roottask to queue the
+         * wait, which no state shows, so that the reap below finds it queued
+         * rather than failing a later wait at its start. It makes that likely,
+         * not certain: a wait that comes after the reap fails with ECHILD at
+         * its start and passes too.
          */
         check(test_thread_blocked(thr, STATE_REPLY) &&
                   !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE),
@@ -1957,8 +1959,8 @@ static int eintr_state(int kind)
     }
 }
 
-/* Start a worker of the given kind and wait until it is blocked in the call.
- * A fixed pause used to stand in for that wait, and a worker a loaded host held
+/* Start a worker of the given kind and wait until it is blocked in the call. A
+ * fixed pause used to stand in for that wait, and a worker a loaded host held
  * off longer took the signal before it blocked: the handler ran, nothing was
  * interrupted, and the worker then blocked for good.
  */
@@ -2284,6 +2286,7 @@ static int eintr_one_child(int report_fd)
              n < 200 && !__atomic_load_n(&one_entered[i], __ATOMIC_ACQUIRE);
              n++)
             sleep_ms(10);
+
         /* After the marker the worker's only request is read's registered
          * _IO_READ. The empty pipe holds that reply until signal or cleanup.
          */
@@ -2297,6 +2300,7 @@ static int eintr_one_child(int report_fd)
     }
 
     low = t[0] < t[1] ? 0 : 1;
+
     /* Self-kill runs the handler and attempts the interrupt before returning.
      * The selected reader can still need CPU time to publish its result.
      */
@@ -2314,8 +2318,8 @@ static int eintr_one_child(int report_fd)
                  done[1]);
 
 release_readers:
-    /* Give each started reader time to finish after last-writer close.
-     * If EOF fails to release one, close_dup can release its queued read.
+    /* Give each started reader time to finish after last-writer close. If EOF
+     * fails to release one, close_dup can release its queued read.
      */
     close_before_join = close(one_fds[1]) != 0;
     if (close_before_join) {
@@ -2464,8 +2468,10 @@ static void test_waitpid_destroyed_waiter(void)
         (void) test_waitpid(child, &st);
         return;
     }
-    /* The child ends only now, after the destroy: a short sleep could end
-     * first on a loaded host, and the waiter take the status while alive. */
+
+    /* The child ends only now, after the destroy: a short sleep could end first
+     * on a loaded host, and the waiter take the status while alive.
+     */
     (void) pthread_join(t, &ret);
     (void) kill(child, SIGKILL);
     check(test_waitpid_ms(child, &st, 5000) && WIFSIGNALED(st) &&
@@ -2629,10 +2635,10 @@ out:
 /* A WNOHANG poll never waits, so a caught signal must not end it with EINTR
  * (POSIX allows EINTR only for a call that waits), nor may it be the waiter a
  * signal picks: a handler without SA_RESTART interrupts one registered waiter,
- * the lowest tid, so a poll that registered took the signal from a read
- * blocked in another thread. This thread polls a live child while a worker
- * blocks in read() and a third thread sends the signal; each round the read
- * must end with EINTR.
+ * the lowest tid, so a poll that registered took the signal from a read blocked
+ * in another thread. This thread polls a live child while a worker blocks in
+ * read() and a third thread sends the signal; each round the read must end with
+ * EINTR.
  */
 #define NOHANG_ROUNDS 20
 
@@ -2683,6 +2689,7 @@ static void test_waitpid_nohang_no_eintr(void)
         }
         atomic_store(&nohang_fire, r);
         end = test_mono_ns() + 1000000000ULL;
+
         /* At least one poll per round, of this case's own child: a waitpid(-1)
          * could collect a child an earlier case left behind.
          */
@@ -2695,8 +2702,8 @@ static void test_waitpid_nohang_no_eintr(void)
                 other++;
         } while (!eintr_wait_done(0) && test_mono_ns() < end);
         if (!eintr_wait_done(0)) {
-            /* Missed: free the read and stop, so no byte or late signal is
-             * left for a later round.
+            /* Missed: free the read and stop, so no byte or late signal is left
+             * for a later round.
              */
             missed++;
             (void) write(ej.fds[1], "x", 1);
@@ -2797,11 +2804,11 @@ static void test_waitpid_shared_binding(void)
     eintr_uninstall();
 }
 
-/* waitid with an unknown idtype (one that fits the wire field and one that
- * does not), or with no WEXITED, WSTOPPED or WCONTINUED bit, fails EINVAL,
- * with a live child when with_child. Run in a child of its own, which its
- * parent bounds: a regression would leave the last call waiting. 0 when all
- * do, else the case that did not, 9 when the sleep child could not start.
+/* waitid with an unknown idtype (one that fits the wire field and one that does
+ * not), or with no WEXITED, WSTOPPED or WCONTINUED bit, fails EINVAL, with a
+ * live child when with_child. Run in a child of its own, which its parent
+ * bounds: a regression would leave the last call waiting. 0 when all do, else
+ * the case that did not, 9 when the sleep child could not start.
  */
 static int waitid_bad_args(int with_child)
 {
@@ -2840,8 +2847,8 @@ static void test_waitid_bad_args(void)
         pid_t child;
         int st = -1, rc;
 
-        /* In a group of its own, so a hung case's sleep child is killed with
-         * it rather than left behind for 30 s.
+        /* In a group of its own, so a hung case's sleep child is killed with it
+         * rather than left behind for 30 s.
          */
         (void) posix_spawnattr_init(&attr);
         (void) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
@@ -2909,8 +2916,7 @@ static void *wait_reserve_waiter(void *arg)
  * with no heap (PGRP_DEBUG_WAIT_LIST_FAIL). The arm takes once the wait is
  * queued, and the kill comes after it. 0 once the wait failed with ECHILD
  * within 5 s and a recheck took the arm, 1 if it was still waiting, 2 if it
- * ended otherwise, 3 if the arm was not taken, 4 or more if the fixture
- * failed.
+ * ended otherwise, 3 if the arm was not taken, 4 or more if the fixture failed.
  */
 static int wait_reserve_child(void)
 {
@@ -3067,8 +3073,8 @@ fail:
     return rc;
 }
 
-/* The waits a process has queued when it is killed are freed with it, while
- * the child they wait for lives on: the count of queued waits
+/* The waits a process has queued when it is killed are freed with it, while the
+ * child they wait for lives on: the count of queued waits
  * (roottask.wait_entries) goes back to where it was.
  */
 static void test_wait_dead_parent(void)
@@ -3120,8 +3126,8 @@ static void test_wait_dead_parent(void)
         check(freed, name, why);
 }
 
-/* waitid(P_PID, pid) with options | WNOHANG until it reports pid, at most ms:
- * 1 with *si once it did, 0 if it did not, -1 (errno set) if a call failed.
+/* waitid(P_PID, pid) with options | WNOHANG until it reports pid, at most ms: 1
+ * with *si once it did, 0 if it did not, -1 (errno set) if a call failed.
  */
 static int stop_kill_waitid(pid_t pid, int options, siginfo_t *si, int ms)
 {
@@ -3139,10 +3145,9 @@ static int stop_kill_waitid(pid_t pid, int options, siginfo_t *si, int ms)
 /* A stopped child killed before its stop was collected has ended: a wait for
  * stops alone must not report it (the stop record is gone, replaced by the
  * kill's: it finds nothing, or ECHILD as Linux answers for a child that can
- * report no stop), and must leave the kill for the wait that collects the
- * exit. A stop
- * match on the stale flag used to report the kill as a stop and clear the
- * record, so the exit read as a clean one.
+ * report no stop), and must leave the kill for the wait that collects the exit.
+ * A stop match on the stale flag used to report the kill as a stop and clear
+ * the record, so the exit read as a clean one.
  */
 static void test_wait_stop_after_kill(void)
 {
@@ -3196,8 +3201,8 @@ static void *stop_killed_waiter(void *arg)
 }
 
 /* The process --kill-wait-stop runs: a thread blocked in a wait for the stops
- * of a child, which is then killed. 0 once the wait failed with ECHILD within
- * 3 s, 1 if it was still waiting, 2 if it ended otherwise, 3 or more if the
+ * of a child, which is then killed. 0 once the wait failed with ECHILD within 3
+ * s, 1 if it was still waiting, 2 if it ended otherwise, 3 or more if the
  * fixture failed. A thread left waiting ends with this process.
  */
 static int wait_stop_killed_child(void)
@@ -3222,13 +3227,11 @@ static int wait_stop_killed_child(void)
 }
 
 /* A wait for a child's stops alone, already queued when the child is killed,
- * fails with ECHILD: the child can report no stop again. The exit answered
- * only waits for exits, and left this one waiting for good.
+ * fails with ECHILD: the child can report no stop again. The exit answered only
+ * waits for exits, and left this one waiting for good. Run "syscall_testing
+ * mode", a helper that checks one case and exits 0 when it holds, within 10 s.
+ * arg: a further argument for the helper, or NULL.
  */
-/* Run "syscall_testing mode", a helper that checks one case and exits 0 when it
- * holds, within 10 s.
- */
-/* arg: a further argument for the helper, or NULL. */
 static void run_kill_helper(const char *name, const char *mode, const char *arg)
 {
     char *argv[] = {"syscall_testing", (char *) mode, (char *) arg, NULL};
@@ -3273,9 +3276,9 @@ static void *wait_two_waiter(void *arg)
 
 /* The process --kill-wait-two runs: two threads wait for the exit of one child,
  * both queued (roottask.wait_entries counts them) before it is killed. 0 once
- * one took the exit and the other failed with ECHILD within 5 s, 1 if one
- * still waits, 2 if they ended otherwise, 3 or more if the fixture failed. A
- * thread left waiting ends with this process.
+ * one took the exit and the other failed with ECHILD within 5 s, 1 if one still
+ * waits, 2 if they ended otherwise, 3 or more if the fixture failed. A thread
+ * left waiting ends with this process.
  */
 static int wait_two_child(void)
 {
@@ -3310,9 +3313,9 @@ static int wait_two_child(void)
     return (a == 0 && b == ECHILD) || (a == ECHILD && b == 0) ? 0 : 2;
 }
 
-/* Two waits queued for one child's exit: one takes it, and the other fails
- * with ECHILD. The exit went to the first before the child was a zombie, which
- * the exit could not tell from a wait that only looked, so it went on, and the
+/* Two waits queued for one child's exit: one takes it, and the other fails with
+ * ECHILD. The exit went to the first before the child was a zombie, which the
+ * exit could not tell from a wait that only looked, so it went on, and the
  * second stayed queued for good once the child was reaped.
  */
 static void test_wait_two_waiters(void)
@@ -3396,8 +3399,8 @@ out:
     return rc;
 }
 
-/* A job-control report the caller sends about itself (_PROC_JOBCTL_STATE),
- * from its own thread, so that one held in roottask holds no other.
+/* A job-control report the caller sends about itself (_PROC_JOBCTL_STATE), from
+ * its own thread, so that one held in roottask holds no other.
  */
 static void *cont_twice_report(void *arg)
 {
@@ -3560,10 +3563,19 @@ static void *exec_wait_thread(void *arg)
     return NULL;
 }
 
+static void *exec_rlimit_thread(void *arg)
+{
+    struct rlimit rl;
+
+    (void) arg;
+    (void) getrlimit(RLIMIT_NOFILE, &rl); /* ended by the exec */
+    return NULL;
+}
+
 /* The process --kill-exec-wait runs: it starts a child that exits at once and
  * one that sleeps, reports both pids, and on 'g' from stdin starts a thread
- * waiting for the first; on 'x' it execs into --kill-exec-wait-new, passing the
- * pids and that thread's number.
+ * waiting for the first ('r': one asking for a limit instead); on 'x' it execs
+ * into --kill-exec-wait-new, passing the pids and that thread's number.
  */
 static int exec_wait_old(void)
 {
@@ -3583,10 +3595,11 @@ static int exec_wait_old(void)
         return 3;
     if (write(1, pids, sizeof pids) != sizeof pids)
         return 4;
-    if (read(0, &c, 1) != 1 || c != 'g')
+    if (read(0, &c, 1) != 1 || (c != 'g' && c != 'r'))
         return 5;
     exec_wait_target = pids[0];
-    if (pthread_create(&t, NULL, exec_wait_thread, NULL) != 0)
+    if (pthread_create(&t, NULL, c == 'g' ? exec_wait_thread : exec_rlimit_thread,
+                       NULL) != 0)
         return 6;
     if (read(0, &c, 1) != 1 || c != 'x')
         return 7;
@@ -3618,6 +3631,61 @@ static int exec_wait_new(pid_t zombie, pid_t live, long tid)
     return write(1, &r, sizeof r) == sizeof r ? 0 : 11;
 }
 
+/* The fixture of the exec reuse cases: the child of --kill-exec-wait (pids: its
+ * zombie and live children), whose old image's request (cmd) is held at gate's
+ * stage 1 while the process execs and the new image's thread of the same number
+ * queues a wait for the live child. keys[0] is roottask.wait_entries; counts[]
+ * gets each key's value before the exec.
+ */
+struct exec_reuse {
+    pid_t pid, pids[2];
+    int hold, rfd;
+};
+
+static bool exec_reuse_start(const char *name, unsigned gate, unsigned stage,
+                             char cmd,
+                             const char *const *keys, long *counts, int nkeys,
+                             struct exec_reuse *x)
+{
+    static const char *const steps[] = {
+        "spawn", "pids",  "gate", "old request", "the request held",
+        "count", "exec", "new waiter queued",
+    };
+    int step = 0, err = 0;
+    long now = -1;
+    char why[96];
+
+    x->pids[0] = x->pids[1] = -1;
+    x->pid = pipe_spawn("--kill-exec-wait", &x->hold, &x->rfd);
+    if (x->pid >= 0 &&
+        (step = 1, test_read_full(x->rfd, x->pids, sizeof x->pids, 5000)) &&
+        (step = 2, err = test_jobctl_debug(gate, x->pid)) == EOK &&
+        (step = 3, write(x->hold, &cmd, 1) == 1) &&
+        (step = 4, err = wait_debug_until(stage, 1, 5000)) == EOK &&
+        (step = 5, kstats_quiet(-1, keys, counts, nkeys) == 0) &&
+        (step = 6, write(x->hold, "x", 1) == 1) &&
+        (step = 7, kstats_wait(-1, keys[0], counts[0] + 1, 1, &now) == 0))
+        return true;
+    (void) test_jobctl_debug(gate, 0);
+    snprintf(why, sizeof why, "fixture: %s failed (%d)", steps[step], err);
+    test_fail(name, why);
+    return false;
+}
+
+static void exec_reuse_end(struct exec_reuse *x)
+{
+    int st;
+
+    if (x->pids[1] > 0)
+        (void) kill(x->pids[1], SIGKILL);
+    if (x->hold >= 0)
+        (void) close(x->hold);
+    if (x->rfd >= 0)
+        (void) close(x->rfd);
+    if (x->pid > 0)
+        (void) test_kill_reap_ms(x->pid, &st, 2000);
+}
+
 /* A wait answers only the thread that asked. A waitpid request that roottask
  * received from a thread of the old image and that is held up across the whole
  * exec names, by its rcvid, whichever thread of the new image reuses that
@@ -3632,72 +3700,103 @@ int test_wait_exec_reuse(void)
 {
     static const char name[] =
         "waitpid: a wait held across exec does not answer the new image";
-    static const char *const key = "roottask.wait_entries";
-    static const char *const steps[] = {
-        "spawn", "pids",  "gate", "old waiter", "the wait held",
-        "count", "exec", "new waiter queued",
-    };
+    static const char *const keys[] = {"roottask.wait_entries"};
     struct exec_wait_report r = {-1, 0, 0};
-    pid_t pid, pids[2] = {-1, -1};
-    long before = -1, now = -1;
-    int hold = -1, rfd = -1, rc = 1, step = 0, err = 0, st;
-    bool held = false, checked, got;
+    struct exec_reuse x = {.hold = -1, .rfd = -1};
+    long before = -1;
+    int rc = 1;
+    bool held, checked, got;
     char why[200];
 
     if (test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0) == ENOSYS)
         return TC_EXIT_SKIP;
-    pid = pipe_spawn("--kill-exec-wait", &hold, &rfd);
-    if (pid < 0 ||
-        (step = 1, !test_read_full(rfd, pids, sizeof pids, 5000)) ||
-        (step = 2, err = test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, pid)) !=
-            EOK ||
-        (step = 3, write(hold, "g", 1) != 1) ||
-        (step = 4, err = wait_debug_until(PGRP_DEBUG_WAIT_ENTRY_STAGE, 1,
-                                          5000)) != EOK ||
-        (step = 5, kstats_quiet(-1, &key, &before, 1) != 0) ||
-        (step = 6, write(hold, "x", 1) != 1) ||
-        (step = 7, kstats_wait(-1, key, before + 1, 1, &now) != 0)) {
-        (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0);
-        snprintf(why, sizeof why, "fixture: %s failed (%d)", steps[step], err);
-        test_fail(name, why);
+    if (!exec_reuse_start(name, PGRP_DEBUG_WAIT_ENTRY_GATE,
+                          PGRP_DEBUG_WAIT_ENTRY_STAGE, 'g', keys, &before, 1,
+                          &x))
         goto out;
-    }
 
     /* The new image's wait is queued. The roottask thread that queued it goes
      * back to receive, which ends its serving the request; until then the
      * kernel refuses another thread's answer to it anyway, and the stale answer
      * this looks for would not be given: let it get there. Then let the old
-     * request go on, through its
-     * check (gate 2), which it leaves with the process's lock held. The live
-     * child's death answers its parent's waits under that lock, so after the
-     * old request is done with it.
+     * request go on, through its check (gate 2), which it leaves with the
+     * process's lock held. The live child's death answers its parent's waits
+     * under that lock, so after the old request is done with it.
      */
     sleep_ms(100);
     (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, -2);
     checked = wait_debug_until(PGRP_DEBUG_WAIT_ENTRY_STAGE, 2, 5000) == EOK;
     held = test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_STAGE, 0) == EOK;
     (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0);
-    (void) kill(pids[1], SIGKILL);
-    got = test_read_full(rfd, &r, sizeof r, 5000);
+    (void) kill(x.pids[1], SIGKILL);
+    got = test_read_full(x.rfd, &r, sizeof r, 5000);
     snprintf(why, sizeof why,
              "new image's wait got %d (live child %d, zombie %d); same thread "
              "number %d; zombie still there %d; gates held %d, passed %d; "
              "report %d",
-             (int) r.got, (int) pids[1], (int) pids[0], r.tid_same,
+             (int) r.got, (int) x.pids[1], (int) x.pids[0], r.tid_same,
              r.zombie_ok, held, checked, got);
     /* A thread of another number would make the case vacuous. */
-    rc = !(got && r.tid_same && r.got == pids[1] && r.zombie_ok && held &&
+    rc = !(got && r.tid_same && r.got == x.pids[1] && r.zombie_ok && held &&
            checked);
     check(rc == 0, name, why);
 out:
-    if (pids[1] > 0)
-        (void) kill(pids[1], SIGKILL);
-    if (hold >= 0)
-        (void) close(hold);
-    if (rfd >= 0)
-        (void) close(rfd);
-    if (pid > 0)
-        (void) test_kill_reap_ms(pid, &st, 2000);
+    exec_reuse_end(&x);
+    return rc;
+}
+
+/* The same for any other request the dispatcher answers. The old image's
+ * getrlimit is held before roottask takes the process's lock
+ * (PGRP_DEBUG_RLIMIT_ENTRY_GATE) while the process execs and the new image's
+ * thread of the same number queues a wait for a live child; the held request
+ * then takes the lock and its answer must not end that wait. Its refusal is
+ * counted (ipc.reply_stale_gen_refusals), which tells when it is done. A
+ * debug-inject stage.
+ */
+int test_rlimit_exec_reuse(void)
+{
+    static const char name[] =
+        "getrlimit: an answer held across exec does not end the new image's "
+        "wait";
+    static const char *const keys[] = {"roottask.wait_entries",
+                                       "ipc.reply_stale_gen_refusals"};
+    struct exec_wait_report r = {-1, 0, 0};
+    struct exec_reuse x = {.hold = -1, .rfd = -1};
+    long counts[2] = {-1, -1}, refused = -1;
+    int rc = 1;
+    bool held, got, counted;
+    char why[224];
+
+    if (test_jobctl_debug(PGRP_DEBUG_RLIMIT_ENTRY_GATE, 0) == ENOSYS)
+        return TC_EXIT_SKIP;
+    if (!exec_reuse_start(name, PGRP_DEBUG_RLIMIT_ENTRY_GATE,
+                          PGRP_DEBUG_RLIMIT_ENTRY_STAGE, 'r', keys, counts, 2,
+                          &x))
+        goto out;
+
+    /* As in test_wait_exec_reuse: let the thread that queued the new wait go
+     * back to receive, then let the held request go on.
+     */
+    sleep_ms(100);
+    (void) test_jobctl_debug(PGRP_DEBUG_RLIMIT_ENTRY_GATE, -1);
+    counted = kstats_wait(-1, keys[1], counts[1] + 1, 1, &refused) == 0;
+    held = test_jobctl_debug(PGRP_DEBUG_RLIMIT_ENTRY_STAGE, 0) == EOK;
+    (void) test_jobctl_debug(PGRP_DEBUG_RLIMIT_ENTRY_GATE, 0);
+    (void) kill(x.pids[1], SIGKILL);
+    got = test_read_full(x.rfd, &r, sizeof r, 5000);
+    snprintf(why, sizeof why,
+             "new image's wait got %d (live child %d); same thread number %d; "
+             "gate held %d; %s %ld to %ld; report %d",
+             (int) r.got, (int) x.pids[1], r.tid_same, held, keys[1],
+             counts[1], refused, got);
+
+    /* The refusal is the held answer's: only then has the wait been passed the
+     * answer and the case shown anything.
+     */
+    rc = !(got && r.tid_same && r.got == x.pids[1] && held && counted);
+    check(rc == 0, name, why);
+out:
+    exec_reuse_end(&x);
     return rc;
 }
 
@@ -3733,10 +3832,10 @@ static void *wait_detach_waiter(void *arg)
 
 /* The process --kill-wait-detach runs: a thread waits for a child's exit, and
  * the child then detaches with status 37 and stays: released once the wait is
- * queued (roottask.wait_entries). 0 once the wait reported
- * CLD_EXITED with status 37 for that child within 5 s and the child was still
- * there, 1 if it still waited, 2 if it reported something else, 3 or more if
- * the fixture failed.
+ * queued (roottask.wait_entries). 0 once the wait reported CLD_EXITED with
+ * status 37 for that child within 5 s and the child was still there, 1 if it
+ * still waited, 2 if it reported something else, 3 or more if the fixture
+ * failed.
  */
 static int wait_detach_child(void)
 {
@@ -3772,9 +3871,9 @@ out:
 }
 
 /* A child that detaches with a wait for its exit queued: the wait reports
- * CLD_EXITED with the detach status (37), for a child that lives on. Before,
- * it was given the child's wait record, which a live child has none of, and
- * read CLD_KILLED with signal 0.
+ * CLD_EXITED with the detach status (37), for a child that lives on. Before, it
+ * was given the child's wait record, which a live child has none of, and read
+ * CLD_KILLED with signal 0.
  */
 static void test_wait_detach_status(void)
 {
@@ -3792,8 +3891,8 @@ static void test_wait_many_children(void)
     pid_t child;
     int st = -1;
 
-    /* Its 257 children, alive at once, would read as some 200 leaked
-     * processes in a soak lap's census (proc.count, docs/kstats.md).
+    /* Its 257 children, alive at once, would read as some 200 leaked processes
+     * in a soak lap's census (proc.count, docs/kstats.md).
      */
     if (test_in_laps) {
         test_skip(name, "not inside a lap run: its children would read as a leak");
@@ -3842,10 +3941,11 @@ static int eintr_remote_child(void)
     eintr_install(0);
     if (pthread_create(&t, NULL, eintr_remote_reader, NULL) != 0)
         return 101;
+
     /* The parent signals once ready is posted, so the reader must be parked in
      * read() first; a run of yields did not ensure that on a loaded host. This
-     * wait is over before the signal can come, so the main thread's sleeps
-     * here cannot take the interrupt.
+     * wait is over before the signal can come, so the main thread's sleeps here
+     * cannot take the interrupt.
      */
     if (!test_thread_blocked(t, STATE_REPLY))
         return 104;
@@ -3926,8 +4026,10 @@ static void test_eintr_ctl_negative(void)
     ej.done = 0;
     pthread_mutex_lock(&m);
     pthread_create(&t, NULL, eintr_mutex_waiter, &m);
-    /* The refusal is only shown on a thread already in its mutex wait: a
-     * fixed pause let a loaded host try it on one that had not got there. */
+
+    /* The refusal is only shown on a thread already in its mutex wait: a fixed
+     * pause let a loaded host try it on one that had not got there.
+     */
     blocked = test_thread_blocked(t, STATE_MUTEX);
     errno = 0;
     check(blocked && thread_ctl(RTMUX_TCTL_INTERRUPT, (void *) (long) t) == -1 &&
@@ -3997,8 +4099,10 @@ static void test_eintr_cancel_purge(void)
     ej.done = 0;
     ej.started = 0;
     pthread_create(&a, NULL, eintr_worker, NULL);
+
     /* Cancelled before it blocked, the reader would never have registered a
-     * waiter record, and the purge below would go untested. */
+     * waiter record, and the purge below would go untested.
+     */
     blocked = test_thread_blocked(a, STATE_REPLY);
     (void) pthread_cancel(a);
     pthread_join(a, NULL);
@@ -4019,7 +4123,7 @@ static void test_eintr_cancel_purge(void)
     eintr_close_pipe();
 }
 
-/* ---- a timed wait that starts while the signal-state lock is held ---- */
+/* a timed wait that starts while the signal-state lock is held */
 
 /* A timed wait registers as an interruptible waiter, under libc's signal-state
  * lock, once a handler without SA_RESTART is installed. Registering after the
@@ -4032,8 +4136,8 @@ static void test_eintr_cancel_purge(void)
  * that does not. On one hart the old order failed the unnamed semaphore, the
  * condition variable and poll; on four the threads seldom meet. A named
  * semaphore's sem_trywait registers (its read does) before the timeout is
- * armed, which settles the contention first, so its case here only checks
- * that the wait still times out.
+ * armed, which settles the contention first, so its case here only checks that
+ * the wait still times out.
  */
 enum { TL_SEM, TL_NAMED_SEM, TL_COND, TL_POLL };
 
@@ -4180,8 +4284,9 @@ static void test_timed_wait_lock_held_kind(int kind)
         fail = "could not start the waiting thread";
         goto out;
     }
-    /* A wake can be lost (a condition signalled before the waiter waits), so
-     * a wait found over its limit is woken again on every pass until it ends.
+
+    /* A wake can be lost (a condition signalled before the waiter waits), so a
+     * wait found over its limit is woken again on every pass until it ends.
      */
     while (!tl.done) {
         uint64_t start, now;
@@ -4289,11 +4394,11 @@ static void test_signalled_exit(void)
     }
 }
 
-/* ---- The signal mask of a handler, a pselect and a jump out of a handler ----
+/* The signal mask of a handler, a pselect and a jump out of a handler
  *
- * The process keeps one mask. Each child below ends with what it changed
- * undone and checks that SIGUSR1 and SIGUSR2 are delivered again (exit 0), or
- * exits with the step that went wrong.
+ * The process keeps one mask. Each child below ends with what it changed undone
+ * and checks that SIGUSR1 and SIGUSR2 are delivered again (exit 0), or exits
+ * with the step that went wrong.
  */
 static _Atomic int scope_entered, scope_release, scope_returned, scope_runs;
 static _Atomic int scope_hits, scope_queued, scope_cleanup_saw;
@@ -4302,8 +4407,8 @@ static pthread_t scope_main, scope_thread;
 static int scope_pipe[2] = {-1, -1};
 static sigjmp_buf scope_jmp;
 
-/* Ends the pselect it started during, by making its pipe readable, and is
- * held until that pselect has returned.
+/* Ends the pselect it started during, by making its pipe readable, and is held
+ * until that pselect has returned.
  */
 static void scope_held_handler(int signo)
 {
@@ -4402,6 +4507,7 @@ static void *scope_jump_thread(void *arg)
     (void) arg;
     if (sigsetjmp(scope_jmp, 1) == 0)
         scope_take_here();
+
     /* Left the first run by the jump: a second must still be taken, and a
      * cancel now finds nothing of the run left to clean up.
      */
@@ -4552,8 +4658,8 @@ static int mask_scope_child(const char *mode)
         return scope_mask_clear();
     }
     if (!strcmp(mode, "abort")) {
-        /* Another thread's wait blocks SIGABRT, not this thread: abort()
-         * runs the handler, which ends the run with 0.
+        /* Another thread's wait blocks SIGABRT, not this thread: abort() runs
+         * the handler, which ends the run with 0.
          */
         sa.sa_handler = scope_abort_handler;
         if (sigaction(SIGABRT, &sa, NULL) != 0 ||

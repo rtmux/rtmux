@@ -9,6 +9,7 @@
 typedef struct thread {
     unsigned tid, type, syscall;
     uint64_t rcv_key, req_gen;
+    uint64_t kcall_c_args[6];
     struct {
         struct {
             struct thread *server;
@@ -24,6 +25,7 @@ typedef struct {
 #define TYPE_VTHREAD 3
 #define COF_NETCON 1
 #define _TRACE_GETSYSCALL(c) (c)
+#define RTMUX_REPLY_OWN 0x4f574e52U /* internal/include/sys/rtmux-core.h */
 #include "../../kernel/ipc/request-current.h"
 
 int main(void)
@@ -86,6 +88,52 @@ int main(void)
     act.rcv_key = msg_key(high_id, 8);
     assert(msg_request_current(&act, &high, &bound, &count));
     assert(count == 3);
+
+    /* RTMUX_REPLY_OWN: a stale record refuses the reply or error even with no
+     * other server (a parked request) or this thread as the server; a current
+     * record, another rcvid, or a call that has no such flag goes on.
+     */
+    client.type = 0;
+    act.rcv_key = msg_key(id, 7);
+    act.syscall = __KSYS_MSG_REPLYV;
+    act.kcall_c_args[4] = RTMUX_REPLY_OWN;
+    client.args.ms.server = NULL;
+    assert(!msg_request_current(&act, &client, &bound, &count));
+    client.args.ms.server = &act;
+    assert(!msg_request_current(&act, &client, &bound, &count));
+    act.rcv_key = msg_key(id, 8);
+    assert(msg_request_current(&act, &client, &bound, &count));
+    act.rcv_key = msg_key(id + 1, 7);
+    assert(msg_request_current(&act, &client, &bound, &count));
+    act.kcall_c_args[4] = 0;
+    act.syscall = __KSYS_MSG_ERROR;
+    act.kcall_c_args[2] = RTMUX_REPLY_OWN;
+    act.rcv_key = msg_key(id, 7);
+    client.args.ms.server = NULL;
+    assert(!msg_request_current(&act, &client, &bound, &count));
+    act.syscall = __KSYS_MSG_READV;
+    assert(msg_request_current(&act, &client, &bound, &count));
+    act.syscall = __KSYS_MSG_ERROR;
+    act.kcall_c_args[2] = 0;
+    assert(msg_request_current(&act, &client, &bound, &count));
+    act.kcall_c_args[2] = 1; /* a stray value is not the flag */
+    assert(msg_request_current(&act, &client, &bound, &count));
+    act.kcall_c_args[2] = 0;
+
+    /* A released record (the rcvid, identity 0): a plain answer goes on even
+     * with another server, an own one is refused; msg_info does not call it
+     * stale.
+     */
+    act.rcv_key = msg_key(id, 0);
+    client.args.ms.server = &other;
+    act.syscall = __KSYS_MSG_REPLYV;
+    assert(msg_request_current(&act, &client, &bound, &count));
+    act.kcall_c_args[4] = RTMUX_REPLY_OWN;
+    assert(!msg_request_current(&act, &client, &bound, &count));
+    act.kcall_c_args[4] = 0;
+    assert(!msg_request_stale(&act, &client, &bound));
+    act.rcv_key = msg_key(id, 7);
+    assert(msg_request_stale(&act, &client, &bound));
     puts("request-current: passed");
     return 0;
 }

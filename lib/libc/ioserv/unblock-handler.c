@@ -22,6 +22,12 @@ int _ioserv_unblock_handler(ioserv_context_t *ctp, ioserv_msg_t *msg, int rcvid)
         return IOSERV_DEFAULT;
     }
 
+    /* The request the notice was made for has ended, and rcvid names another of
+     * the thread that reused the number: that one was not unblocked.
+     */
+    if (ctp->info.flags & RTMUX_MI_STALE)
+        return IOSERV_NOREPLY;
+
     if ((binding = (struct binding *) _ioserv_handle(
              &ctp->info, 0, _IOSERV_HANDLE_FIND_LOCK)) == (void *) -1) {
         SETIOV(ctp->iov + 0, msg, offsetof(struct _io_openfd, reserved2));

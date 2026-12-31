@@ -6055,7 +6055,16 @@ The rows below are the segments gated so far:
   4096 bytes, both on the transfer path, it is about 0.6 a byte of copying. A
   change to the per-byte cost shows in the difference between two rows as well
   as in each. The server's loop is inside every bracket, so a change to the
-  probe's own server moves the message rows together.
+  probe's own server moves the message rows together. Each of these rows, the
+  donated round trip, the stepped transfer and the reply claim among them, rose
+  by 1 when libc's reply and error calls came to pass a flags argument the
+  kernel reads: 0 from the ordinary calls, `RTMUX_REPLY_OWN` from the own-only
+  ones. In the same change `signal-self` rose by 2, `pte-map-256k` by 4,
+  `pte-unmap-256k` by 6 and `process-switch-roundtrip` by 1: roottask's answers
+  take that call, `msg_info`, which roottask asks for each map and unmap, and
+  the reply's check came to tell a record released by another thread's answer
+  from a stale one, and roottask's memory server came to refuse a map request
+  whose rcvid `msg_info` marks stale (`RTMUX_MI_STALE`) before doing its work.
 
 - first FP instruction (`fpu-first-use`): a thread created and joined for
   each sample, outside the bracket, which is the new thread's own: its first
@@ -6147,6 +6156,11 @@ The rows below are the segments gated so far:
   anonymous memory as one list in address order and walks it from the head for
   each request, so the count grows with the mappings kept: it read 356184 when
   each run on the way cost two private calls in most walks, and 222485 with one.
+  It fell to 217153 when roottask stopped formatting trace messages below `-vv`,
+  rose to 217159 when an object's mappings came to hold a reference on it, and
+  to 217169 when `msg_info`, which roottask asks for each map and unmap, came to
+  tell a record released by another thread's answer from a stale one, and the
+  reply's check came to read the own-only flag (`RTMUX_REPLY_OWN`).
   32 leave a sample at about 0.45 ms, under the 1 ms clock period.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
@@ -6347,9 +6361,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6316
-p99-count: 6316
-budget-count: 6316
+max-count: 6317
+p99-count: 6317
+budget-count: 6317
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6366,9 +6380,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7936
-p99-count: 7936
-budget-count: 7936
+max-count: 7937
+p99-count: 7937
+budget-count: 7937
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6575,9 +6589,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 183135
-p99-count: 183135
-budget-count: 183135
+max-count: 183136
+p99-count: 183136
+budget-count: 183136
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6594,9 +6608,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 8714
-p99-count: 8714
-budget-count: 8714
+max-count: 8715
+p99-count: 8715
+budget-count: 8715
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6613,9 +6627,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6400
-p99-count: 6400
-budget-count: 6400
+max-count: 6401
+p99-count: 6401
+budget-count: 6401
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6632,9 +6646,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7822
-p99-count: 7822
-budget-count: 7822
+max-count: 7823
+p99-count: 7823
+budget-count: 7823
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6651,9 +6665,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9742
-p99-count: 9742
-budget-count: 9742
+max-count: 9743
+p99-count: 9743
+budget-count: 9743
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6689,9 +6703,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 19642
-p99-count: 19642
-budget-count: 19642
+max-count: 19644
+p99-count: 19644
+budget-count: 19644
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6727,9 +6741,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 109333
-p99-count: 109333
-budget-count: 109333
+max-count: 109337
+p99-count: 109337
+budget-count: 109337
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6746,9 +6760,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 51020
-p99-count: 51020
-budget-count: 51020
+max-count: 51026
+p99-count: 51026
+budget-count: 51026
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6765,9 +6779,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5935
-p99-count: 5935
-budget-count: 5935
+max-count: 5936
+p99-count: 5936
+budget-count: 5936
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6784,9 +6798,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 217159
-p99-count: 217159
-budget-count: 217159
+max-count: 217169
+p99-count: 217169
+budget-count: 217169
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

@@ -2784,6 +2784,8 @@ static const struct mode modes[] = {
            test_wait_continue_twice, FI_NONE),
     WINDOW("--wait-exec-reuse", "wait_exec_reuse", test_wait_exec_reuse,
            FI_NONE),
+    WINDOW("--rlimit-exec-reuse", "rlimit_exec_reuse", test_rlimit_exec_reuse,
+           FI_NONE),
     WINDOW("--query-reap-race", "query_reap_race", query_reap_race, FI_NONE),
     WINDOW("--exit-reap-race", "exit_reap_race", exit_reap_race, FI_NONE),
     WINDOW("--syschan-start-failure", "syschan_start_failure",
