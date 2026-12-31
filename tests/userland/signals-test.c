@@ -479,6 +479,8 @@ static int wait_two_child(void);
 static int wait_detach_child(void);
 static int detach_37_child(void);
 static int cont_twice_child(void);
+static int exec_wait_old(void);
+static int exec_wait_new(pid_t zombie, pid_t live, long tid);
 static int waitid_bad_args(int with_child);
 
 int kill_child(int argc, char **argv)
@@ -519,6 +521,11 @@ int kill_child(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "--kill-cont-twice"))
         return cont_twice_child();
+    if (argc == 2 && !strcmp(argv[1], "--kill-exec-wait"))
+        return exec_wait_old();
+    if (argc == 5 && !strcmp(argv[1], "--kill-exec-wait-new"))
+        return exec_wait_new((pid_t) atoi(argv[2]), (pid_t) atoi(argv[3]),
+                             atol(argv[4]));
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-detach"))
         return wait_detach_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-detach-37"))
@@ -3372,6 +3379,166 @@ out:
     (void) close(hold); /* the child exits */
     (void) close(rfd);
     (void) test_kill_reap_ms(cont_twice_pid, NULL, 2000);
+    return rc;
+}
+
+/* What the new image of --kill-exec-wait reports on stdout. */
+struct exec_wait_report {
+    pid_t got;     /* what its thread's wait for the live child returned */
+    int tid_same;  /* that thread had the number of the old image's waiter */
+    int zombie_ok; /* the zombie was still there to reap afterwards */
+};
+
+static pid_t exec_wait_target;
+static _Atomic pid_t exec_wait_got = -2;
+
+static void *exec_wait_thread(void *arg)
+{
+    int st;
+
+    (void) arg;
+    exec_wait_got = waitpid(exec_wait_target, &st, 0);
+    return NULL;
+}
+
+/* The process --kill-exec-wait runs: it starts a child that exits at once and
+ * one that sleeps, reports both pids, and on 'g' from stdin starts a thread
+ * waiting for the first; on 'x' it execs into --kill-exec-wait-new, passing the
+ * pids and that thread's number.
+ */
+static int exec_wait_old(void)
+{
+    char *live_argv[] = {"syscall_testing", "--kill-wait-sleeper", NULL};
+    char *zombie_argv[] = {"true", NULL};
+    pid_t pids[2];
+    siginfo_t si;
+    pthread_t t;
+    char c, a[16], b[16], n[24];
+
+    /* The first is a zombie before its pid is reported. */
+    if (posix_spawn(&pids[0], "/bin/true", NULL, NULL, zombie_argv, NULL) !=
+            0 ||
+        waitid(P_PID, (id_t) pids[0], &si, WEXITED | WNOWAIT) != 0 ||
+        posix_spawn(&pids[1], "/bin/syscall_testing", NULL, NULL, live_argv,
+                    NULL) != 0)
+        return 3;
+    if (write(1, pids, sizeof pids) != sizeof pids)
+        return 4;
+    if (read(0, &c, 1) != 1 || c != 'g')
+        return 5;
+    exec_wait_target = pids[0];
+    if (pthread_create(&t, NULL, exec_wait_thread, NULL) != 0)
+        return 6;
+    if (read(0, &c, 1) != 1 || c != 'x')
+        return 7;
+    snprintf(a, sizeof a, "%d", (int) pids[0]);
+    snprintf(b, sizeof b, "%d", (int) pids[1]);
+    snprintf(n, sizeof n, "%ld", (long) t);
+    char *argv[] = {"syscall_testing", "--kill-exec-wait-new", a, b, n, NULL};
+
+    (void) execv("/bin/syscall_testing", argv);
+    return 8;
+}
+
+/* The new image: a thread waits for the live child; once it returns, look for
+ * the zombie with WNOHANG and report.
+ */
+static int exec_wait_new(pid_t zombie, pid_t live, long tid)
+{
+    struct exec_wait_report r = {0};
+    pthread_t t;
+    int st;
+
+    exec_wait_target = live;
+    if (pthread_create(&t, NULL, exec_wait_thread, NULL) != 0)
+        return 9;
+    (void) pthread_join(t, NULL);
+    r.got = exec_wait_got;
+    r.tid_same = (long) t == tid;
+    r.zombie_ok = waitpid(zombie, &st, WNOHANG) == zombie;
+    return write(1, &r, sizeof r) == sizeof r ? 0 : 11;
+}
+
+/* A wait answers only the thread that asked. A waitpid request that roottask
+ * received from a thread of the old image and that is held up across the whole
+ * exec names, by its rcvid, whichever thread of the new image reuses that
+ * thread's number; that one must not get the old request's answer. The old
+ * image's wait for a zombie child is held before roottask takes the process's
+ * lock (PGRP_DEBUG_WAIT_ENTRY_GATE) while the process execs and the new image's
+ * thread of the same number queues a wait for a live child; the held request
+ * then finds the zombie. A debug-inject stage: the gate needs
+ * CONFIG_DEBUG_INJECT.
+ */
+int test_wait_exec_reuse(void)
+{
+    static const char name[] =
+        "waitpid: a wait held across exec does not answer the new image";
+    static const char *const key = "roottask.wait_entries";
+    static const char *const steps[] = {
+        "spawn", "pids",  "gate", "old waiter", "the wait held",
+        "count", "exec", "new waiter queued",
+    };
+    struct exec_wait_report r = {-1, 0, 0};
+    pid_t pid, pids[2] = {-1, -1};
+    long before = -1, now = -1;
+    int hold = -1, rfd = -1, rc = 1, step = 0, err = 0, st;
+    bool held = false, checked, got;
+    char why[200];
+
+    if (test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0) == ENOSYS)
+        return TC_EXIT_SKIP;
+    pid = pipe_spawn("--kill-exec-wait", &hold, &rfd);
+    if (pid < 0 ||
+        (step = 1, !test_read_full(rfd, pids, sizeof pids, 5000)) ||
+        (step = 2, err = test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, pid)) !=
+            EOK ||
+        (step = 3, write(hold, "g", 1) != 1) ||
+        (step = 4, err = wait_debug_until(PGRP_DEBUG_WAIT_ENTRY_STAGE, 1,
+                                          5000)) != EOK ||
+        (step = 5, kstats_quiet(-1, &key, &before, 1) != 0) ||
+        (step = 6, write(hold, "x", 1) != 1) ||
+        (step = 7, kstats_wait(-1, key, before + 1, 1, &now) != 0)) {
+        (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0);
+        snprintf(why, sizeof why, "fixture: %s failed (%d)", steps[step], err);
+        test_fail(name, why);
+        goto out;
+    }
+
+    /* The new image's wait is queued. The roottask thread that queued it goes
+     * back to receive, which ends its serving the request; until then the
+     * kernel refuses another thread's answer to it anyway, and the stale answer
+     * this looks for would not be given: let it get there. Then let the old
+     * request go on, through its
+     * check (gate 2), which it leaves with the process's lock held. The live
+     * child's death answers its parent's waits under that lock, so after the
+     * old request is done with it.
+     */
+    sleep_ms(100);
+    (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, -2);
+    checked = wait_debug_until(PGRP_DEBUG_WAIT_ENTRY_STAGE, 2, 5000) == EOK;
+    held = test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_STAGE, 0) == EOK;
+    (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0);
+    (void) kill(pids[1], SIGKILL);
+    got = test_read_full(rfd, &r, sizeof r, 5000);
+    snprintf(why, sizeof why,
+             "new image's wait got %d (live child %d, zombie %d); same thread "
+             "number %d; zombie still there %d; gates held %d, passed %d; "
+             "report %d",
+             (int) r.got, (int) pids[1], (int) pids[0], r.tid_same,
+             r.zombie_ok, held, checked, got);
+    /* A thread of another number would make the case vacuous. */
+    rc = !(got && r.tid_same && r.got == pids[1] && r.zombie_ok && held &&
+           checked);
+    check(rc == 0, name, why);
+out:
+    if (pids[1] > 0)
+        (void) kill(pids[1], SIGKILL);
+    if (hold >= 0)
+        (void) close(hold);
+    if (rfd >= 0)
+        (void) close(rfd);
+    if (pid > 0)
+        (void) test_kill_reap_ms(pid, &st, 2000);
     return rc;
 }
 

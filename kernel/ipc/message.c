@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <core/globals.h>
 #include "reply-client.h"
+#include "request-current.h"
 #include <user-slice.h>
 
 
@@ -432,6 +433,8 @@ int kdecl ksys_msg_info(thread_t *act, struct kcall_args_msg_info *kap)
     /* The copy-out moves the whole struct, padding included. */
     memset(&info, 0, sizeof info);
     get_rcvinfo(thp, -1, cop, &info);
+    if (msg_request_stale(act, thp, cop))
+        info.flags |= RTMUX_MI_STALE;
     kspinlock_unlock(&chp->lock);
 
     /* Copy out after the unlock, fault-safe: a sibling can unmap the page after

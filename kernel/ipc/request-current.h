@@ -19,6 +19,24 @@ static inline int msg_key_rcvid(uint64_t key)
     return (int) (uint32_t) key;
 }
 
+/* Whether the active thread's own last receive gave it client's rcvid for an
+ * earlier request than the one now blocked under it. Under the channel lock.
+ */
+static inline bool msg_request_stale(const thread_t *act,
+                                     const thread_t *client,
+                                     const connect_t *bound)
+{
+    uint64_t key;
+    int rcvid;
+
+    if (TYPE_MASK(client->type) == TYPE_VTHREAD || (bound->flags & COF_NETCON))
+        return false;
+    rcvid = msg_request_rcvid(client, bound);
+    key = __atomic_load_n(&act->rcv_key, __ATOMIC_ACQUIRE);
+    return msg_key_rcvid(key) == rcvid &&
+           key != msg_key(rcvid, client->req_gen);
+}
+
 /* Whether the active thread may act on client's request under its rcvid: not
  * when it holds that rcvid for another request and somebody else is serving
  * this one.
@@ -32,6 +50,9 @@ static inline bool msg_request_current(const thread_t *act,
     uint64_t key;
     int rcvid;
 
+    /* msg_request_stale's test, written out: as !msg_request_stale() it costs
+     * every reply path instructions (docs/rt-budgets.md).
+     */
     if (TYPE_MASK(client->type) == TYPE_VTHREAD || (bound->flags & COF_NETCON))
         return true;
     rcvid = msg_request_rcvid(client, bound);

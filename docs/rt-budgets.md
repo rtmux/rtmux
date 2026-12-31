@@ -6101,7 +6101,9 @@ The rows below are the segments gated so far:
   period, so most of its samples take no clock interrupt (one in five reads
   347 above the rest); at 1 MiB the map took 1.07 ms and every sample
   held an interrupt, so its lowest count was not the path alone. It fell by
-  58025 when roottask came to clear new pages more cheaply. Every
+  58025 when roottask came to clear new pages more cheaply, and both rows rose
+  by 23 when `msg_info`, which roottask asks once for each map and unmap,
+  came to report whether the request is still the caller's own. Every
   sample maps the range the
   sample before it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
@@ -6702,9 +6704,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 132236
-p99-count: 132236
-budget-count: 132236
+max-count: 132259
+p99-count: 132259
+budget-count: 132259
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6721,9 +6723,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 62783
-p99-count: 62783
-budget-count: 62783
+max-count: 62806
+p99-count: 62806
+budget-count: 62806
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

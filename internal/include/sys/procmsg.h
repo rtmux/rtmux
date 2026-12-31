@@ -702,6 +702,12 @@ enum {
  * succeeds once n stop or continue reports of the pid since the arm were
  * wholly recorded, flags included, and with -(16 + n) once the notices of n
  * were handled (EBUSY until then).
+ *
+ * WAIT_ENTRY_GATE: arg2 names a pid whose first wait request after the arm is
+ * held at gate 1 before roottask takes the pid's lock and at gate 2 once it
+ * checked the request is still current, the lock held, each until opened (-1
+ * opens the first, -2 both) or five seconds pass; later requests pass, and 0
+ * disarms. WAIT_ENTRY_STAGE answers as EXIT_MARK_STAGE does.
  */
 #define PGRP_DEBUG_SELECTORS(W, S)    \
     W(PGRP_WINDOW_NONE, 0)            \
@@ -739,7 +745,9 @@ enum {
     S(PGRP_DEBUG_EXIT_MARK_GATE, 24)  \
     S(PGRP_DEBUG_EXIT_MARK_STAGE, 25) \
     S(PGRP_DEBUG_WAIT_TAKE_GATE, 26)  \
-    S(PGRP_DEBUG_WAIT_TAKE_STAGE, 27)
+    S(PGRP_DEBUG_WAIT_TAKE_STAGE, 27) \
+    S(PGRP_DEBUG_WAIT_ENTRY_GATE, 28) \
+    S(PGRP_DEBUG_WAIT_ENTRY_STAGE, 29)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

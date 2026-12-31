@@ -122,6 +122,11 @@ struct _msg_info {      /* _msg_info    _server_info */
 #define RTMUX_MI_ENDIAN_DIFF 0x00000002
 #define RTMUX_MI_NET_CRED_DIRTY 0x00000200
 #define RTMUX_MI_UNBLOCK_REQ 0x00000100
+/* msg_info: the caller's own last receive gave it this rcvid for an earlier
+ * request, which has ended: another one, from the thread now holding the
+ * rcvid, is what the call describes.
+ */
+#define RTMUX_MI_STALE 0x00008000
 
 typedef struct _client_info {
     uint32_t nd;
