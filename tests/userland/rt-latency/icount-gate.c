@@ -25,7 +25,8 @@
  * joined, from its creation to its reap, the first FP instruction of a new
  * thread, a signal the probe sends itself through roottask, the semaphore round
  * trip on a sync chain another waiter shares, the map and the unmap of 256 KiB
- * of anonymous memory, a round trip to a server in another process, the timer
+ * of anonymous memory, the map and unmap of a page by a process that keeps 32
+ * others, a round trip to a server in another process, the timer
  * wheel's walks (disarm, sorted insert, an insert into one slot of 1024), and
  * the three interrupts-off segments of a clock interrupt's timer expiry, which
  * the kernel counts itself, for a burst of 51 fires and for a full rotation of
@@ -2092,6 +2093,60 @@ static int row_pte(int unmap, uint64_t *out, const char *name)
     return rc;
 }
 
+/* An anonymous mmap of one page and its munmap, by a process that keeps
+ * KEPT_MAPS others below it. roottask lists a process's anonymous memory in
+ * address order and walks the list up to the page on each request, so this row
+ * is the cost of the walk, which the rows above, with few mappings, do not
+ * show. Every other mapping is read-only, so that no two become one. As many as
+ * leave a sample well under the 1 ms clock period.
+ */
+#define KEPT_MAPS 32
+#define KEPT_AT (PTE_ROW_AT - 0x200000)
+#define KEPT_PAGE ((size_t) 4096)
+
+static int kept_map(uintptr_t at, int prot)
+{
+    void *p = mmap((void *) at, KEPT_PAGE, prot, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    if (p == MAP_FAILED) {
+        pte_row_err = errno;
+        return -1;
+    }
+    if ((uintptr_t) p != at) {
+        pte_row_err = EADDRINUSE;
+        pte_row_got = (uintptr_t) p;
+        (void) munmap(p, KEPT_PAGE);
+        return -1;
+    }
+    return 0;
+}
+
+static int row_map_kept(uint64_t *out, const char *name)
+{
+    int kept = 0, failed = 0, rc = -1;
+
+    while (kept < KEPT_MAPS &&
+           kept_map(KEPT_AT + (uintptr_t) kept * KEPT_PAGE,
+                    PROT_READ | (kept & 1 ? PROT_WRITE : 0)) == 0)
+        kept++;
+    if (kept == KEPT_MAPS)
+        rc = MEASURE_ROW_PRE(name, (void) 0,
+                             failed |= kept_map(PTE_ROW_AT, PROT_READ | PROT_WRITE) != 0 ||
+                                       munmap((void *) PTE_ROW_AT, KEPT_PAGE) != 0,
+                             0, out);
+    else
+        failed = 1;
+    for (int i = 0; i < kept; i++)
+        failed |= munmap((void *) (KEPT_AT + (uintptr_t) i * KEPT_PAGE), KEPT_PAGE) != 0;
+    if (failed) {
+        printf("icount-gate: FAIL %s: a map at the hint or an unmap failed "
+               "(%s, mapped at %#lx)\n",
+               name, strerror(pte_row_err), (unsigned long) pte_row_got);
+        return -3;
+    }
+    return rc;
+}
+
 /* A round trip to a server in another process, so each sample switches the
  * address space twice (as_switch). The server is this program, started with
  * SWITCH_SERVER_ARG and the chid of a channel it sends its own chid to; it
@@ -2647,6 +2702,8 @@ int main(int argc, char *argv[])
     fails += row_print(rc, "pte-unmap-256k", n);
     rc = row_switch(&n);
     fails += row_print(rc, "process-switch-roundtrip", n);
+    rc = row_map_kept(&n, "map and unmap beside kept mappings");
+    fails += row_print(rc, "map-unmap-kept-32", n);
 
     {
         static const struct {
