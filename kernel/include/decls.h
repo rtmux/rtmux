@@ -362,7 +362,7 @@ void rdecl sched_account_current(void);
 void rdecl sched_account_switch(thread_t *next);
 void rdecl sched_account_restart(thread_t *next);
 uint64_t rdecl sched_account_read(thread_t *thp, uint64_t now);
-int rdecl sched_ss_adjust(void);
+bool rdecl sched_ss_adjust(void);
 void rdecl sched_ss_update(thread_t *thp,
                            sched_info_t *ssinfo,
                            sched_replenish_t *ssrepl,

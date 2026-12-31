@@ -770,8 +770,10 @@ void rdecl sched_ss_update(thread_t *thp,
     (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
 }
 
-/* Apply due replenishments before a reschedule; return 0 if no priority
- * changed.
+/* Apply due replenishments before a reschedule; return whether that switched
+ * the thread active on this hart. A restored priority alone is not reported: it
+ * is mostly that of a thread on another hart, and a caller that has consumed a
+ * request to reschedule this one still has to look at its queue.
  *
  * One entry per hold of ss_repl_slock: budget, entry and base priority are
  * restored under it; moving the thread to that base takes other locks, so it
@@ -779,9 +781,9 @@ void rdecl sched_ss_update(thread_t *thp,
  * WAIT_FOR_CLOCK_DONE). Entries of non-sporadic threads are left for
  * sched_ss_cleanup(). Interrupts are restored between entries.
  */
-int rdecl sched_ss_adjust(void)
+bool rdecl sched_ss_adjust(void)
 {
-    int adjusted = 0;
+    const thread_t *act = get_active_thread(get_cpunum());
 
     if (__atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED) != SS_REPL_NONE) {
         uint64_t bound;
@@ -849,7 +851,6 @@ int rdecl sched_ss_adjust(void)
                 inject_ss_restore_window(thp);
                 (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
                 __atomic_fetch_sub(&thp->ticker_using, 1u, __ATOMIC_RELEASE);
-                adjusted++;
             }
             get_pcpu()->pc_kspin_depth--;
             interrupt_restore(irq);
@@ -859,7 +860,7 @@ int rdecl sched_ss_adjust(void)
     }
 
     chk_dispatch(1);
-    return adjusted;
+    return act != get_active_thread(get_cpunum());
 }
 
 /* Unlink thp's replenishment entry, if it has one, and return how many entries
@@ -3447,7 +3448,7 @@ static void rdecl resched_default(void)
     /* Apply due replenishments; stop if the active thread changed. */
     if ((__atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED) !=
              SS_REPL_NONE &&
-         sched_ss_adjust() != 0) ||
+         sched_ss_adjust()) ||
         (act != get_active_thread(get_cpunum()))) {
         return;
     }

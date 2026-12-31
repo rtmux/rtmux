@@ -10523,6 +10523,22 @@ static bool kw_ss_souls(long *ssinfo, long *unlisted)
     return true;
 }
 
+/* kw_ss_souls once the reap of an earlier case's thread, joined but maybe not
+ * freed yet, is over: no thread out of the vectors, or the last look after a
+ * second.
+ */
+static bool kw_ss_souls_settled(long *ssinfo, long *unlisted)
+{
+    for (int i = 0; i < 200; i++) {
+        if (!kw_ss_souls(ssinfo, unlisted))
+            return false;
+        if (*unlisted == 0)
+            break;
+        sleep_ms(5);
+    }
+    return true;
+}
+
 /* Reaps that waited in place for the pin of a change their destroy handed its
  * cleanup (SCHED_STATS 7) through the helper, reset after the read with reset;
  * -1 if it cannot be read.
@@ -10585,7 +10601,7 @@ static int kw_ss_handed_once(struct inject_serve *k, bool stats, char *detail, s
         snprintf(detail, n, "fixture: destroy statistics or the pin-wait count");
         return -1;
     }
-    if (!kw_ss_souls(&ss0, &un0) ||
+    if (!kw_ss_souls_settled(&ss0, &un0) ||
         test_start_thread(&s.t, SCHED_FIFO, KW_LOW, kw_ss_target, &s) != EOK) {
         snprintf(detail, n, "fixture: kstats or thread");
         if (stats)
@@ -10601,13 +10617,21 @@ static int kw_ss_handed_once(struct inject_serve *k, bool stats, char *detail, s
                atomic_load(&s.in_pinned) == 1;
 
         /* The thread exits under the held change, and the destroy waits for it
-         * far shorter than the hold: once joined, its soul is out of the thread
-         * vector but still allocated, for the change still pins it.
+         * far shorter than the hold: its soul leaves the thread vector but
+         * stays allocated, for the change still pins it. The destroy wakes the
+         * joiner before it takes the thread out of the vector, so look until it
+         * has, at most half the hold.
          */
         atomic_store(&s.stop, 1);
         joined = pthread_join(s.t, NULL) == EOK;
-        if (held && joined && kw_ss_souls(&ss, &un_held))
-            held = un_held > un0;
+        if (held && joined) {
+            uint64_t until = test_mono_ns() + (uint64_t) (hold_ms / 2U) * 1000000ULL;
+
+            while ((held = kw_ss_souls(&ss, &un_held)) && un_held <= un0 &&
+                   test_mono_ns() < until)
+                sleep_ms(1);
+            held = held && un_held > un0;
+        }
         if (stats) {
             /* Bounded by the hold: the release below tells whether the change
              * was still held when the count was read.
@@ -10648,15 +10672,19 @@ static int kw_ss_handed_once(struct inject_serve *k, bool stats, char *detail, s
              "%ld after; pin waits %d%s",
              s.rc_in, done ? "returned" : "did not return", ss0, ss, un0,
              un_held, un, pin_waits, ended ? "" : "; hold ended first");
+    right = done && (s.rc_in == 0 || s.rc_in == ESRCH) && freed;
+
+    /* Before the look at held: a thread that exited before the join was made is
+     * reaped by the joiner, whose join with stats then lasts the whole hold.
+     */
+    if (armed && joined && !ended && right)
+        return 0;
     if (!armed || !held || !joined) {
         snprintf(detail, n,
                  "fixture: the change was not held across the exit, or the "
                  "thread was freed while pinned");
         return -1;
     }
-    right = done && (s.rc_in == 0 || s.rc_in == ESRCH) && freed;
-    if (!ended && right)
-        return 0;
     if (stats && pin_waits < 1)
         snprintf(detail + strlen(detail), n - strlen(detail),
                  "; the reap was not seen waiting for the held change's pin");
