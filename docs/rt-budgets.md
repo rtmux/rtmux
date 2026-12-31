@@ -6111,7 +6111,8 @@ The rows below are the segments gated so far:
   mask came to be kept as a base and scopes, a change that adds no work on
   either path; padding libc's signal state or adding code that never runs at
   roottask's start does not move them, and which of that change's effects on
-  roottask's own run does was not found. Every
+  roottask's own run does was not found. They fell to 114690 and 51016 when the
+  walks of a process's anonymous memory came to read each run once. Every
   sample maps the range the
   sample before it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
@@ -6133,6 +6134,13 @@ The rows below are the segments gated so far:
   thread, armed once the spawn has returned and until the server's exit, kills
   a server that stops answering, which fails the send waiting on it and the
   row; a spawn request that roottask never answers is not covered.
+- map and unmap beside kept mappings (`map-unmap-kept-32`): a 4 KiB anonymous
+  `mmap` and its `munmap` by a process that keeps 32 other one-page mappings
+  below it, alternately writable so that none merge. roottask keeps a process's
+  anonymous memory as one list in address order and walks it from the head for
+  each request, so the count grows with the mappings kept: it read 356184 when
+  each run on the way cost two private calls in most walks, and 222485 with one.
+  32 leave a sample at about 0.45 ms, under the 1 ms clock period.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6712,9 +6720,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 132209
-p99-count: 132209
-budget-count: 132209
+max-count: 114690
+p99-count: 114690
+budget-count: 114690
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6731,9 +6739,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 62785
-p99-count: 62785
-budget-count: 62785
+max-count: 51016
+p99-count: 51016
+budget-count: 51016
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6753,6 +6761,25 @@ samples: 10
 max-count: 5935
 p99-count: 5935
 budget-count: 5935
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Anonymous mmap and munmap beside 32 kept mappings instruction count
+unit: count
+gate-row: map-unmap-kept-32
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 222485
+p99-count: 222485
+budget-count: 222485
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

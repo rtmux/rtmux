@@ -121,6 +121,12 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
         if (run_start >= qend)
             break;
         run_end = run_start + (unsigned) nd.run;
+        if (run_end <= qstart) {
+            /* Wholly before the range: nothing here changes it. */
+            prev_pq = pq;
+            pq = (struct pa_quantum *) nd.next;
+            continue;
+        }
         this_start = max_uint(run_start, qstart);
         this_end = min_uint(run_end, qend);
 
@@ -284,6 +290,7 @@ static int pq_insert(path_object_t *obp,
 {
     struct pa_quantum *prev_pq; /* predecessor (NULL = next slot is head) */
     struct pa_quantum *ins;     /* current insertion point */
+    struct pa_quantum *seen;    /* the entry whose fields ins_nd holds */
     struct pa_quantum *prev;    /* used inside the run-chain build below */
     struct pa_quantum *new;
     struct pa_pq_node ins_nd = {0}; /* the fields of ins */
@@ -307,9 +314,17 @@ static int pq_insert(path_object_t *obp,
      * geometry.
      */
     prev_pq = NULL;
+    seen = NULL;
 
     for (;;) {
-        ins = (prev_pq) ? pa_pq_inuse_next(prev_pq) : obp->mem.mm.pmem;
+        /* Past an entry that was only read, its next is in ins_nd already. */
+        if (!prev_pq)
+            ins = obp->mem.mm.pmem;
+        else if (prev_pq == seen)
+            ins = (struct pa_quantum *) ins_nd.next;
+        else
+            ins = pa_pq_inuse_next(prev_pq);
+        seen = ins;
         if (ins) {
             pa_pq_node(ins, &ins_nd);
             CRASHCHECK(!(ins_nd.flags & PAQ_FLAG_INUSE));
@@ -336,6 +351,7 @@ static int pq_insert(path_object_t *obp,
                     pa_pq_node(new, &nd);
             } while (new);
             pa_pq_set_inuse_next(prev, ins);
+            seen = NULL; /* func ran: read ins again before following it */
             /* prev is now the last quantum in the inserted run. */
             prev_pq = prev;
         }
@@ -465,6 +481,7 @@ int memobj_pmem_walk(
     size_t qend;
     size_t start;
     size_t end;
+    bool called; /* func ran, and may have split pq or linked a run after it */
     int r;
 
     /* Pre-U-mode-flip this loop walked a "pa_quantum **owner" chain ("pq =
@@ -519,10 +536,12 @@ int memobj_pmem_walk(
             break;
         }
         CRASHCHECK(nd.run <= 0);
+        called = false;
         qnext = nd.qpos;
         if ((flags & MPW_HOLES) && (qnext > qpos) && (qnext > qstart)) {
             start = max(qpos, qstart);
             end = min(qend, qnext - 1);
+            called = true;
             r = func(obp, NQUANTUM_TO_LEN(start), NULL, (end - start) + 1, d);
             if (r != EOK)
                 goto done1;
@@ -537,16 +556,18 @@ int memobj_pmem_walk(
             if (nd.blk != PAQ_BLK_FAKE) {
                 if (flags & MPW_SYSRAM) {
                     start = max(qpos, qstart);
+                    called = true;
                     r = func(obp, NQUANTUM_TO_LEN(start), pq + (start - qpos),
                              (end - start) + 1, d);
                 }
             } else if (flags & MPW_PHYS) {
+                called = true;
                 r = func(obp, NQUANTUM_TO_LEN(qpos), pq, (end - qpos) + 1, d);
             }
             if (r != EOK)
                 goto done1;
         }
-        pq = pa_pq_inuse_next(pq);
+        pq = called ? pa_pq_inuse_next(pq) : (struct pa_quantum *) nd.next;
         qpos = qnext;
     }
     return EOK;
