@@ -79,7 +79,7 @@
 #define SYSFS_KSTATS_POOL(name, var) \
     +3 * (sizeof("soul." #name ".reserved=\n") - 1 + 10)
 #define SYSFS_KSTATS_POOLS (0 KSTAT_SOUL_LIST(SYSFS_KSTATS_POOL))
-#define SYSFS_KSTATS_GAUGES 2560
+#define SYSFS_KSTATS_GAUGES 2624
 #if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
 #define SYSFS_KSTATS_PRECHECK                                                  \
     (sizeof("mmapfd.precheck_samples=\n") + 20 +                               \
@@ -406,11 +406,15 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "timer.expiry.slots=%u\ntimer.expiry.timers=%u\n"
                    "timer.expiry.fires=%u\ntimer.expiry.capped=%u\n"
                    "timer.expiry.others=%u\n"
+                   "timer.expiry.rebuild_slots=%u\n"
+                   "timer.expiry.rebuild_entries=%u\n"
+                   "timer.expiry.rebuild_lowers=%u\n"
                    "timer.expiry.walk_instret=%llu\n"
                    "timer.expiry.recompute_instret=%llu\n"
                    "timer.expiry.drain_instret=%llu\n",
                    (unsigned long long) e->seq, e->torn, e->slots, e->timers,
-                   e->fires, e->capped, e->others,
+                   e->fires, e->capped, e->others, e->rebuild_slots,
+                   e->rebuild_entries, e->rebuild_lowers,
                    (unsigned long long) e->walk_instret,
                    (unsigned long long) e->recompute_instret,
                    (unsigned long long) e->drain_instret);

@@ -88,13 +88,17 @@ struct kstat_tlb {
  * otherwise.
  */
 struct kstat_timer_expiry {
-    uint64_t seq;               /* expiries that fired a timer */
-    uint32_t torn;              /* 1 if the record changed while it was read */
-    uint32_t slots;             /* wheel slots its walk visited */
-    uint32_t timers;            /* timers its walk examined */
-    uint32_t fires;             /* timers it fired */
-    uint32_t capped;            /* 1 if it stopped at the per-interrupt cap */
-    uint32_t others;            /* timers on other queues as it began */
+    uint64_t seq;             /* expiries that fired a timer */
+    uint32_t torn;            /* 1 if the record changed while it was read */
+    uint32_t slots;           /* wheel slots its walk visited */
+    uint32_t timers;          /* timers its walk examined */
+    uint32_t fires;           /* timers it fired */
+    uint32_t capped;          /* 1 if it stopped at the per-interrupt cap */
+    uint32_t others;          /* timers on other queues as it began */
+    uint32_t rebuild_slots;   /* occupied slots its rebuild read */
+    uint32_t rebuild_entries; /* timers its rebuild examined */
+    uint32_t rebuild_lowers;  /* times the rebuild's minimum fell */
+    uint32_t pad;
     uint64_t walk_instret;      /* the walk, wheel lock held */
     uint64_t recompute_instret; /* the earliest-deadline rebuild, lock held */
     uint64_t drain_instret;     /* delivery, lock released, interrupts off */

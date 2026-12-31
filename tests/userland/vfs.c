@@ -2066,10 +2066,18 @@ static void test_sys_kstats(void)
               kstats_get(snap, "timer.expiry.capped") >= 0 &&
               kstats_get(snap, "timer.expiry.capped") <= 1 &&
               kstats_get(snap, "timer.expiry.others") >= 0 &&
+              kstats_get(snap, "timer.expiry.rebuild_slots") >= 0 &&
+              kstats_get(snap, "timer.expiry.rebuild_entries") >= 0 &&
+              kstats_get(snap, "timer.expiry.rebuild_lowers") >= 0 &&
+              (kstats_get(snap, "timer.expiry.torn") == 1 ||
+               (kstats_get(snap, "timer.expiry.rebuild_entries") >=
+                    kstats_get(snap, "timer.expiry.rebuild_slots") &&
+                kstats_get(snap, "timer.expiry.rebuild_lowers") <=
+                    kstats_get(snap, "timer.expiry.rebuild_slots"))) &&
               kstats_get(snap, "timer.expiry.walk_instret") >= 0 &&
               kstats_get(snap, "timer.expiry.recompute_instret") >= 0 &&
               kstats_get(snap, "timer.expiry.drain_instret") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 63 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 66 +
                               (size_t) rt_heap + (size_t) precheck_fields +
                               (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",

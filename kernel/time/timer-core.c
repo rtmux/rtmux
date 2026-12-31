@@ -546,8 +546,57 @@ static ktimer_t *timer_fire(ktimer_t *tip)
 static struct {
     uint64_t seq; /* odd while the fields are written */
     uint32_t slots, timers, fires, capped, others;
+    uint32_t rb_slots, rb_entries, rb_lowers;
     uint64_t walk, recompute, drain;
 } expiry_rec;
+
+/* What the rebuild (timer_recompute_deadline) just read, as the same walk
+ * counts it: the occupied slots of the queues with timers, the timers examined
+ * (a slot's leading CLOCK_SOFTTIME ones and the first other), and how often the
+ * running minimum fell. Each moves the rebuild's count, and each depends on
+ * where the system's own timers fall, so a gate row can tell a rebuild of
+ * another shape from a costlier one. Read again after the rebuild's segment,
+ * with the wheel lock still held, on an instruction-count boot alone, into
+ * expiry_shape (kept out of timer_expiry's frame, so the segments around it
+ * compile as before). Boot hart only.
+ */
+static struct {
+    uint32_t slots, entries, lowers;
+} expiry_shape;
+
+static __noinline void expiry_rebuild_shape(void)
+{
+    struct timer_queue *queue;
+    uint64_t next = ~(uint64_t) 0;
+    uint32_t s = 0, e = 0, l = 0;
+
+    for (queue = queue_head; queue; queue = queue->next) {
+        if (queue->num_active == 0)
+            continue;
+        for (unsigned i = 0; i <= queue->mask; i++) {
+            ktimer_t *first = (ktimer_t *) &queue->slot[i];
+
+            if (first->link.next != first)
+                s++;
+            for (ktimer_t *tip = first->link.next; tip != first;
+                 tip = tip->link.next) {
+                e++;
+                if (tip->clockid != CLOCK_SOFTTIME) {
+                    uint64_t deadline = timer_deadline_mono(tip);
+
+                    if (deadline < next) {
+                        next = deadline;
+                        l++;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    expiry_shape.slots = s;
+    expiry_shape.entries = e;
+    expiry_shape.lowers = l;
+}
 
 /* Timers armed, as an expiry began, on the queues other than the current
  * monotonic one (mon_timers): the time-of-day queue and any queue a
@@ -590,6 +639,9 @@ void rdecl timer_expiry_stats(struct kstat_timer_expiry *out)
     out->fires = EXPIRY_REC_LOAD(fires);
     out->capped = EXPIRY_REC_LOAD(capped);
     out->others = EXPIRY_REC_LOAD(others);
+    out->rebuild_slots = EXPIRY_REC_LOAD(rb_slots);
+    out->rebuild_entries = EXPIRY_REC_LOAD(rb_entries);
+    out->rebuild_lowers = EXPIRY_REC_LOAD(rb_lowers);
     out->walk_instret = EXPIRY_REC_LOAD(walk);
     out->recompute_instret = EXPIRY_REC_LOAD(recompute);
     out->drain_instret = EXPIRY_REC_LOAD(drain);
@@ -710,6 +762,8 @@ capped_out:
 
     timer_backlog = (uint8_t) capped;
     i_unlocked = expiry_instret();
+    if (nfires != 0 && cpu_icount_boot)
+        expiry_rebuild_shape();
     kspinlock_unlock_irqrestore(&timer_wheel_slock, sie);
 
     {
@@ -747,6 +801,9 @@ capped_out:
         EXPIRY_REC_STORE(fires, nfires);
         EXPIRY_REC_STORE(capped, (uint32_t) capped);
         EXPIRY_REC_STORE(others, expiry_others);
+        EXPIRY_REC_STORE(rb_slots, expiry_shape.slots);
+        EXPIRY_REC_STORE(rb_entries, expiry_shape.entries);
+        EXPIRY_REC_STORE(rb_lowers, expiry_shape.lowers);
         EXPIRY_REC_STORE(walk, i_recompute - i_walk);
         EXPIRY_REC_STORE(recompute, i_unlocked - i_recompute);
         EXPIRY_REC_STORE(drain, i_drain ? end - i_drain : 0);
