@@ -60,8 +60,13 @@
 
 #include "test-util.h"
 
-#define SLOW_REAP_HOLD_MS 500
-#define SLOW_REAP_PROBE_LIMIT_MS 125 /* a quarter of the hold */
+/* The probe must start at least a quarter of the hold before the hold ends, so
+ * that an answer that waited for the hold's end takes longer than the limit. On
+ * a host with a quarter of a CPU for the guest, the probe has started 1.2 s
+ * after the arm and taken 0.2 s to be answered.
+ */
+#define SLOW_REAP_HOLD_MS 3000
+#define SLOW_REAP_PROBE_LIMIT_MS 750 /* a quarter of the hold */
 #define SLOW_REAP_WAIT_MS 5000
 
 static uint64_t sr_now_ms(void)
