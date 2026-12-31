@@ -1395,11 +1395,15 @@ void __libc_signal_notification_recv(int signo, pid_t sender)
  * its disposition here as raise() does: ignored, or ended on. A stop is left in
  * stop_req, for the system thread to carry out before its first receive
  * (__libc_signal_recv_enter), ahead of any SIGCONT sent since.
+ *
+ * Returns whether a stop was left.
  */
-void __libc_signal_carried(uint64_t sigs, pid_t sender)
+int __libc_signal_carried(uint64_t sigs, pid_t sender)
 {
+    int stop;
+
     if (!sigs)
-        return;
+        return 0;
 
     /* A stop and a SIGCONT both here came in one set whose order is not known
      * (roottask discards the older of the two whenever it knows which). SIGCONT
@@ -1419,7 +1423,9 @@ void __libc_signal_carried(uint64_t sigs, pid_t sender)
     state.carrying = 1;
     drain();
     state.carrying = 0;
+    stop = state.stop_req != 0;
     pthread_mutex_unlock(&state.lock);
+    return stop;
 }
 
 /* Wait until a stop __libc_signal_carried left has taken effect, now that the

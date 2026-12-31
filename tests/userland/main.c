@@ -2674,6 +2674,7 @@ static const struct mode early_modes[] = {
      * before its system thread has had a chance to receive.
      */
     CHILD1("--xsig-loop", exec_signal_loop),
+    CHILD1("--xsig-carry", exec_signal_carry),
     CHILD0("--loader-fd-baseline", loader_fd_baseline),
     CHILD0("--timer-overdue", timer_overdue),
     CHILD1("--loader-fd-baseline-probe", loader_fd_baseline_probe),
