@@ -32,6 +32,7 @@
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
+#include <sys/states.h>
 
 #include "inject-reap.h"
 #include "test-util.h"
@@ -1159,6 +1160,38 @@ int client_info_child(const char *pid_arg, const char *chid_arg)
         (void) sleep(1000);
 }
 
+/* --exec-held-child: a second thread sends 'h' and is held by the server, then
+ * the process execs into client_info_child, whose 'c' tells the server the exec
+ * is done.
+ */
+static int exec_held_coid;
+
+static void *exec_held_send(void *arg)
+{
+    char rep = 0;
+
+    (void) arg;
+    (void) msg_send(exec_held_coid, "h", 1, &rep, 1); /* ended by the exec */
+    return NULL;
+}
+
+int exec_held_child(const char *pid_arg, const char *chid_arg)
+{
+    char *argv[] = {"syscall_testing", "--client-info-child", (char *) pid_arg,
+                    (char *) chid_arg, NULL};
+    pthread_t t;
+
+    exec_held_coid = connect_attach(0, atoi(pid_arg), atoi(chid_arg), 0, 0);
+    if (exec_held_coid == -1)
+        return 2;
+    if (pthread_create(&t, NULL, exec_held_send, NULL) != 0)
+        return 3;
+    if (!test_thread_blocked(t, STATE_REPLY))
+        return 4;
+    (void) execv("/bin/syscall_testing", argv);
+    return 5;
+}
+
 /* client_info_child, after one of its threads has exited on a loan. */
 int client_loan_child(const char *pid_arg, const char *chid_arg)
 {
@@ -1229,6 +1262,81 @@ int client_destroy_child(const char *pid_arg, const char *chid_arg)
     if (__thread_destroy(INT16_MAX, DISC_LOAN_PRIO, NULL) != -1 || errno != ESRCH)
         return 7;
     return client_info_child(pid_arg, chid_arg);
+}
+
+/* An exec destroys a thread whose request the server holds on a channel that
+ * asks for unblock notices: its first pass queues the notice, and its second
+ * ends the wait without the server's answer. The notice must go with the
+ * request: received later, its rcvid names whatever request a thread of the new
+ * image that reuses the number has blocked under it.
+ */
+static void test_exec_drops_queued_unblock(void)
+{
+    static const char name[] =
+        "exec: a held sender's queued unblock notice goes with its request";
+    char pidarg[16], chidarg[16], detail[160];
+    char *argv[] = {"syscall_testing", "--exec-held-child", pidarg, chidarg,
+                    NULL};
+    int chid, rcvid, held = -1, unblocks = 0, status = -1;
+    bool done = false, sent = false;
+    pid_t pid = -1;
+    union {
+        char c;
+        struct _notification n;
+    } m;
+
+    chid = channel_create(RTMUX_FLG_CHF_UNBLOCK);
+    if (chid == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
+        0) {
+        test_fail(name, "posix_spawn failed");
+        (void) channel_destroy(chid);
+        return;
+    }
+
+    /* 'h' is held unanswered, and nothing is received until the new image's 'c'
+     * waits to be: a receive waiting while the exec makes the notice would be
+     * handed it at once, while the request still stood. Then every message
+     * queued is taken.
+     */
+    test_receive_within(5000000000LL);
+    rcvid = msg_receive(chid, &m, sizeof m, NULL);
+    if (rcvid > 0 && m.c == 'h')
+        held = rcvid;
+    /* Still so 100 ms on: not the old image's exec request, sent to roottask
+     * for a moment.
+     */
+    sent = held > 0 && test_child_blocked(pid, STATE_SEND, 5000);
+    if (sent) {
+        sleep_ms(100);
+        sent = test_child_blocked(pid, STATE_SEND, 1);
+    }
+    for (int i = 0; sent && i < 16; i++) {
+        test_receive_within(done ? 200000000LL : 5000000000LL);
+        rcvid = msg_receive(chid, &m, sizeof m, NULL);
+        if (rcvid < 0)
+            break;
+        if (rcvid == 0) {
+            unblocks += m.n.code == _NOTIFICATION_CODE_UNBLOCK;
+            continue;
+        }
+        if (m.c == 'c') {
+            (void) msg_reply(rcvid, 0, &m.c, 1);
+            done = true;
+        }
+    }
+    (void) test_kill_reap_ms(pid, &status, 5000);
+    (void) channel_destroy(chid);
+    snprintf(detail, sizeof detail,
+             "held %d, new image waits to send %d, sent %d, %d unblock notices "
+             "received, child status %#x",
+             held > 0, sent, done, unblocks, (unsigned) status);
+    check(held > 0 && done && unblocks == 0, name, detail);
 }
 
 /* A CHF_DISCONNECT server asks ConnectClientInfo about a scoid whose client was
@@ -3829,6 +3937,7 @@ void test_notifications(void)
     test_sigevent_foreign_code();
     test_notification_global_channel();
     test_client_info_after_disconnect();
+    test_exec_drops_queued_unblock();
     test_disconnect_notice_prio("disconnect notice carries the spawner's priority",
                                 "--client-info-child");
     test_disconnect_notice_prio("disconnect notice after a thread exits on a loan",

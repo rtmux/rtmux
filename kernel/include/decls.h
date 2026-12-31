@@ -355,6 +355,7 @@ void rdecl notification_remove(channel_t *chp, notification_t *pup);
 void rdecl notification_free(channel_t *chp, notification_t *pup);
 
 void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid);
+void rdecl msg_request_drop_unblock(thread_t *thp, connect_t *cop);
 
 /* Add support for sporatic cleanup */
 void rdecl sched_ss_cleanup(thread_t *thp);

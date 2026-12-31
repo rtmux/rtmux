@@ -692,6 +692,15 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
  * otherwise find it pending and give the hart up at once once more.
  */
 #define RTMUX_ITF_SPECRET_YIELD 0x80000U
+
+/* The thread holds one notification soul in reserve (object_reserve at its
+ * create, given back at its reap), for the unblock its server is told of when a
+ * signal, timeout or destroy ends its reply wait: that notice can then always
+ * be queued. Without it an undeliverable notice ends the wait at once, and a
+ * destroyed thread's number can be reused while its server still holds the
+ * request under the same rcvid.
+ */
+#define RTMUX_ITF_UNBLOCK_RESERVED 0x100000U
 #define RTMUX_ITF_INTR_WOKEN_ALL \
     (RTMUX_ITF_INTR_WOKEN | RTMUX_ITF_INTR_WOKEN_PROCESS)
 

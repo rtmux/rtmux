@@ -312,6 +312,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A thread's create must give back what it took when its thread, timeout
     # timer or FP save area cannot be had.
     stage suite --thread-create-alloc-failure
+    # A destroyed waiter whose unblock cannot be made leaves its wait queued,
+    # which must not answer the thread that reuses its number.
+    stage suite --waitpid-reused-waiter
     # A failing kcall must keep its error status when its caller was switched
     # out inside the call, also when the caller may run on every hart.
     stage suite --sched-set-error

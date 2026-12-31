@@ -983,7 +983,8 @@ enum inject_site {
     INJECT_SITE_NOTIFY_STATUS_RELEASED,
     INJECT_SITE_SS_DROP_DONE,
     INJECT_SITE_SS_RESTORE_DONE,
-    INJECT_SITE_SCHED_SET_FREE_YIELD
+    INJECT_SITE_SCHED_SET_FREE_YIELD,
+    INJECT_SITE_UNBLOCK_FAILED
 };
 
 /* DEFER_EXIT: retire the caller's siblings and return the active thread count,
@@ -1009,6 +1010,16 @@ enum inject_site {
  * flush request between its chunks, since boot (low 31 bits).
  */
 #define INJECT_OP_DBGPRINT_POLLS 93
+
+/* FAIL_NEXT_UNBLOCK(pid, any): the next unblock notification force_ready makes
+ * for a reply-blocked thread of pid without a reserved one (UNBLOCK_RESERVED)
+ * is not delivered, as when no receiver waits and the pool is exhausted: the
+ * thread is readied as if its server had answered the unblock. A reserved
+ * notice is delivered and leaves the arm set, unless any is non-zero, which
+ * fails it as well, for the path a thread made at boot still takes. Consumed
+ * once; INT32_MAX disarms. SITE_STATUS(UNBLOCK_FAILED) reports it.
+ */
+#define INJECT_OP_FAIL_NEXT_UNBLOCK 94
 
 #define INJECT_SPIN_MAX_MS 10000
 

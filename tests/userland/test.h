@@ -129,6 +129,7 @@ int notification_clamp_child(const char *mode,
                              const char *pid_arg,
                              const char *chid_arg);
 int disconnect_under_alloc_failure(void);
+int waitpid_reused_waiter(void);
 int pipe_write_alloc_failure(void);
 int thread_create_alloc_failure(void);
 struct stall_watch {
@@ -424,6 +425,7 @@ int exec_swap_chain(const char *count);
 int pgrp_tty_child(int race);
 int disconnect_child(const char *pid_arg, const char *chid_arg);
 int client_info_child(const char *pid_arg, const char *chid_arg);
+int exec_held_child(const char *pid_arg, const char *chid_arg);
 int client_loan_child(const char *pid_arg, const char *chid_arg);
 int client_destroy_child(const char *pid_arg, const char *chid_arg);
 int nfds_race_child(bool grow);

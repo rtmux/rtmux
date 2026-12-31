@@ -417,17 +417,41 @@ void inject_note_prio_deferred_run(void)
 static atomic_int armed_ts_pid = -1;
 static atomic_bool ts_consumed;
 
-int inject_should_fail_turnstile(process_t *prp)
+/* Take a one-shot arm for prp's pid (armed, -1 when none): only the caller that
+ * swaps it away delivers the failure, and marks it consumed. A non-NULL need
+ * must also be set, read after the arm's acquire so that it is the value its
+ * arming published with it.
+ */
+static int inject_take_pid_arm(atomic_int *armed,
+                               atomic_bool *consumed,
+                               const atomic_bool *need,
+                               const process_t *prp)
 {
-    int pid = atomic_load_explicit(&armed_ts_pid, memory_order_acquire);
+    int pid = atomic_load_explicit(armed, memory_order_acquire);
 
     if (pid < 0 || !prp || prp->pid != pid ||
-        !atomic_compare_exchange_strong_explicit(&armed_ts_pid, &pid, -1,
-                                                 memory_order_acq_rel,
-                                                 memory_order_relaxed))
+        (need && !atomic_load_explicit(need, memory_order_relaxed)) ||
+        !atomic_compare_exchange_strong_explicit(
+            armed, &pid, -1, memory_order_acq_rel, memory_order_relaxed))
         return 0;
-    atomic_store_explicit(&ts_consumed, true, memory_order_release);
+    atomic_store_explicit(consumed, true, memory_order_release);
     return 1;
+}
+
+/* The pid whose next unblock notification is not delivered, or -1. */
+static atomic_int armed_unblock_pid = -1;
+static atomic_bool armed_unblock_any; /* reserved notices fail too */
+static atomic_bool unblock_consumed;
+
+int inject_should_fail_unblock(const process_t *prp, bool reserved)
+{
+    return inject_take_pid_arm(&armed_unblock_pid, &unblock_consumed,
+                               reserved ? &armed_unblock_any : NULL, prp);
+}
+
+int inject_should_fail_turnstile(process_t *prp)
+{
+    return inject_take_pid_arm(&armed_ts_pid, &ts_consumed, NULL, prp);
 }
 
 /* One-shot stalls, one per site: the pid whose next pass stalls (-1 none) and
@@ -3644,6 +3668,17 @@ void kext_debug_inject(void *data)
         atomic_store_explicit(&ts_consumed, false, memory_order_relaxed);
         atomic_store_explicit(&armed_ts_pid, (int) arg0, memory_order_release);
         break;
+    case INJECT_OP_FAIL_NEXT_UNBLOCK:
+        if (arg0 > INT32_MAX) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&unblock_consumed, false, memory_order_relaxed);
+        atomic_store_explicit(&armed_unblock_any, arg1 != 0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&armed_unblock_pid, (int) arg0,
+                              memory_order_release);
+        break;
     case INJECT_OP_FIRE_IST:
         ret = inject_fire_ist(arg0, arg1);
         break;
@@ -4158,6 +4193,8 @@ void kext_debug_inject(void *data)
         else if (arg0 == INJECT_SITE_SCHED_SET_FREE_YIELD)
             ret = (int) atomic_load_explicit(&sched_set_free_yield,
                                              memory_order_acquire);
+        else if (arg0 == INJECT_SITE_UNBLOCK_FAILED)
+            ret = atomic_load_explicit(&unblock_consumed, memory_order_acquire);
         else if (arg0 == INJECT_SITE_SEEN_READY_DONE)
             ret = atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
                                        memory_order_acquire);

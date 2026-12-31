@@ -2424,10 +2424,10 @@ static void test_eintr_waitpid(void)
     kill_cleanup(7, 7);
 }
 
-/* waitpid() whose thread is destroyed while it waits: the destroy sends
- * roottask no unblock, so the waiter stays queued. When the child is killed,
- * that dead waiter must not take its status; the child stays a zombie for the
- * next waitpid.
+/* waitpid() whose thread is destroyed while it waits: the destroy ends the
+ * wait (an unblock, queued from the thread's reserve, which roottask answers
+ * before the thread dies). When the child is killed, the dead waiter must not
+ * take its status; the child stays a zombie for the next waitpid.
  */
 static void *waitpid_parked(void *arg)
 {
@@ -2471,6 +2471,159 @@ static void test_waitpid_destroyed_waiter(void)
     check(test_waitpid_ms(child, &st, 5000) && WIFSIGNALED(st) &&
               WTERMSIG(st) == SIGKILL,
           name, "the child's status was lost");
+}
+
+/* --waitpid-reused-waiter: a thread that reuses a destroyed waiter's number
+ * has its rcvid on the same connection, but not its request. A destroy tells
+ * roottask (an unblock), which ends the wait. A notice that could not be
+ * queued (fail-unblock: no receiver waiting and the pool exhausted) would end
+ * the thread at once and leave its wait for child A queued, to answer the new
+ * thread's wait for child B when A ends; a thread's reserved notice is always
+ * queued. So the new thread still waits once A is killed, A is left a zombie,
+ * and B's end reaches the new thread. Return value: TC_EXIT_SKIP without fault
+ * injection, else 0.
+ */
+static pid_t reused_child_b;
+static pthread_t reused_tid;
+static atomic_int reused_got = -2, reused_go;
+static int reused_status;
+
+/* Once let go (reused_go), the thread with the destroyed waiter's number
+ * (reused_tid) waits for B; any other ends.
+ */
+static void *waitpid_reused(void *arg)
+{
+    (void) arg;
+    while (!atomic_load(&reused_go))
+        sleep_ms(1);
+    if (pthread_self() == reused_tid)
+        atomic_store(&reused_got,
+                     (int) waitpid(reused_child_b, &reused_status, 0));
+    return NULL;
+}
+
+int waitpid_reused_waiter(void)
+{
+    static const char name[] =
+        "waitpid: a destroyed waiter's queued wait does not answer its tid's "
+        "next";
+    static const char *const key = "roottask.wait_entries";
+    char *argv[] = {"sleep", "30", NULL};
+    char detail[160], pidarg[16];
+    pthread_t t, t2, filler[50];
+    pid_t a = -1;
+    long before = -1, held = -1, queued = -1, destroyed = -1;
+    int nfiller = 0;
+    bool armed;
+    void *ret;
+    int st = -1, got;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    reused_child_b = -1;
+    if (kstats_quiet(-1, &key, &before, 1) != 0 ||
+        posix_spawn(&a, "/bin/sleep", NULL, NULL, argv, NULL) != 0 ||
+        posix_spawn(&reused_child_b, "/bin/sleep", NULL, NULL, argv, NULL) !=
+            0) {
+        test_fail(name, "kstats or spawn failed");
+        goto out;
+    }
+    if (pthread_create(&t, NULL, waitpid_parked, &a) != 0) {
+        test_fail(name, "pthread_create failed");
+        goto out;
+    }
+
+    /* Destroyed once roottask has queued its wait, with an unreserved unblock
+     * failing to be queued.
+     */
+    armed = test_thread_blocked(t, STATE_REPLY) &&
+            kstats_wait(-1, key, before + 1, 1, &queued) == 0 &&
+            inject_run("fail-unblock", pidarg, NULL) == 0 &&
+            thread_destroy_r((int) t, -1, NULL) == EOK;
+    (void) inject_run("fail-unblock", INJECT_PID_NONE, NULL);
+    if (!armed) {
+        test_fail(name, "the first waiter was not queued, inject refused to "
+                        "arm, or the waiter was not destroyed");
+        (void) kill(a, SIGKILL);
+        (void) pthread_join(t, &ret);
+        goto out;
+    }
+    (void) pthread_join(t, &ret); /* frees its number for the next thread */
+
+    /* For the report only: roottask answers the unblock before it frees the
+     * wait, so this can still count t's.
+     */
+    (void) kstats_quiet(-1, &key, &destroyed, 1);
+
+    /* A new thread takes the lowest free number, which is t's only once the
+     * kernel has taken t out of its table (that can come after the join) and
+     * no lower one is free: a thread that gets another is kept until the end,
+     * so the next one made gets a higher number.
+     */
+    atomic_store(&reused_go, 0);
+    atomic_store(&reused_got, -2);
+    reused_tid = t;
+    for (;;) {
+        if (pthread_create(&t2, NULL, waitpid_reused, NULL) != 0) {
+            t2 = 0;
+            break;
+        }
+        if (t2 == t || nfiller == 50)
+            break;
+        filler[nfiller++] = t2;
+        if (t2 > t)
+            sleep_ms(10); /* t's number is not free yet */
+    }
+    atomic_store(&reused_go, 1);
+    while (nfiller > 0)
+        (void) pthread_join(filler[--nfiller], &ret);
+    if (t2 != t || !test_thread_blocked(t2, STATE_REPLY) ||
+        kstats_wait(-1, key, before + 1, 1, &held) != 0) {
+        (void) snprintf(detail, sizeof detail,
+                        "tid %d after %d, or the new wait not queued (wait "
+                        "entries %ld at start, %ld queued, %ld after the "
+                        "destroy, %ld now)",
+                        (int) t2, (int) t, before, queued, destroyed, held);
+        test_fail(name, detail);
+        (void) kill(reused_child_b, SIGKILL);
+        if (t2)
+            (void) pthread_join(t2, &ret);
+        goto out;
+    }
+    (void) kill(a, SIGKILL);
+    sleep_ms(300);
+    got = atomic_load(&reused_got);
+    if (got != -2) {
+        (void) snprintf(detail, sizeof detail,
+                        "the wait for %d returned %d when %d ended",
+                        (int) reused_child_b, got, (int) a);
+        test_fail(name, detail);
+        (void) kill(reused_child_b, SIGKILL);
+        (void) pthread_join(t2, &ret);
+        goto out;
+    }
+    if (!test_waitpid_ms(a, &st, 5000) || !WIFSIGNALED(st)) {
+        test_fail(name, "child A's status was taken");
+        (void) kill(reused_child_b, SIGKILL);
+        (void) pthread_join(t2, &ret);
+        goto out;
+    }
+    a = -1;
+    (void) kill(reused_child_b, SIGKILL);
+    (void) pthread_join(t2, &ret);
+    got = atomic_load(&reused_got);
+    check(got == reused_child_b && WIFSIGNALED(reused_status) &&
+              WTERMSIG(reused_status) == SIGKILL,
+          name, "B's end did not reach the new waiter");
+    if (got == reused_child_b)
+        reused_child_b = -1; /* reaped by the new waiter */
+out:
+    if (a > 0)
+        (void) test_kill_reap_ms(a, &st, 5000);
+    if (reused_child_b > 0)
+        (void) test_kill_reap_ms(reused_child_b, &st, 5000);
+    return 0;
 }
 
 /* A WNOHANG poll never waits, so a caught signal must not end it with EINTR
