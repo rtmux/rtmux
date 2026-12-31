@@ -5993,7 +5993,10 @@ The rows below are the segments gated so far:
   cleared when the next create takes it (`EXTRA_FLAG_STACK_KEPT`).
   It fell by 16 when the allocator's lock came to be taken through the mutex
   fast path and kernel wait directly, without the `pthread_mutex_lock`
-  wrapper (`__libc_untracked_lock`), as the create allocates.
+  wrapper (`__libc_untracked_lock`), as the create allocates. It rose by 15
+  when `pthread_exit` came to tell the signal code it is leaving, before its
+  cleanups and after its destructors (two calls that return at once when no
+  signal mask scope is open and no thread is leaving).
   Each sample allocates three kernel objects, the thread and its timeout timer
   among them, and frees them again. A freed object stays in its type's pool
   unless the pool holds more than the most in use over the type's last 100
@@ -6103,7 +6106,12 @@ The rows below are the segments gated so far:
   held an interrupt, so its lowest count was not the path alone. It fell by
   58025 when roottask came to clear new pages more cheaply, and both rows rose
   by 23 when `msg_info`, which roottask asks once for each map and unmap,
-  came to report whether the request is still the caller's own. Every
+  came to report whether the request is still the caller's own. The map fell
+  from 132259 to 132209 and the unmap from 62806 to 62785 when libc's signal
+  mask came to be kept as a base and scopes, a change that adds no work on
+  either path; padding libc's signal state or adding code that never runs at
+  roottask's start does not move them, and which of that change's effects on
+  roottask's own run does was not found. Every
   sample maps the range the
   sample before it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
@@ -6514,9 +6522,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31505
-p99-count: 31505
-budget-count: 31505
+max-count: 31520
+p99-count: 31520
+budget-count: 31520
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6704,9 +6712,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 132259
-p99-count: 132259
-budget-count: 132259
+max-count: 132209
+p99-count: 132209
+budget-count: 132209
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6723,9 +6731,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 62806
-p99-count: 62806
-budget-count: 62806
+max-count: 62785
+p99-count: 62785
+budget-count: 62785
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

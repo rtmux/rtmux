@@ -65,17 +65,36 @@ void __libc_signal_recv_enter(void) __hidden;
 void __libc_signal_recv_exit(void) __hidden;
 void __libc_signal_recv_gone(void) __hidden;
 
+/* pthread_exit, before the thread's cleanups and after its destructors (see
+ * thread_exit_mark in signal-state.c).
+ */
+void __libc_signal_thread_exit_begin(void) __hidden;
+void __libc_signal_thread_exit(void) __hidden;
+
 /* Called by the system thread when a _NOTIFICATION_CODE_SIGNAL notification is
  * received. Updates pending, runs the handler asynchronously from the system
  * thread if the signal is unblocked.
  */
 void __libc_signal_notification_recv(int signo, pid_t sender) __hidden;
 
-/* Synchronous in-thread dispatch. Used by raise(): runs the registered handler
- * from the calling thread, under the standard POSIX semantics (block sig during
- * the handler unless SA_NODEFER).
+/* Synchronous in-thread dispatch. Used by kill() of the caller and
+ * pthread_kill() of another thread: runs the registered handler from the
+ * calling thread, under the standard POSIX semantics (block sig during the
+ * handler unless SA_NODEFER).
  */
 int __libc_signal_raise(int signo) __hidden;
+
+/* raise() and pthread_kill() of the caller: as __libc_signal_raise, and the
+ * signal's handler runs before it returns also on a thread on its way out of
+ * pthread_exit.
+ */
+int __libc_signal_raise_own(int signo) __hidden;
+
+/* abort()'s first SIGABRT: as __libc_signal_raise_own, delivered when the
+ * caller's own mask lets it through, even if another thread's scope (a handler
+ * run, a pselect wait) blocks it.
+ */
+int __libc_signal_raise_abort(void) __hidden;
 
 /* Real implementations the public sig* shims delegate to. They take the
  * libc-private signal lock for the duration.
@@ -155,12 +174,73 @@ void __libc_wait_purge(int tid) __hidden;
 
 #define __LIBC_PSELECT_WAKE_CODE 1
 
+/* A scope of the signal mask: a pselect's wait or a handler's run, on the
+ * thread that owns it. The process keeps one mask, so each scope keeps only its
+ * own part of it, and the mask in force is worked out from the base mask and
+ * the scopes open (signal-state.c, mask_compute): a scope may end before one
+ * opened after it, on another thread, without putting back a mask that is no
+ * longer anyone's. The record lives on its owner's stack while it is open.
+ */
+typedef struct libc_mask_scope {
+    struct libc_mask_scope *next;
+    pthread_t owner;
+    enum {
+        LIBC_SCOPE_HANDLER, /* a handler's run */
+        LIBC_SCOPE_PSELECT, /* a pselect's wait */
+        LIBC_SCOPE_HOLD,    /* a jump's: held only; after and unblock record
+                             * what was asked of the base while it was open
+                             */
+    } kind;
+    int replace; /* set replaces the mask before the scope: a pselect's mask,
+                  * or a handler's sigprocmask(SIG_SETMASK)
+                  */
+    sigset_t set;
+    sigset_t block;     /* a handler's own blocks, and the handler's mask */
+    sigset_t unblock;   /* a handler's own unblocks */
+    sigset_t after;     /* asked blocked outside any handler since it opened */
+    sigset_t held;      /* blocked after every scope: a jump hold's mask, or
+                         * what a cancel of the thread handed on to it
+                         */
+    sigset_t held_base; /* as held, while the base blocks it: what a cancel
+                         * handed on that only a block of the base (after)
+                         * kept
+                         */
+} libc_mask_scope_t;
+
 int __libc_signal_pselect_begin(const sigset_t *set,
                                 int coid,
-                                sigset_t *oset,
+                                libc_mask_scope_t *scope,
                                 unsigned *seq) __hidden;
 int __libc_signal_pselect_end(int coid,
-                              const sigset_t *oset,
+                              libc_mask_scope_t *scope,
                               unsigned seq) __hidden;
+
+/* The end of a pselect's wait whose thread is leaving it (cancelled, or jumped
+ * past it): as __libc_signal_pselect_end, but nothing is delivered on the way,
+ * and a scope that is not open is ignored.
+ */
+void __libc_signal_pselect_drop(int coid, libc_mask_scope_t *scope) __hidden;
+
+/* The calling thread's own mask: the base and its own scopes (what sigsetjmp
+ * saves), not another thread's pselect or handler.
+ */
+void __libc_signal_own_mask(sigset_t *set) __hidden;
+
+
+/* A jump of the calling thread to the frame whose stack pointer is sp: drop the
+ * cancellation cleanups of the frames below it from the list, so none is left
+ * on a dead frame, running, innermost first, only those that give back a
+ * handler's mask or a pselect's or select's wait, as a cancel there would (a
+ * jump out of pthread_cleanup_push's scope runs none of the caller's, as
+ * before; POSIX leaves it undefined); then the mask is saved if not NULL, else
+ * the thread's own as it was.
+ */
+void __libc_signal_jump(const void *sp, const sigset_t *saved) __hidden;
+
+/* pselect's cleanup (poll.c) and select's (select.c), which a jump past the
+ * wait runs.
+ */
+void __libc_poll_psel_cancel(void *arg) __hidden;
+void __libc_select_cancel(void *pfds) __hidden;
 
 #endif /* _RTMUX_LIBC_SIGNAL_STATE_H */

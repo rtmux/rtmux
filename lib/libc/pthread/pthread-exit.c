@@ -30,6 +30,11 @@ void pthread_exit(void *value_ptr)
      */
     __libc_wait_purge((int) pthread_self());
 
+    /* A thread leaving a handler or a pselect delivers no signal from here on
+     * (thread_exit_mark).
+     */
+    __libc_signal_thread_exit_begin();
+
     /* call the cleanup handlers */
     while ((handler = tls->__cleanup)) {
         tls->__cleanup = handler->__next;
@@ -82,6 +87,7 @@ void pthread_exit(void *value_ptr)
         }
     }
 
+    __libc_signal_thread_exit();
     __ulock_debug_thread_exit();
     (void) thread_destroy_r(0, -1, value_ptr);
 #ifdef __GNUC__

@@ -14,7 +14,7 @@ void abort(void)
     sigemptyset(&abrt);
     sigaddset(&abrt, SIGABRT);
     sigprocmask(SIG_UNBLOCK, &abrt, NULL);
-    raise(SIGABRT);
+    (void) __libc_signal_raise_abort();
 
     struct sigaction sa = {.sa_handler = SIG_DFL};
     sigemptyset(&sa.sa_mask);

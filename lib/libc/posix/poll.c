@@ -548,21 +548,22 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
     return poll_leave(&w, ready);
 }
 
-/* A pselect wait: its channel and the signal mask it replaced. */
+/* A pselect wait: its channel and the scope of its signal mask. */
 struct poll_psel {
     struct poll_chan ch;
-    sigset_t oldmask;
+    libc_mask_scope_t scope;
     unsigned seq;
 };
 
-/* Cancellation cleanup: give the process back its signal mask and the pselect
- * wake slot, which would otherwise stay claimed by a dead thread.
+/* Cancellation cleanup, also run by a jump past the wait (setjmp.c): give the
+ * process back its signal mask and the pselect wake slot, which would otherwise
+ * stay claimed by a dead thread, and the channel.
  */
-static void poll_psel_cancel(void *arg)
+void __libc_poll_psel_cancel(void *arg)
 {
     struct poll_psel *ps = arg;
 
-    (void) __libc_signal_pselect_end(ps->ch.coid, &ps->oldmask, ps->seq);
+    __libc_signal_pselect_drop(ps->ch.coid, &ps->scope);
     poll_chan_release(&ps->ch);
 }
 
@@ -612,13 +613,16 @@ int __poll_pselect(struct pollfd *fds,
     if ((timeout_ms != 0 || more) && poll_chan_create(&ps.ch) == -1)
         return -1;
 
-    if (__libc_signal_pselect_begin(sigmask, ps.ch.coid, &ps.oldmask,
-                                    &ps.seq) == -1) {
-        poll_chan_release(&ps.ch);
-        return -1;
+    /* From before the mask is set until it is put back: either may deliver a
+     * signal whose handler ends the thread or jumps past here.
+     */
+    pthread_cleanup_push(__libc_poll_psel_cancel, &ps);
+    if (__libc_signal_pselect_begin(sigmask, ps.ch.coid, &ps.scope, &ps.seq) ==
+        -1) {
+        saved = errno;
+        ready = -1;
+        goto out;
     }
-
-    pthread_cleanup_push(poll_psel_cancel, &ps);
     for (;;) {
         ready = poll_scan(fds, nfds);
         if (ready == 0 && timeout_ms != 0)
@@ -634,12 +638,13 @@ int __poll_pselect(struct pollfd *fds,
         if (timeout_ms < 0)
             timeout_ms = -1;
     }
-    pthread_cleanup_pop(0);
     saved = errno;
-    if (__libc_signal_pselect_end(ps.ch.coid, &ps.oldmask, ps.seq)) {
+    if (__libc_signal_pselect_end(ps.ch.coid, &ps.scope, ps.seq)) {
         saved = EINTR;
         ready = -1;
     }
+out:
+    pthread_cleanup_pop(0);
     errno = saved;
     poll_chan_release(&ps.ch);
     return ready;

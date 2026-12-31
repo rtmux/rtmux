@@ -48,7 +48,14 @@
 #include <stdlib.h>
 #include <time.h>
 #include <sys/rtmux-core.h>
+#include <sys/storage.h>
 #include <sys/procmsg.h>
+
+/* Weak: a jump compares cleanup records with these, and a program that has no
+ * pselect or select has none of their records, and need not link either.
+ */
+#pragma weak __libc_poll_psel_cancel
+#pragma weak __libc_select_cancel
 
 #define LIBC_NSIG MAXSIG /* table size — covers all of [1, MAXSIG] */
 
@@ -80,13 +87,26 @@ static inline int sigset_empty(const sigset_t *s)
     return s->bits[0] == 0 && s->bits[1] == 0;
 }
 
+/* Threads on their way out at once that defer delivery (thread_exit_mark); one
+ * past that many delivers as before.
+ */
+#define LIBC_LEAVERS 8
+
 /* The table. Static-initialized so that any sigaction() call before
  * pthread_mutex_init runs (impossible in practice — but principled) finds a
  * usable mutex.
  */
 static struct {
     struct sigaction handlers[LIBC_NSIG + 1]; /* index 1..LIBC_NSIG */
+
+    /* The signal mask. `base` is what sigprocmask sets outside a handler;
+     * `scopes` the pselect waits and handler runs open now, oldest first, each
+     * with its own part (libc_mask_scope_t); `mask` the mask in force, worked
+     * out from them (mask_compute) whenever one changes. All guarded by lock.
+     */
     sigset_t mask;
+    sigset_t base;
+    libc_mask_scope_t *scopes;
     sigset_t pending;
 
     /* Sender of the pending (or last coalesced) instance of each signal; for a
@@ -140,8 +160,11 @@ static struct {
     int exec_hold;
     int sys_idle;
     int sys_parked;
+    int sys_gone;   /* the system thread ended, or the image has none */
+    int sys_wanted; /* a thread on its way out left it to deliver */
+    int nleavers;
+    pthread_t leavers[LIBC_LEAVERS]; /* threads on their way out */
     int sys_handling;
-    sigset_t sys_added; /* what such handlers added to the mask */
     pthread_cond_t exec_wait;
 } state = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -149,6 +172,110 @@ static struct {
     .exec_wait = PTHREAD_COND_INITIALIZER,
     .pselect_coid = -1,
 };
+
+/* Take SIGKILL and SIGSTOP out of s: no mask blocks them. */
+static inline void sigset_clr_uncatchable(sigset_t *s)
+{
+    sigset_clr(s, SIGKILL);
+    sigset_clr(s, SIGSTOP);
+}
+
+/* The mask the scopes open give, from the base, applied in the order they
+ * opened: a pselect's mask, or a SIG_SETMASK made in a handler, replaces the
+ * mask before it; a handler adds its own mask and the blocks it made and takes
+ * away its unblocks, and what was asked blocked outside any handler since the
+ * scope opened is blocked again while it still is; what a scope holds (a jump's
+ * hold, or what a cancel of its thread handed on to it) is added after all of
+ * them. With own set, only the calling thread's scopes count, holds not, and
+ * not those of its scopes that lie below the address below (NULL: none): the
+ * mask it would have alone, or once it left the frames there. Caller holds
+ * state.lock.
+ */
+static void mask_of(sigset_t *m, int own, const void *below)
+{
+    const libc_mask_scope_t *sc;
+    pthread_t self = own ? pthread_self() : 0;
+    sigset_t held = {0};
+
+    *m = state.base;
+    for (sc = state.scopes; sc; sc = sc->next) {
+        for (int i = 0; i < 2 && !own; i++)
+            held.bits[i] |=
+                sc->held.bits[i] | (sc->held_base.bits[i] & state.base.bits[i]);
+        if (sc->kind == LIBC_SCOPE_HOLD)
+            continue;
+        if (own && (!pthread_equal(sc->owner, self) ||
+                    (uintptr_t) sc < (uintptr_t) below))
+            continue;
+
+        /* What a cancel handed on to the thread's scope is the thread's own. */
+        for (int i = 0; i < 2 && own; i++)
+            held.bits[i] |=
+                sc->held.bits[i] | (sc->held_base.bits[i] & state.base.bits[i]);
+        if (sc->replace)
+            *m = sc->set;
+        for (int i = 0; i < 2; i++)
+            m->bits[i] =
+                ((m->bits[i] | sc->block.bits[i]) & ~sc->unblock.bits[i]) |
+                (sc->after.bits[i] & state.base.bits[i]);
+    }
+    for (int i = 0; i < 2; i++)
+        m->bits[i] |= held.bits[i];
+}
+
+static void mask_compute(void)
+{
+    mask_of(&state.mask, 0, NULL);
+}
+
+/* Open scope on the calling thread, after every one open. Caller holds
+ * state.lock.
+ */
+static void scope_open(libc_mask_scope_t *scope)
+{
+    libc_mask_scope_t **pp = &state.scopes;
+
+    scope->next = NULL;
+    scope->owner = pthread_self();
+    sigemptyset(&scope->after);
+    while (*pp)
+        pp = &(*pp)->next;
+
+    /* Atomic: thread_exit_mark reads the head unlocked. */
+    __atomic_store_n(pp, scope, __ATOMIC_RELAXED);
+    mask_compute();
+}
+
+/* Close scope, wherever it is in the list; one not in it is left alone. Caller
+ * holds state.lock.
+ */
+static int scope_close(libc_mask_scope_t *scope)
+{
+    libc_mask_scope_t **pp;
+
+    for (pp = &state.scopes; *pp; pp = &(*pp)->next) {
+        if (*pp == scope) {
+            __atomic_store_n(pp, scope->next, __ATOMIC_RELAXED);
+            mask_compute();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The innermost handler scope of the calling thread, or NULL. Caller holds
+ * state.lock.
+ */
+static libc_mask_scope_t *scope_handler_own(void)
+{
+    libc_mask_scope_t *sc, *found = NULL;
+    pthread_t self = pthread_self();
+
+    for (sc = state.scopes; sc; sc = sc->next)
+        if (sc->kind == LIBC_SCOPE_HANDLER && pthread_equal(sc->owner, self))
+            found = sc;
+    return found;
+}
 
 /* Default-action policy. POSIX defines five categories; we collapse them into
  * terminate / ignore / stop (no core dumps). SIGKILL and SIGSTOP are
@@ -570,6 +697,7 @@ void __libc_signal_init(void)
         sigemptyset(&state.handlers[i].sa_mask);
     }
     sigemptyset(&state.mask);
+    sigemptyset(&state.base);
     sigemptyset(&state.pending);
     memset(state.pending_pid, 0, sizeof state.pending_pid);
     intr_rearm();
@@ -632,14 +760,24 @@ void __libc_signal_recv_enter(void)
      * before anything newer is received, as it was sent first. The lock is kept
      * until SIGCONT, as for any stop.
      */
-    if (take_stop_req_locked())
-        return;
-    if (state.exec_hold) {
-        state.sys_parked = 1;
-        while (state.exec_hold)
-            (void) sync_condvar_wait_r((sync_t *) &state.exec_wait,
-                                       (sync_t *) &state.lock);
-        state.sys_parked = 0;
+    for (;;) {
+        if (take_stop_req_locked())
+            return;
+        if (state.exec_hold) {
+            state.sys_parked = 1;
+            while (state.exec_hold)
+                (void) sync_condvar_wait_r((sync_t *) &state.exec_wait,
+                                           (sync_t *) &state.lock);
+            state.sys_parked = 0;
+        }
+
+        /* What a thread on its way out left to deliver (leaver_drain); the
+         * handlers run unlocked, so the stop and exec tests come again.
+         */
+        if (!state.sys_wanted)
+            break;
+        state.sys_wanted = 0;
+        drain();
     }
     state.sys_idle = 1;
     pthread_mutex_unlock(&state.lock);
@@ -655,6 +793,15 @@ void __libc_signal_recv_gone(void)
     pthread_mutex_lock(&state.lock);
     state.sys_tid = 0;
     state.sys_idle = 0;
+    state.sys_gone = 1;
+
+    /* From here a thread on its way out defers nothing (drain_sync); what one
+     * left for this thread before, it runs on its way.
+     */
+    if (state.sys_wanted) {
+        state.sys_wanted = 0;
+        drain();
+    }
     pthread_mutex_unlock(&state.lock);
 }
 
@@ -706,27 +853,23 @@ void __libc_signal_exec_begin(sigset_t *ignored,
         pthread_mutex_lock(&state.lock);
     }
 
-    /* A handler on the system thread has its own blocks in the mask; an exec
-     * from another thread meanwhile keeps the mask without them, but with what
-     * any thread has blocked since the handler began. One from the handler
-     * itself keeps the mask it runs with.
+    /* The new image starts with the caller's mask: the base and the caller's
+     * own scopes (a handler it runs, with what that handler blocked), not
+     * another thread's handler or pselect.
      */
-    *blocked = state.mask;
-    if (state.sys_handling && pthread_self() != state.sys_tid) {
-        blocked->bits[0] &= ~state.sys_added.bits[0];
-        blocked->bits[1] &= ~state.sys_added.bits[1];
-    }
+    mask_of(blocked, 1, NULL);
 
     /* A signal held while the system thread was being parked, unblocked in the
      * mask the new image starts with and at its default action of ending the
      * process, ends it now: it arrived before the exec, and carried along it
      * would be held again by an image that execs before its own system thread
      * can take it, for as long as the images keep exec'ing. A caught one is
-     * carried: the new image may install a handler for it first.
+     * carried: the new image may install a handler for it first; so is one
+     * another thread's scope blocks now, which a failed exec leaves pending.
      */
     for (signo = 1; signo <= LIBC_NSIG; signo++) {
         if (sigset_test(&state.pending, signo) &&
-            !sigset_test(blocked, signo) &&
+            !sigset_test(blocked, signo) && !sigset_test(&state.mask, signo) &&
             state.handlers[signo].sa_handler == SIG_DFL &&
             default_is_exit(signo)) {
             pthread_mutex_unlock(&state.lock);
@@ -770,28 +913,251 @@ void __libc_signal_exec_inherit(uint64_t ignored, uint64_t blocked)
         if ((ignored & bit) && !signo_uncatchable(signo))
             state.handlers[signo].sa_handler = SIG_IGN;
         if ((blocked & bit) && !signo_uncatchable(signo))
-            sigset_set(&state.mask, signo);
+            sigset_set(&state.base, signo);
     }
+    mask_compute();
     intr_rearm();
     hold_report();
     pthread_mutex_unlock(&state.lock);
 }
 
-/* deliver_one — run the handler for "signo" if installed and not blocked.
- * Caller MUST hold state.lock; this function drops the lock around the actual
- * handler call and re-acquires before returning.
- *
- * Returns 1 if a handler ran (or default action terminated us, in which case we
- * don't return), 0 if the signal was blocked or ignored.
+/* A handler's run: its scope, its action, and whether the system thread runs
+ * it.
  */
-static int deliver_one(int signo)
+struct handler_run {
+    libc_mask_scope_t scope;
+    const struct sigaction *sa;
+    int on_sys;
+};
+
+/* The end of a handler's run, returned from or left (handler_left): close its
+ * scope, and tell the calls that wait for a signal to be caught. Caller holds
+ * state.lock.
+ */
+static void handler_end_locked(struct handler_run *run)
+{
+    const struct sigaction *sa = run->sa;
+
+    state.sys_handling -= run->on_sys;
+    scope_close(&run->scope);
+    hold_report();
+    state.delivered++;
+
+    /* The pselect waiting now, before interrupt_one_waiter may drop the lock
+     * and a pselect that began after this delivery takes the slot.
+     */
+    if (state.pselect_coid != -1)
+        (void) msg_send_notification(state.pselect_coid, -1,
+                                     __LIBC_PSELECT_WAKE_CODE, 0);
+    pthread_cond_signal(&state.wait);
+
+    /* A handler with SA_RESTART interrupts only a call registered with
+     * __libc_wait_enter_any: with none registered there is no list to walk.
+     */
+    if (handler_catches(sa) && (!(sa->sa_flags & SA_RESTART) || state.wait_any))
+        interrupt_one_waiter(!!(sa->sa_flags & SA_RESTART));
+}
+
+/* Whether the calling thread is on its way out (thread_exit_mark). Caller holds
+ * state.lock.
+ */
+static int leaving_self(void)
+{
+    pthread_t self = pthread_self();
+
+    for (int i = 0; i < state.nleavers; i++)
+        if (pthread_equal(state.leavers[i], self))
+            return 1;
+    return 0;
+}
+
+/* pthread_exit, before the thread's cleanups run (begin set) and after its
+ * thread-specific data destructors (begin clear). A thread that leaves with a
+ * handler or a pselect of its own still open (a cancel, or pthread_exit in a
+ * handler) is on its way out with code still to run that a handler run on it
+ * might wait for, or that might wait for the handler: from begin to end it
+ * delivers nothing (drain, leaver_drain), and the other threads take what is
+ * pending, as for a signal it blocks, the system thread woken for what only
+ * this thread let through (at its next receive; one not started yet: its
+ * first). With no system thread, when it is the system thread, or with
+ * LIBC_LEAVERS threads on their way out already, the thread delivers as before.
+ * The end also frees the entry before the thread's id can be reused.
+ */
+static void thread_exit_mark(int begin)
+{
+    pthread_t self;
+    int own = 0;
+
+    /* Read unlocked, atomically: a scope or an entry of this thread's is only
+     * ever made by this thread, so none of them is missed; any other thread's
+     * sends it the locked way.
+     */
+    if (begin ? !__atomic_load_n(&state.scopes, __ATOMIC_RELAXED)
+              : !__atomic_load_n(&state.nleavers, __ATOMIC_RELAXED))
+        return;
+    self = pthread_self();
+    pthread_mutex_lock(&state.lock);
+    for (int i = 0; i < state.nleavers; i++) {
+        if (pthread_equal(state.leavers[i], self)) {
+            state.leavers[i] = state.leavers[state.nleavers - 1];
+            __atomic_store_n(&state.nleavers, state.nleavers - 1,
+                             __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    for (const libc_mask_scope_t *sc = state.scopes; sc && begin; sc = sc->next)
+        own |= pthread_equal(sc->owner, self);
+    if (own && !state.sys_gone && !pthread_equal(state.sys_tid, self) &&
+        state.nleavers < LIBC_LEAVERS) {
+        state.leavers[state.nleavers] = self;
+        __atomic_store_n(&state.nleavers, state.nleavers + 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&state.lock);
+}
+
+void __libc_signal_thread_exit_begin(void)
+{
+    thread_exit_mark(1);
+}
+
+void __libc_signal_thread_exit(void)
+{
+    thread_exit_mark(0);
+}
+
+/* drain() on a thread on its way out left a signal it would run a handler for
+ * to the system thread: wake it if idle. sys_idle is set under the lock before
+ * the receive blocks: an interrupt in between finds no wait (EAGAIN), and is
+ * offered again, with the lock dropped, as often as interrupt_one_waiter does;
+ * past that the request waits for the next receive to end. Caller holds
+ * state.lock.
+ */
+static void leaver_drain(void)
+{
+    state.sys_wanted = 1;
+    for (int n = 0;
+         state.sys_wanted && state.sys_idle && n < LIBC_INTR_RETRY_MAX; n++) {
+        int r = thread_ctl_r(RTMUX_TCTL_INTERRUPT,
+                             (void *) (intptr_t) state.sys_tid);
+
+        if ((r < 0 ? -r : r) != EAGAIN)
+            break;
+        pthread_mutex_unlock(&state.lock);
+        signal_nap(LIBC_INTR_RETRY_NS);
+        pthread_mutex_lock(&state.lock);
+    }
+}
+
+/* A cancel ends scope and then each other scope of its thread, outward: until
+ * the last has ended, what closing scope let through stays blocked, kept by the
+ * next of them with what an inner scope handed on to scope, so that no other
+ * thread delivers through the masks in between. before is the thread's own mask
+ * (mask_of, own) and before_all the mask in force while scope was open: what
+ * the close let through in either is kept, so another thread's scopes neither
+ * hide it nor are extended, and so is what scope blocked itself (its replacing
+ * set, or its blocks), which the base may block as well for now. A jump has its
+ * hold for that. Called once scope is closed. Caller holds state.lock.
+ */
+static void scope_hand_on_locked(const libc_mask_scope_t *scope,
+                                 const sigset_t *before,
+                                 const sigset_t *before_all)
+{
+    pthread_t self = pthread_self();
+    libc_mask_scope_t *sc, *next = NULL;
+
+    for (sc = state.scopes; sc; sc = sc->next) {
+        if (sc == scope || !pthread_equal(sc->owner, self))
+            continue;
+        if (sc->kind == LIBC_SCOPE_HOLD)
+            return;
+        next = sc;
+    }
+    if (next) {
+        sigset_t after;
+
+        mask_of(&after, 1, NULL);
+        for (int i = 0; i < 2; i++) {
+            uint32_t mine = (((scope->replace ? scope->set.bits[i] : 0) |
+                              scope->block.bits[i]) &
+                             ~scope->unblock.bits[i]) |
+                            scope->held.bits[i];
+            uint32_t let = (before->bits[i] & ~after.bits[i]) |
+                           (before_all->bits[i] & ~state.mask.bits[i]);
+
+            /* What only the base's block (after) kept back ends with it. */
+            uint32_t base = let & ~mine & scope->after.bits[i];
+
+            next->held.bits[i] |= mine | (let & ~base);
+            next->held_base.bits[i] |= base | scope->held_base.bits[i];
+        }
+        mask_compute();
+    }
+}
+
+/* After a scope its thread left: deliver what the close let through, unless the
+ * thread is in a jump's walk over the frames it leaves (its hold open), which
+ * delivers once it put its mask in place (__libc_signal_jump). Caller holds
+ * state.lock.
+ */
+static void scope_left_drain(void)
+{
+    pthread_t self = pthread_self();
+
+    for (const libc_mask_scope_t *sc = state.scopes; sc; sc = sc->next)
+        if (sc->kind == LIBC_SCOPE_HOLD && pthread_equal(sc->owner, self))
+            return;
+    drain();
+}
+
+/* Close scope, left by its thread (a cancel, a jump). Caller holds state.lock.
+ */
+static void scope_leave_locked(libc_mask_scope_t *scope)
+{
+    sigset_t before, before_all = state.mask;
+
+    mask_of(&before, 1, NULL);
+
+    /* Already closed (a pselect whose restore ran a handler that ended the
+     * thread): what it blocked is over, nothing to hand on.
+     */
+    if (!scope_close(scope))
+        return;
+    scope_hand_on_locked(scope, &before, &before_all);
+    hold_report();
+    scope_left_drain();
+}
+
+/* A handler's thread leaving it, cancelled or jumping past it: what its return
+ * would have done. Takes state.lock.
+ */
+static void handler_left(void *arg)
+{
+    struct handler_run *run = arg;
+    sigset_t before, before_all;
+
+    /* Closed here, so that what it let through is known: handler_end_locked
+     * then finds it closed.
+     */
+    pthread_mutex_lock(&state.lock);
+    before_all = state.mask;
+    mask_of(&before, 1, NULL);
+    scope_close(&run->scope);
+    scope_hand_on_locked(&run->scope, &before, &before_all);
+    handler_end_locked(run);
+    scope_left_drain();
+    pthread_mutex_unlock(&state.lock);
+}
+
+/* own: abort()'s SIGABRT, which the caller's own mask (mask_of, own) lets
+ * through, whatever other threads' scopes block.
+ */
+static int deliver_one_as(int signo, int own)
 {
     struct sigaction sa;
-    sigset_t saved_mask;
+    struct handler_run run = {.sa = &sa};
     pid_t sender;
-    int on_sys;
 
-    if (sigset_test(&state.mask, signo)) {
+    if (!own && sigset_test(&state.mask, signo)) {
         /* blocked — leave it pending */
         sigset_set(&state.pending, signo);
         return 0;
@@ -832,18 +1198,15 @@ static int deliver_one(int signo)
     }
 
     /* Real handler. POSIX: while running, the signal itself is blocked (unless
-     * SA_NODEFER), and any signals listed in sa_mask are also blocked. Save the
-     * previous mask so we can restore it after the handler returns.
+     * SA_NODEFER), and any signals listed in sa_mask are also blocked: the
+     * handler's scope adds them, and its end takes them away again, with
+     * whatever the handler changed with sigprocmask, and nothing else.
      */
-    saved_mask = state.mask;
-    {
-        sigset_t hmask = sa.sa_mask;
-        if (!(sa.sa_flags & SA_NODEFER))
-            sigset_set(&hmask, signo);
-        /* hmask | mask */
-        state.mask.bits[0] |= hmask.bits[0];
-        state.mask.bits[1] |= hmask.bits[1];
-    }
+    run.scope.block = sa.sa_mask;
+    if (!(sa.sa_flags & SA_NODEFER))
+        sigset_set(&run.scope.block, signo);
+    sigset_clr_uncatchable(&run.scope.block);
+    scope_open(&run.scope);
 
     /* SA_RESETHAND — reset to SIG_DFL before the handler runs */
     if (sa.sa_flags & SA_RESETHAND) {
@@ -854,14 +1217,10 @@ static int deliver_one(int signo)
     }
     hold_report(); /* the handler's mask, and the reset */
 
-    on_sys = pthread_self() == state.sys_tid;
-    if (on_sys) {
-        if (!state.sys_handling++)
-            sigemptyset(&state.sys_added);
-        state.sys_added.bits[0] |= state.mask.bits[0] & ~saved_mask.bits[0];
-        state.sys_added.bits[1] |= state.mask.bits[1] & ~saved_mask.bits[1];
-    }
+    run.on_sys = pthread_self() == state.sys_tid;
+    state.sys_handling += run.on_sys;
     pthread_mutex_unlock(&state.lock);
+    pthread_cleanup_push(handler_left, &run);
     if (sa.sa_flags & SA_SIGINFO) {
         /* No interrupted-thread context exists (handlers run on the system
          * thread), so the ucontext argument is NULL.
@@ -876,36 +1235,58 @@ static int deliver_one(int signo)
     } else {
         sa.sa_handler(signo);
     }
+    pthread_cleanup_pop(0);
     pthread_mutex_lock(&state.lock);
-    state.sys_handling -= on_sys;
 
-    /* Restore mask. If anything became pending and is now unblocked, the
-     * caller's drain loop will pick it up.
+    /* If anything became pending and is now unblocked, the caller's drain loop
+     * will pick it up.
      */
-    state.mask = saved_mask;
-    hold_report();
-    state.delivered++;
-
-    /* A handler with SA_RESTART interrupts only a call registered with
-     * __libc_wait_enter_any: with none registered there is no list to walk.
-     */
-    if (handler_catches(&sa) && (!(sa.sa_flags & SA_RESTART) || state.wait_any))
-        interrupt_one_waiter(!!(sa.sa_flags & SA_RESTART));
-    pthread_cond_signal(&state.wait);
-    if (state.pselect_coid != -1)
-        (void) msg_send_notification(state.pselect_coid, -1,
-                                     __LIBC_PSELECT_WAKE_CODE, 0);
+    handler_end_locked(&run);
     return 1;
+}
+
+static int deliver_one(int signo)
+{
+    return deliver_one_as(signo, 0);
 }
 
 /* drain — run any pending signals that aren't blocked. Caller holds the lock.
  * Loops because each delivery might unblock additional signals (mask is
  * restored after handler returns).
  */
+static void drain_sync(int sync, int own);
+
 static void drain(void)
+{
+    drain_sync(0, 0);
+}
+
+/* drain(), but signal sync (0: none), which raise() made pending, is delivered
+ * first, here, even on a thread on its way out, before anything else can drop
+ * the lock and let the system thread take it: raise returns once its handler
+ * ran. Another instance of it after that is deferred as any. With own set (an
+ * abort), sync goes by the caller's own mask (mask_of, own), whatever other
+ * threads' scopes block.
+ */
+static void drain_sync(int sync, int own)
 {
     int progress;
     int signo;
+    int leaver;
+    int left = 0;
+
+    if (sync && !state.exec_hold && sigset_test(&state.pending, sync)) {
+        sigset_t m = state.mask;
+
+        /* deliver_one_as takes the instance from pending itself, before it can
+         * drop the lock to post a default stop.
+         */
+        if (own)
+            mask_of(&m, 1, NULL);
+        if (!sigset_test(&m, sync))
+            (void) deliver_one_as(sync, own);
+    }
+    leaver = state.nleavers && !state.sys_gone && leaving_self();
 
     do {
         progress = 0;
@@ -919,6 +1300,14 @@ static void drain(void)
                 continue;
             if (sigset_test(&state.mask, signo))
                 continue;
+
+            /* A thread on its way out runs no handler (thread_exit_mark); a
+             * default action, which runs none, it carries out.
+             */
+            if (leaver && handler_catches(&state.handlers[signo])) {
+                left = 1;
+                continue;
+            }
             if (deliver_one(signo))
                 progress = 1;
             else
@@ -926,6 +1315,16 @@ static void drain(void)
                 sigset_clr(&state.pending, signo);
         }
     } while (progress);
+    if (left) {
+        leaver_drain();
+
+        /* The system thread ended meanwhile (the lock was dropped, by a wake
+         * retried or a delivery): nothing takes what was left, so this thread
+         * runs it, as any thread does with no receiver.
+         */
+        if (state.sys_gone)
+            drain_sync(0, 0);
+    }
 }
 
 /* Notification from the system thread. Marks the signal pending and either
@@ -941,8 +1340,7 @@ void __libc_signal_notification_recv(int signo, pid_t sender)
     if (signo < 1 || signo > LIBC_NSIG)
         return;
 
-    state.sys_tid = pthread_self();
-
+    /* sys_tid is this thread's: __libc_signal_recv_enter set it, locked. */
     if (getpid() == ROOTTASK_PID && (signo == SIGSTOP || signo == SIGCONT))
         return;
 
@@ -1044,9 +1442,11 @@ void __libc_signal_carried_wait(void)
 }
 
 /* raise() — synchronous in-thread dispatch. No notification needed; we already
- * are the right thread.
+ * are the right thread. own: 0 for kill() of the caller and pthread_kill() of
+ * another thread, 1 for raise() and pthread_kill() of the caller (drain_sync),
+ * 2 for abort() (by the caller's own mask).
  */
-int __libc_signal_raise(int signo)
+static int signal_raise(int signo, int own)
 {
     if (signo < 1 || signo > LIBC_NSIG) {
         errno = EINVAL;
@@ -1069,11 +1469,27 @@ int __libc_signal_raise(int signo)
         pthread_mutex_unlock(&state.lock);
         return post_via_roottask(signo);
     }
+
     sigset_set(&state.pending, signo);
     state.pending_pid[signo] = getpid();
-    drain();
+    drain_sync(own ? signo : 0, own == 2);
     pthread_mutex_unlock(&state.lock);
     return 0;
+}
+
+int __libc_signal_raise(int signo)
+{
+    return signal_raise(signo, 0);
+}
+
+int __libc_signal_raise_own(int signo)
+{
+    return signal_raise(signo, 1);
+}
+
+int __libc_signal_raise_abort(void)
+{
+    return signal_raise(SIGABRT, 2);
 }
 
 int __libc_signal_pause(void)
@@ -1185,40 +1601,112 @@ int __libc_sigaction(int signo,
     return 0;
 }
 
+/* Change the calling thread's part of the mask, as sigprocmask's how and set
+ * (SIGKILL and SIGSTOP taken out): inside a handler the change is the
+ * handler's, undone when it returns, as a thread's mask is restored when its
+ * handler returns; elsewhere it is the base, which a pselect open meanwhile
+ * hides until it ends. Caller holds state.lock.
+ */
+static void mask_set_own_locked(int how, const sigset_t *set)
+{
+    libc_mask_scope_t *sc = scope_handler_own();
+    sigset_t nset = *set;
+
+    sigset_clr_uncatchable(&nset);
+    if (!sc) {
+        for (int i = 0; i < 2; i++) {
+            if (how == SIG_SETMASK)
+                state.base.bits[i] = nset.bits[i];
+            else if (how == SIG_BLOCK)
+                state.base.bits[i] |= nset.bits[i];
+            else
+                state.base.bits[i] &= ~nset.bits[i];
+        }
+
+        /* What is asked blocked takes effect at once, also under a scope open
+         * now that would let it through (another thread's pselect or handler),
+         * for as long as the base has it (mask_of); a jump's hold records
+         * blocks and unblocks both, as its end must not undo them.
+         */
+        for (libc_mask_scope_t *s = state.scopes; s; s = s->next) {
+            for (int i = 0; i < 2; i++) {
+                uint32_t on = how == SIG_UNBLOCK ? 0 : nset.bits[i];
+                uint32_t off = how == SIG_BLOCK     ? 0
+                               : how == SIG_UNBLOCK ? nset.bits[i]
+                                                    : ~nset.bits[i];
+
+                s->after.bits[i] = (s->after.bits[i] | on) & ~off;
+
+                /* A hold the base's block kept ends with that block. */
+                s->held_base.bits[i] &= ~off;
+                if (s->kind == LIBC_SCOPE_HOLD)
+                    s->unblock.bits[i] = (s->unblock.bits[i] | off) & ~on;
+            }
+        }
+    } else if (how == SIG_SETMASK) {
+        sc->replace = 1;
+        sc->set = nset;
+        sigemptyset(&sc->block);
+        sigemptyset(&sc->unblock);
+        for (int i = 0; i < 2; i++)
+            sc->after.bits[i] &= nset.bits[i];
+    } else {
+        /* A block takes back an earlier unblock of the same signal, and the
+         * reverse.
+         */
+        sigset_t *add = how == SIG_BLOCK ? &sc->block : &sc->unblock;
+        sigset_t *del = how == SIG_BLOCK ? &sc->unblock : &sc->block;
+
+        /* The handler's own unblock comes after any block asked outside it
+         * since it opened.
+         */
+        for (int i = 0; i < 2; i++) {
+            add->bits[i] |= nset.bits[i];
+            del->bits[i] &= ~nset.bits[i];
+            if (how == SIG_UNBLOCK)
+                sc->after.bits[i] &= ~nset.bits[i];
+        }
+    }
+
+    /* The thread's own unblock comes after a block a cancel handed on to its
+     * scopes (scope_hand_on_locked); a jump's hold stays to its end.
+     */
+    if (how != SIG_BLOCK) {
+        pthread_t self = pthread_self();
+
+        for (libc_mask_scope_t *s = state.scopes; s; s = s->next) {
+            if (s->kind == LIBC_SCOPE_HOLD || !pthread_equal(s->owner, self))
+                continue;
+            for (int i = 0; i < 2; i++) {
+                uint32_t keep =
+                    how == SIG_UNBLOCK ? ~nset.bits[i] : nset.bits[i];
+
+                s->held.bits[i] &= keep;
+                s->held_base.bits[i] &= keep;
+            }
+        }
+    }
+    mask_compute();
+}
+
 /* sigprocmask() — real impl. After mutating, drain any newly unblocked pending
- * signals from the calling thread.
+ * signals from the calling thread. oset is the caller's own mask, the base and
+ * its own scopes: a pselect or a handler of another thread is not in it, so a
+ * save and a later SIG_SETMASK of it never make their blocks the base.
  */
 int __libc_sigprocmask(int how, const sigset_t *set, sigset_t *oset)
 {
+    if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
+        errno = EINVAL;
+        return -1;
+    }
     pthread_mutex_lock(&state.lock);
     if (oset)
-        *oset = state.mask;
+        mask_of(oset, 1, NULL);
     if (set) {
-        sigset_t nset = *set;
-        /* SIGKILL / SIGSTOP can never be blocked. */
-        sigset_clr(&nset, SIGKILL);
-        sigset_clr(&nset, SIGSTOP);
-
-        switch (how) {
-        case SIG_BLOCK:
-            state.mask.bits[0] |= nset.bits[0];
-            state.mask.bits[1] |= nset.bits[1];
-            break;
-        case SIG_UNBLOCK:
-            state.mask.bits[0] &= ~nset.bits[0];
-            state.mask.bits[1] &= ~nset.bits[1];
-            break;
-        case SIG_SETMASK:
-            state.mask = nset;
-            break;
-        default:
-            pthread_mutex_unlock(&state.lock);
-            errno = EINVAL;
-            return -1;
-        }
-    }
-    if (set)
+        mask_set_own_locked(how, set);
         hold_report();
+    }
     /* drain anything that's now unblocked */
     if (!sigset_empty(&state.pending))
         drain();
@@ -1226,15 +1714,99 @@ int __libc_sigprocmask(int how, const sigset_t *set, sigset_t *oset)
     return 0;
 }
 
+/* As sigprocmask's oset, without its drain: sigsetjmp delivers nothing. */
+void __libc_signal_own_mask(sigset_t *set)
+{
+    pthread_mutex_lock(&state.lock);
+    mask_of(set, 1, NULL);
+    pthread_mutex_unlock(&state.lock);
+}
+
+/* The jump's hold left by a cancel while the scopes are being left. */
+static void jump_hold_drop(void *arg)
+{
+    pthread_mutex_lock(&state.lock);
+    scope_leave_locked(arg);
+    pthread_mutex_unlock(&state.lock);
+}
+
+void __libc_signal_jump(const void *sp, const sigset_t *saved)
+{
+    struct __cleanup_handler *c = __tls()->__cleanup, rec;
+    libc_mask_scope_t hold = {.kind = LIBC_SCOPE_HOLD};
+    sigset_t with, without, b, u;
+
+    if (!c || (uintptr_t) c >= (uintptr_t) sp) {
+        if (saved)
+            (void) __libc_sigprocmask(SIG_SETMASK, saved, NULL);
+        return;
+    }
+
+    /* While the scopes being left end one by one, nothing the thread blocks now
+     * or the mask the jump ends with blocks is let through: the hold blocks
+     * both, after every scope (another thread's blocks end with its scopes).
+     * With no saved mask the thread keeps its own: what the scopes being left
+     * add or take away, from one base.
+     */
+    pthread_mutex_lock(&state.lock);
+    mask_of(&with, 1, NULL);
+    mask_of(&without, 1, sp);
+    for (int i = 0; i < 2; i++) {
+        hold.held.bits[i] = with.bits[i] | (saved ? saved->bits[i] : 0);
+        b.bits[i] = with.bits[i] & ~without.bits[i];
+        u.bits[i] = without.bits[i] & ~with.bits[i];
+    }
+    rec.__routine = jump_hold_drop;
+    rec.__save = &hold;
+    rec.__next = c;
+    __tls()->__cleanup = &rec;
+    scope_open(&hold);
+    hold_report();
+    pthread_mutex_unlock(&state.lock);
+
+    /* The stack grows down: a record below sp is on a frame being left. Each is
+     * unlinked before it runs, from under this call's own record.
+     */
+    while ((c = rec.__next) && (uintptr_t) c < (uintptr_t) sp) {
+        rec.__next = c->__next;
+        if (c->__routine == handler_left ||
+            c->__routine == __libc_poll_psel_cancel ||
+            c->__routine == __libc_select_cancel)
+            c->__routine(c->__save);
+    }
+    __tls()->__cleanup = rec.__next;
+
+    pthread_mutex_lock(&state.lock);
+    scope_close(&hold);
+    if (saved) {
+        mask_set_own_locked(SIG_SETMASK, saved);
+    } else {
+        /* Not what another thread asked, blocked or unblocked, while the scopes
+         * were left (recorded in the hold's after and unblock).
+         */
+        for (int i = 0; i < 2; i++) {
+            u.bits[i] &= ~hold.after.bits[i];
+            b.bits[i] &= ~hold.unblock.bits[i];
+        }
+        mask_set_own_locked(SIG_BLOCK, &b);
+        mask_set_own_locked(SIG_UNBLOCK, &u);
+    }
+    hold_report();
+    if (!sigset_empty(&state.pending))
+        drain();
+    pthread_mutex_unlock(&state.lock);
+}
+
 int __libc_signal_pselect_begin(const sigset_t *set,
                                 int coid,
-                                sigset_t *oset,
+                                libc_mask_scope_t *scope,
                                 unsigned *seq)
 {
-    sigset_t nset = *set;
-
-    sigset_clr(&nset, SIGKILL);
-    sigset_clr(&nset, SIGSTOP);
+    memset(scope, 0, sizeof *scope);
+    scope->kind = LIBC_SCOPE_PSELECT;
+    scope->replace = 1;
+    scope->set = *set;
+    sigset_clr_uncatchable(&scope->set);
 
     pthread_mutex_lock(&state.lock);
     if (coid != -1 && state.pselect_coid != -1) {
@@ -1243,9 +1815,8 @@ int __libc_signal_pselect_begin(const sigset_t *set,
         return -1;
     }
 
-    *oset = state.mask;
     *seq = state.delivered;
-    state.mask = nset;
+    scope_open(scope);
     hold_report();
     if (coid != -1)
         state.pselect_coid = coid;
@@ -1255,7 +1826,16 @@ int __libc_signal_pselect_begin(const sigset_t *set,
     return 0;
 }
 
-int __libc_signal_pselect_end(int coid, const sigset_t *oset, unsigned seq)
+void __libc_signal_pselect_drop(int coid, libc_mask_scope_t *scope)
+{
+    pthread_mutex_lock(&state.lock);
+    if (coid != -1 && state.pselect_coid == coid)
+        state.pselect_coid = -1;
+    scope_leave_locked(scope);
+    pthread_mutex_unlock(&state.lock);
+}
+
+int __libc_signal_pselect_end(int coid, libc_mask_scope_t *scope, unsigned seq)
 {
     int interrupted;
 
@@ -1263,7 +1843,7 @@ int __libc_signal_pselect_end(int coid, const sigset_t *oset, unsigned seq)
     interrupted = state.delivered != seq;
     if (coid != -1 && state.pselect_coid == coid)
         state.pselect_coid = -1;
-    state.mask = *oset;
+    scope_close(scope);
     hold_report();
     if (!sigset_empty(&state.pending))
         drain();

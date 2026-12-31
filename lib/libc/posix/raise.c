@@ -13,5 +13,5 @@
 
 int raise(int sig)
 {
-    return __libc_signal_raise(sig);
+    return __libc_signal_raise_own(sig);
 }

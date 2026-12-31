@@ -145,6 +145,17 @@ static int select_wait(struct pollfd *pfds,
         sigmask, select_more, &end);
 }
 
+/* Cancellation cleanup of the wait, also run by a jump past it (setjmp.c): the
+ * array would otherwise leak. Declared here too: signal-state.h has it, which
+ * the host test of this file does without.
+ */
+void __libc_select_cancel(void *pfds) __attribute__((visibility("hidden")));
+
+void __libc_select_cancel(void *pfds)
+{
+    free(pfds);
+}
+
 /* select() over poll(): translate the three descriptor sets into a pollfd
  * array, wait with poll(), then translate the returned events back. A
  * descriptor is read-ready on POLLIN/POLLHUP/POLLERR, write-ready on
@@ -210,7 +221,7 @@ static int select_poll(int nfds,
     /* The wait is a cancellation point: a thread cancelled in it must not leak
      * the array.
      */
-    pthread_cleanup_push(free, pfds);
+    pthread_cleanup_push(__libc_select_cancel, pfds);
     rc = select_wait(pfds, (nfds_t) n, timeout, sigmask);
     pthread_cleanup_pop(0);
     if (rc == -1) {

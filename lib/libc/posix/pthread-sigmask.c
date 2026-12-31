@@ -6,8 +6,10 @@
  * operate on the same mask. This matches POSIX exactly for a single-threaded
  * process; with multiple threads the mask is process-global rather than
  * per-thread — the documented divergence forced by RTMux's process-global
- * signal model. Unlike sigprocmask(), which reports failure through errno, the
- * pthread_* functions return the error number directly.
+ * signal model. The mask reported is the caller's own: it leaves out what a
+ * handler or a pselect of another thread blocks while it runs. Unlike
+ * sigprocmask(), which reports failure through errno, the pthread_* functions
+ * return the error number directly.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
