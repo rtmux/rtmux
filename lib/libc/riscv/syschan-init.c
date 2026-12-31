@@ -83,6 +83,14 @@ extern void __my_thread_exit(void *) __hidden;
 /* Static stack for the system thread — avoids needing malloc before main() */
 static alignas(16) char __systhrd_stack[SYSTHRD_STACK_SIZE];
 
+/* Asked on the startup thread, before the system thread exists, if defined:
+ * whether to hold the system thread for good before its first receive. The
+ * syscall-testing fixture defines it so that an image can exec before its
+ * system thread has taken anything; a program without it pays one test.
+ */
+extern int __rtmux_test_systhrd_hold(void) __attribute__((weak));
+static int __systhrd_held;
+
 /* System thread entry point. Receives notifications only
  * (msg_receive_notification). Does NOT use msg_receive — that would trigger
  * pool thread growth.
@@ -148,6 +156,8 @@ static void __systhrd_entry(void)
 {
     if (__rtmux_syschan_chid < 0)
         return;
+    while (__systhrd_held)
+        (void) sleep(3600);
     pthread_cleanup_push(systhrd_gone, NULL);
     systhrd_loop();
     pthread_cleanup_pop(0);
@@ -163,7 +173,7 @@ int cpuid(void)
 
 void __rtmux_syschan_init(void)
 {
-    int chid, rc;
+    int chid, rc, stop;
     struct _proc_syschan msg;
     struct _proc_syschan_reply reply;
     iov_t siov, riov;
@@ -228,7 +238,11 @@ void __rtmux_syschan_init(void)
     /* The signals kept for this image until now, before the system thread can
      * receive anything newer.
      */
-    __libc_signal_carried(reply.sigs, (pid_t) reply.sender);
+    stop = __libc_signal_carried(reply.sigs, (pid_t) reply.sender);
+
+    /* Not with a stop to carry out, which only the system thread can. */
+    __systhrd_held =
+        !stop && __rtmux_test_systhrd_hold && __rtmux_test_systhrd_hold();
 
     /* Spawn the system thread */
     memset(&attr, 0, sizeof(attr));
@@ -253,5 +267,6 @@ void __rtmux_syschan_init(void)
     /* A stop the image started with stops it before main runs: the system
      * thread carries it out first thing, holding this thread.
      */
-    __libc_signal_carried_wait();
+    if (stop)
+        __libc_signal_carried_wait();
 }

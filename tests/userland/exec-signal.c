@@ -27,6 +27,12 @@
  *   The child must die of SIGTERM, whichever point of an exec the signal met:
  *   the old image's system thread, the queue of a channel about to be
  *   destroyed, or the gap before the new image has a channel.
+ * - exec_carried_before_main: each image's system thread is held for good
+ *   before its first receive (XSIG_HOLD_ENV), so the SIGTERM the parent sends
+ *   the first image stays on its channel while that image execs. The exec
+ *   carries it, and the next image must die of it before its main runs: an
+ *   image that reaches main says so, which fails the case even when the
+ *   signal ends that image afterwards.
  * - start_stop_then_cont and start_stop_cont_discarded: SIGTSTP sent as soon as
  *   the child is spawned, likely before it has a channel, stops it before main;
  *   SIGCONT then lets it run to its end. Sent with a SIGCONT straight after,
@@ -61,6 +67,25 @@
 #define XSIG_SURVIVED 3 /* the signal did not arrive in the last image */
 #define XSIG_RAN_OUT 4  /* a looping child was never signalled */
 #define XSIG_NO_EXEC 5  /* exec itself failed */
+#define XSIG_NO_ACK 6   /* the parent never said it sent the signal */
+#define XSIG_NO_HOLD 7  /* the system thread was not held */
+#define XSIG_EARLY 8    /* the signal reached the image it was sent to */
+#define XSIG_HOLD_ENV "XSIG_SYSTHRD_HOLD"
+
+/* libc asks this on the startup thread, before main and before the system
+ * thread exists (syschan-init.c): with XSIG_HOLD_ENV set, which in this suite
+ * only the --xsig-carry child's environment has, the system thread never
+ * receives (set by hand, it holds every image of this binary). libc does not
+ * ask with a stop to carry out. Whether it held is noted for the child to
+ * check.
+ */
+static int xsig_held;
+
+int __rtmux_test_systhrd_hold(void)
+{
+    xsig_held = getenv(XSIG_HOLD_ENV) != NULL;
+    return xsig_held;
+}
 
 /* Unblock SIGUSR1 and wait for it: a pending one ends the process inside
  * sigprocmask, one still on its way within the wait.
@@ -115,10 +140,89 @@ static void xsig_ready_name(char *buf, size_t len, pid_t pid)
     (void) snprintf(buf, len, "/xsig-ready-%d", (int) pid);
 }
 
+/* The size of fd's object, or -1. */
+static long xsig_size(int fd)
+{
+    struct stat st;
+
+    return fstat(fd, &st) == 0 ? (long) st.st_size : -1;
+}
+
+/* Grow fd's object to len bytes. */
+static int xsig_grow(int fd, long len)
+{
+    struct flock space;
+
+    memset(&space, 0, sizeof space);
+    space.l_whence = SEEK_SET;
+    space.l_len = len;
+    return fcntl(fd, F_ALLOCSP, &space);
+}
+
+/* Wait up to XSIG_GIVE_UP_MS for fd's object to reach len bytes; the size last
+ * read.
+ */
+static long xsig_wait_size(int fd, long len)
+{
+    long size = xsig_size(fd);
+
+    for (int ms = 0; size < len && ms < XSIG_GIVE_UP_MS; ms += 2) {
+        sleep_ms(2);
+        size = xsig_size(fd);
+    }
+    return size;
+}
+
+/* The object a --xsig-carry child and its parent share, which the parent makes
+ * empty: 1 byte once the first image is in main, 2 once the parent sent
+ * SIGTERM, 3 once a later image is in main, which it must not reach.
+ */
+#define XSIG_CARRY_READY 1
+#define XSIG_CARRY_SENT 2
+#define XSIG_CARRY_LATER 3
+
+static void xsig_early_handler(int signo)
+{
+    (void) signo;
+    _exit(XSIG_EARLY);
+}
+
+/* --xsig-carry NAME: an early mode. The first image says it is in main, waits
+ * for the parent to have sent SIGTERM, which its held system thread leaves on
+ * the channel, and execs; a later image says it got to main.
+ */
+int exec_signal_carry(const char *shm)
+{
+    char *argv[] = {"syscall_testing", "--xsig-carry", (char *) shm, NULL};
+    long size;
+    int fd;
+
+    /* Only the first image finds the object empty, as the parent made it. */
+    if ((fd = shm_open(shm, O_RDWR, 0)) < 0 || (size = xsig_size(fd)) < 0)
+        return XSIG_NO_EXEC;
+    if (size != 0) {
+        (void) xsig_grow(fd, XSIG_CARRY_LATER);
+        return XSIG_SURVIVED;
+    }
+
+    /* Without the hold the signal could end this image, which the case would
+     * take for the next one's; a handler, which the exec resets, says so.
+     */
+    if (!xsig_held)
+        return XSIG_NO_HOLD;
+    (void) signal(SIGTERM, xsig_early_handler);
+    if (xsig_grow(fd, XSIG_CARRY_READY) == -1)
+        return XSIG_NO_EXEC;
+    if (xsig_wait_size(fd, XSIG_CARRY_SENT) < XSIG_CARRY_SENT)
+        return XSIG_NO_ACK;
+    (void) close(fd);
+    (void) execv("/bin/syscall_testing", argv);
+    return XSIG_NO_EXEC;
+}
+
 /* --xsig-child WHAT: set the signal state up, say so, then exec. */
 int exec_signal_child(const char *what)
 {
-    struct flock space;
     char shm[32];
     int fd;
     char *chain[] = {"syscall_testing", "--xsig-chain", NULL, NULL};
@@ -130,11 +234,8 @@ int exec_signal_child(const char *what)
     if (sigprocmask(SIG_BLOCK, &set, NULL) != 0)
         return XSIG_NO_EXEC;
     xsig_ready_name(shm, sizeof shm, getpid());
-    memset(&space, 0, sizeof space);
-    space.l_whence = SEEK_SET;
-    space.l_len = 1;
     if ((fd = shm_open(shm, O_RDWR | O_CREAT, 0600)) < 0 ||
-        fcntl(fd, F_ALLOCSP, &space) == -1)
+        xsig_grow(fd, 1) == -1)
         return XSIG_NO_EXEC;
     (void) close(fd);
     if (!strcmp(what, "pending")) {
@@ -169,8 +270,11 @@ static int xsig_reap(pid_t pid, int *status)
 
 /* Spawn a child of this binary with the two arguments. Returns 0 or an errno.
  */
-static int xsig_spawn(pid_t *pid, const char *mode, const char *arg,
-                      bool own_group)
+static int xsig_spawn_env(pid_t *pid,
+                          const char *mode,
+                          const char *arg,
+                          bool own_group,
+                          char *const envp[])
 {
     char *argv[] = {"syscall_testing", (char *) mode, (char *) arg, NULL};
     posix_spawnattr_t attr;
@@ -181,9 +285,15 @@ static int xsig_spawn(pid_t *pid, const char *mode, const char *arg,
         (void) posix_spawnattr_setpgroup(&attr, 0);
         (void) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
     }
-    rc = posix_spawn(pid, "/bin/syscall_testing", NULL, &attr, argv, NULL);
+    rc = posix_spawn(pid, "/bin/syscall_testing", NULL, &attr, argv, envp);
     (void) posix_spawnattr_destroy(&attr);
     return rc;
+}
+
+static int xsig_spawn(pid_t *pid, const char *mode, const char *arg,
+                      bool own_group)
+{
+    return xsig_spawn_env(pid, mode, arg, own_group, NULL);
 }
 
 /* Describe how a child ended, for a failure. */
@@ -214,11 +324,10 @@ static void xsig_usr1_case(const char *name, const char *what, int send_after_ms
     }
     xsig_ready_name(shm, sizeof shm, pid);
     for (int ms = 0; ms < XSIG_GIVE_UP_MS && !ready; ms += 2) {
-        struct stat st;
         int fd = shm_open(shm, O_RDONLY, 0);
 
         if (fd >= 0) {
-            ready = fstat(fd, &st) == 0 && st.st_size > 0;
+            ready = xsig_size(fd) > 0;
             (void) close(fd);
         }
         if (!ready)
@@ -286,6 +395,68 @@ static void xsig_loop_case(void)
     check(lost == 0 && errors == 0, name, detail);
 }
 
+/* A SIGTERM left on the channel of an image whose system thread has not
+ * received yet, and carried by its exec, ends the next image before its main.
+ */
+static void xsig_carry_case(void)
+{
+    const char *name = "exec_carried_before_main";
+    char *envp[] = {XSIG_HOLD_ENV "=1", NULL};
+    char detail[160], how[80], shm[48];
+    int status = 0, reaped, rc, fd;
+    mode_t mask;
+    long size;
+    pid_t pid;
+
+    /* A fresh object, so that nothing left by an earlier run is read. */
+    (void) snprintf(shm, sizeof shm, "/xsig-carry-%d", (int) getpid());
+    (void) shm_unlink(shm);
+    mask = umask(077); /* the child must be able to open it */
+    fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+    (void) umask(mask);
+    if (fd < 0) {
+        (void) snprintf(detail, sizeof detail, "shm_open failed, errno %d",
+                        errno);
+        test_fail(name, detail);
+        return;
+    }
+    if ((rc = xsig_spawn_env(&pid, "--xsig-carry", shm, false, envp)) != 0) {
+        (void) snprintf(detail, sizeof detail, "spawn failed, errno %d", rc);
+        goto fail;
+    }
+    if (xsig_wait_size(fd, XSIG_CARRY_READY) != XSIG_CARRY_READY) {
+        reaped = xsig_reap(pid, &status);
+        xsig_describe(how, sizeof how, reaped, status);
+        (void) snprintf(detail, sizeof detail,
+                        "the first image did not get to main: %s", how);
+        goto fail;
+    }
+    if (kill(pid, SIGTERM) != 0 || xsig_grow(fd, XSIG_CARRY_SENT) == -1) {
+        (void) snprintf(detail, sizeof detail, "kill or grow failed, errno %d",
+                        errno);
+        (void) xsig_reap(pid, &status);
+        goto fail;
+    }
+    reaped = xsig_reap(pid, &status);
+    size = xsig_size(fd);
+    (void) close(fd);
+    (void) shm_unlink(shm);
+    xsig_describe(how, sizeof how, reaped, status);
+    (void) snprintf(detail, sizeof detail, "%s; %s", how,
+                    size == XSIG_CARRY_SENT    ? "no later image reached main"
+                    : size == XSIG_CARRY_LATER ? "a later image reached main"
+                                               : "the object could not be read");
+    check(reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM &&
+              size == XSIG_CARRY_SENT,
+          name, detail);
+    return;
+
+fail:
+    (void) close(fd);
+    (void) shm_unlink(shm);
+    test_fail(name, detail);
+}
+
 /* A stop sent as soon as a child is spawned, likely before it has a system
  * channel (it is then kept, and handed to the child's libc at registration),
  * stops it; SIGCONT then lets it run to its end. Sent with a SIGCONT straight
@@ -336,6 +507,7 @@ void test_exec_signal(void)
     xsig_usr1_case("exec_keeps_pending", "pending", -1);
     xsig_usr1_case("exec_chain_holds_signal", "chain", 0);
     xsig_loop_case();
+    xsig_carry_case();
     xsig_stop_case("start_stop_then_cont", false);
     xsig_stop_case("start_stop_cont_discarded", true);
 }

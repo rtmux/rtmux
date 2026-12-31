@@ -547,6 +547,7 @@ void test_exec_signal(void);
 int exec_signal_child(const char *what);
 int exec_signal_chain(const char *count);
 int exec_signal_loop(const char *count);
+int exec_signal_carry(const char *shm);
 int kill_busy_child(void);
 int kill_resolve_child(void);
 int kill_map_child(void);
