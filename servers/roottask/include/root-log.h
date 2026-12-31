@@ -16,12 +16,14 @@
  *   root_err   -- error, always logged (prefixed "RT:E ")
  *   root_warn  -- warning, always logged (prefixed "RT:W ")
  *   root_log   -- informational, always logged (prefixed "RT   ")
- *   root_dbg   -- debug, logged when roottask_loglevel >= 1 (-v)
+ *   root_dbg   -- debug, echoed when roottask_loglevel >= 1 (-v)
  *   root_trace -- trace, logged when roottask_loglevel >= 2 (-vv)
  *
- * All levels always write to the ring buffer. Console echo respects
- * roottask_loglevel for root_dbg and root_trace. roottask_loglevel is set from
- * -v / -vv / -vvv on the boot command line, parsed by roottask_main.
+ * All levels but trace always write to the ring buffer; a trace message below
+ * -vv is not even formatted, so a crash report has traces only from a -vv boot.
+ * Console echo respects roottask_loglevel for root_dbg too. roottask_loglevel
+ * is set from -v / -vv / -vvv on the boot command line, parsed by
+ * roottask_main.
  */
 
 #ifndef _ROOTTASK_ROOT_LOG_H

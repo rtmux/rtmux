@@ -88,7 +88,8 @@ EXT process_t *roottask_prp;
 
 /* Roottask log level: 0 = info-and-above only, 1 = +debug, 2 = +trace. Set by
  * roottask_main from "-v" / "-vv" / "-vvv" arguments. Read by root_log's
- * console-echo branch to filter root_dbg/root_trace output.
+ * console-echo branch to filter root_dbg output, and by root_trace, which logs
+ * nothing below 2.
  */
 EXT int roottask_loglevel;
 

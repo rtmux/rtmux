@@ -26,8 +26,10 @@ config ROOTTASK_SYSLOG_SIZE
     default 1048576
     help
       Size of the roottask ring buffer for diagnostic messages.
-      All root_log/root_dbg/root_trace output is stored here and can
-      be read as /sys/log (mode 0400, root only).
+      All roottask log output is stored here and can be read as
+      /sys/log (mode 0400, root only).  Trace messages are made only
+      when booted with -vv, so a crash report from any other boot has
+      none.
 
       Default: 1048576 (1 MiB).
 

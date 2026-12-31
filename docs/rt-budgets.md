@@ -6117,7 +6117,8 @@ The rows below are the segments gated so far:
   either path; padding libc's signal state or adding code that never runs at
   roottask's start does not move them, and which of that change's effects on
   roottask's own run does was not found. They fell to 114690 and 51016 when the
-  walks of a process's anonymous memory came to read each run once. Every
+  walks of a process's anonymous memory came to read each run once. The map fell
+  to 109331 when roottask stopped formatting trace messages below `-vv`. Every
   sample maps the range the
   sample before it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
@@ -6725,9 +6726,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 114690
-p99-count: 114690
-budget-count: 114690
+max-count: 109331
+p99-count: 109331
+budget-count: 109331
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6782,9 +6783,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 222485
-p99-count: 222485
-budget-count: 222485
+max-count: 217153
+p99-count: 217153
+budget-count: 217153
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
