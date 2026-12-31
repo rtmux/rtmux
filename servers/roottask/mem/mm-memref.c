@@ -54,7 +54,12 @@ int memref_add(struct mm_map *mm,
     or = _smalloc(sizeof(*or));
     if (!or)
         return ENOMEM;
-    /*  } */
+
+    /* The mappings hold one reference between them, so that the object's count
+     * cannot reach 0 while one is left (path_object_done).
+     */
+    if (!obp->mem.mm.refs)
+        path_object_clone(obp);
     or->next = *owner;
     *owner = or ;
     or->fd = fd;
@@ -121,6 +126,9 @@ void memref_del(struct mm_map *del_mm)
             }
             *owner = chk->next;
             del_mm->obj_ref = NULL;
+            /* Not the last: the object lock the caller holds has one. */
+            if (!obp->mem.mm.refs)
+                path_object_unclone(obp);
             /*          proc_object_free(&or_souls, or); */
             _sfree(or, sizeof(*or));
 

@@ -652,7 +652,14 @@ static int mem_stat(ioserv_context_t *ctp, io_stat_t *msg, void *vocb)
         msg->o.st_gid = obp->mem.pm.gid;
         msg->o.st_mode =
             (obp->mem.pm.mode != 0) ? obp->mem.pm.mode : S_IFNAM | 0777;
-        msg->o.st_nlink = obp->hdr.refs;
+
+        /* The opens and the name; the mappings' reference is no link. A moment
+         * old, and without the object lock: a read or write holds that while it
+         * copies to or from its client. The open keeps the count above 0.
+         */
+        msg->o.st_nlink =
+            __atomic_load_n(&obp->hdr.refs, __ATOMIC_RELAXED) -
+            (__atomic_load_n(&obp->mem.mm.refs, __ATOMIC_RELAXED) ? 1U : 0U);
         msg->o.st_dev =
             obp->hdr.type == OBJECT_MEM_TYPED ? tymem_devno : shmem_devno;
         msg->o.st_rdev = S_ISNAM(msg->o.st_mode) ? _S_INSHD : 0;

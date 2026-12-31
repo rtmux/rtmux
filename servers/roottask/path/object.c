@@ -609,12 +609,41 @@ void path_object_unclone(path_object_t *obp)
 }
 
 
+/* Drop a reference; the last one frees the object, or retires a mapped file. No
+ * other thread can reach an object once its count is 0, so nothing races the
+ * free: a name, a handle, an open and the mappings (memref_add) each hold one.
+ * A mapped file can still be found by its identity, so its last reference is
+ * dropped under the lock of that search (fdmem_release).
+ * Return value: whether it was the last.
+ */
+static bool object_drop(path_object_t *obp)
+{
+    if (obp->hdr.type == OBJECT_MEM_FD)
+        return fdmem_release(obp);
+    if (atomic_sub_value(&obp->hdr.refs, 1) != 1)
+        return false;
+    object_done(obp);
+    return true;
+}
+
 void path_object_done(path_object_t *obp)
 {
-    if (atomic_sub_value(&obp->hdr.refs, 1) == 1) {
-        object_done(obp);
-    }
+    (void) object_drop(obp);
 }
+
+#ifdef CONFIG_DEBUG_INJECT
+/* path_object_done for an unmap that has let its mapping go. Past a drop that
+ * was not the last, others may free the object: a test holds the thread here
+ * while they do.
+ */
+void path_object_unmapped(path_object_t *obp)
+{
+    pid_t creator = obp->hdr.creator;
+
+    if (!object_drop(obp))
+        proc_pgrp_loader_window(PGRP_WINDOW_OBJECT_DROP, creator);
+}
+#endif
 
 
 static int dummy_done(path_object_t *o)

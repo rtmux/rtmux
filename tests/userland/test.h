@@ -353,6 +353,8 @@ void test_shared_offset(void);
 int test_file_offset(void);
 void test_failed_shared_map(void);
 int test_sticky_cleaner_window(void);
+int test_object_release(void);
+int object_release_child(const char *what);
 void test_memcap_contend(void);
 int sticky_reload_child(const char *what);
 int anon_map_failure(void);
