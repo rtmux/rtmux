@@ -139,6 +139,7 @@ PATH_OBJECTS = \
 	path/devzero.o \
 	path/procfs.o \
 	path/cpiofs.o \
+	path/cpio-index.o \
 	path/capfs.o \
 	path/sysfs.o \
 	path/sysfs-ocb.o \

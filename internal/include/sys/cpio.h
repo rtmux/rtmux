@@ -17,6 +17,9 @@
 /* CPIO newc format magic number */
 #define CPIO_NEWC_MAGIC "070701"
 
+/* Bytes of an entry's header; its name follows, NUL-terminated. */
+#define CPIO_NEWC_HEADER_LEN 110
+
 /* File information structure returned by the parser */
 typedef struct {
     char filename[256];
@@ -69,7 +72,7 @@ const char *cpio_child_name(const char *entry, const char *dir, size_t len);
 
 /**
  * Find a file in CPIO archive by name.
- * Returns 1 if found, 0 if not found.
+ * Returns 1 if found, 0 if not found, info then being left alone.
  */
 int cpio_find_file(const uint8_t *data,
                    size_t size,
