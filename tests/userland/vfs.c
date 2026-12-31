@@ -4130,8 +4130,8 @@ static bool lost_reply_start(struct lost_reply_fx *fx, unsigned chflags)
 
 /* Two rounds of a client that leaves while the service holds its open: a
  * combined open and stat, then a plain open. tag names the way it leaves;
- * fail_notice makes the kernel unable to tell the service (the next
- * notification allocation billed to this process fails).
+ * fail_notice makes the kernel unable to tell the service (fail-unblock, the
+ * reserved notice included: the path a thread made at boot still takes).
  */
 static void lost_reply_rounds(struct lost_reply_fx *fx, const char *tag, bool fail_notice)
 {
@@ -4153,7 +4153,8 @@ static void lost_reply_rounds(struct lost_reply_fx *fx, const char *tag, bool fa
             int rc;
 
             snprintf(pid, sizeof pid, "%d", (int) getpid());
-            rc = inject_run("fail-alloc", "notification", pid);
+            /* Reserved too (any): every thread here has its create's. */
+            rc = inject_run("fail-unblock", pid, "any");
             if (rc != 0) {
                 snprintf(why, sizeof why, "inject refused to arm: rc=%d errno=%d", rc, errno);
                 test_fail(tag, why);
@@ -4163,18 +4164,15 @@ static void lost_reply_rounds(struct lost_reply_fx *fx, const char *tag, bool fa
         err = lost_reply_timed_open(fx->chid, fx->id, combine);
         if (fail_notice) {
             /* The client left because the notice could not be made, if the
-             * failure that was armed is spent by now. (Had some other
-             * notification used it up, the notice would have been queued
-             * behind the held open, the client kept until the open was
-             * answered, and the send would have reported success, not
-             * ETIMEDOUT.) Leave none armed against this process.
+             * failure that was armed is spent by now. Leave none armed against
+             * this process.
              */
-            bool used = inject_run("alloc-status", "consumed", NULL) == 0;
+            bool used = inject_run("site-status", "unblock-failed", NULL) == 0;
 
             snprintf(name, sizeof name, "%s %s notice could not be sent", tag, what);
-            check(used, name, "the armed allocation failure was not used");
+            check(used, name, "the armed unblock failure was not used");
             if (!used) /* a failure that fired is disarmed already */
-                (void) inject_run("fail-alloc", "notification", "2147483647");
+                (void) inject_run("fail-unblock", INJECT_PID_NONE, NULL);
         }
         /* The timed request is the held one: the server took the hold, bound
          * its OCB and replied to a client that had left. Its binding is closed

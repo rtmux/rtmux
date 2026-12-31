@@ -748,7 +748,9 @@ static bool thread_wait_state_fail(process_t *prp, soul_t *soulp)
 /* Allocate a thread's timeout timer and FP save area at creation, so neither
  * its first timed wait nor its first FP use grows a pool on a realtime path;
  * only threads made at boot allocate them lazily. Both live until teardown and
- * are not charged to the process (NULL owner throughout).
+ * are not charged to the process (NULL owner throughout). The create also
+ * reserves the notification for the thread's unblock (UNBLOCK_RESERVED); a
+ * thread made at boot has none and queues its unblock as any notification.
  *
  * Returns ENOERROR, or EAGAIN with nothing held.
  */
@@ -766,7 +768,22 @@ static int thread_wait_state_alloc(process_t *prp, thread_t *thp)
         thread_wait_state_free(thp);
         return EAGAIN;
     }
+    if (thread_wait_state_fail(prp, &notification_souls) ||
+        !object_reserve(&notification_souls)) {
+        thread_wait_state_free(thp);
+        return EAGAIN;
+    }
+    ITF_SET(thp, RTMUX_ITF_UNBLOCK_RESERVED);
     return ENOERROR;
+}
+
+/* Give back the unblock notification thp reserved at its create, if any. */
+static void thread_unblock_unreserve(thread_t *thp)
+{
+    if (thp->internal_flags & RTMUX_ITF_UNBLOCK_RESERVED) {
+        ITF_CLR(thp, RTMUX_ITF_UNBLOCK_RESERVED);
+        object_unreserve(&notification_souls);
+    }
 }
 
 /* Undo thread_wait_state_alloc for a thread that never ran. */
@@ -780,6 +797,7 @@ static void thread_wait_state_free(thread_t *thp)
         object_free(NULL, &fpu_souls, FPUDATA_PTR(thp->fpudata));
         thp->fpudata = NULL;
     }
+    thread_unblock_unreserve(thp);
 }
 
 /* Release the admission slot on every failure before the thread is counted. */
@@ -1735,6 +1753,9 @@ void rdecl thread_destroy(thread_t *thp)
         timer_free(NULL, thp->timeout);
         thp->timeout = NULL;
     }
+
+    /* Dead, thp is in no reply wait that could need an unblock. */
+    thread_unblock_unreserve(thp);
 
     /* A later thread may reuse this address. */
     kspinlock_lock(&thread_stop_slock);

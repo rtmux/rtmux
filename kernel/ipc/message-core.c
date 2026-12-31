@@ -805,6 +805,28 @@ void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
                RTMUX_ITF_UNBLOCK_QUEUED);
 }
 
+/* thp's request on cop ended without its unblock: free a notice still queued
+ * for it, or the server, receiving it later, acts on the request a thread that
+ * reuses the number has blocked under the same rcvid, and the thread's next
+ * unblock takes a second soul from its create's reserve. A channel being
+ * destroyed frees its queue itself: its drain, which ends every reply wait so,
+ * skips the walk, which would make the drain quadratic in its clients. Not
+ * under chp->lock.
+ */
+void rdecl msg_request_drop_unblock(thread_t *thp, connect_t *cop)
+{
+    channel_t *chp;
+
+    if (!(thp->internal_flags & RTMUX_ITF_UNBLOCK_QUEUED) ||
+        TYPE_MASK(thp->type) == TYPE_VTHREAD || (cop->flags & COF_NETCON))
+        return;
+    chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
+    if (chp && !__atomic_load_n(&chp->destroying, __ATOMIC_RELAXED))
+        remove_unblock(thp, cop, msg_request_rcvid(thp, cop));
+    else
+        ITF_CLR(thp, RTMUX_ITF_UNBLOCK_QUEUED);
+}
+
 /* Request identity (summary in reply-client.h).
  *
  * - every send takes a new identity (req_gen);

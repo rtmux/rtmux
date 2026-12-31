@@ -156,6 +156,7 @@ static notification_t *notification_add(channel_t *chp,
  * reserve is unexpectedly exhausted.
  *
  * The scan is O(send_queue length) under chp->lock: allocation-free, not O(1).
+ * A thread's unblock (its create's reserve) skips it.
  */
 notification_t *rdecl notification_add_reserved(channel_t *chp,
                                                 unsigned priority,
@@ -169,7 +170,13 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
     bool terminal_signal = (priority & _NOTIFICATION_PRIO_SIGNAL) != 0;
 
     *fresh = false;
-    for (pup = pril_first(queue); pup; pup = pril_next(pup)) {
+
+    /* A thread's unblock never folds: one is queued per request at most
+     * (UNBLOCK_QUEUED), so it skips the walk, which would make each unblock
+     * cost as many steps as the send queue is long.
+     */
+    for (pup = code == _NOTIFICATION_CODE_UNBLOCK ? NULL : pril_first(queue);
+         pup; pup = pril_next(pup)) {
         if (notification_matches(pup, terminal_signal, code, id) &&
             pup->value == value && pup->gen == notification_request(code)) {
             if (pup->priority != (uint8_t) priority) {

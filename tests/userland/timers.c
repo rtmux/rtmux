@@ -3297,8 +3297,8 @@ static int free_held_try(int chid, int coid, long reserved0)
     uint64_t t0 = 0, t2 = 0, took = 0;
     bool go_made = false;
     int held = -1, hold = -1, del_rc = -1, del_errno = 0;
-    long during = -1, after = -1;
-    char d[192];
+    long armed = -1, during = -1, after = -1;
+    char d[224];
 
     SIGEV_NOTIFICATION_INIT(&ev, coid, 10, 50, NULL);
 
@@ -3320,6 +3320,11 @@ static int free_held_try(int chid, int coid, long reserved0)
         test_fail("timer free held fixture", "cannot arm the hold");
         goto join;
     }
+
+    /* The timer's reservation and the holder's own (each thread reserves the
+     * notice of its unblock), read before the delete: two above reserved0.
+     */
+    armed = kstats_value("soul.notification.reserved");
 
     /* The boot hart fires the timer FREE_HELD_FIRE_MS after the holder arms it
      * and takes the hold at its delivery; this thread acts inside it.
@@ -3368,10 +3373,10 @@ join:
         goto out; /* the read came after the hold */
     (void) kstats_wait(-1, "soul.notification.reserved", reserved0, 0, &after);
     snprintf(d, sizeof d,
-             "notification.reserved %ld before the timer, %ld inside the hold "
-             "after its delete, %ld after the hold",
-             reserved0, during, after);
-    check(during == reserved0 + 1,
+             "notification.reserved %ld before the timer, %ld with it and its "
+             "holder, %ld inside the hold after its delete, %ld after the hold",
+             reserved0, armed, during, after);
+    check(armed >= reserved0 + 2 && during == armed,
           "the deleted timer's reservation stays until its fire is delivered",
           d);
     check(after == reserved0,

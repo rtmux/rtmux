@@ -195,6 +195,21 @@ ceiling, so it cannot fail under memory pressure. Non-realtime allocation keeps
 never returns a soul to the heap while doing so would drop free below the floor,
 so the reserved souls stay available for the realtime sources.
 
+A thread is such a source too. `thread_create` reserves one soul for the
+thread's unblock notification (`RTMUX_ITF_UNBLOCK_RESERVED`), and the thread's
+reap gives it back. A signal, timeout or destroy that ends the thread's reply
+wait on a channel asking for unblocks can then always queue the notice. An
+unblock never folds into another entry, so it is queued without walking the send
+queue. A request that ends without the server's answer (a `_FORCE_NO_UNBLOCK`
+end, a dying process's destroy, or an exec's second destroy pass, which ends the
+reply waits of the threads its first pass destroyed) frees a notice still queued
+for it (`msg_request_drop_unblock`; on a channel being destroyed the drain frees
+the queue and the helper only clears the thread's mark), so a thread never holds
+two and the server never receives one whose rcvid a thread of the new image may
+hold for its own request. A thread made at boot, and a request on a network
+connection, whose notice goes to the remote IPC service, still queue theirs from
+the ordinary pool.
+
 One reserved soul per source suffices because delivery coalesces to at most one
 queued entry per source. notification_add_reserved scans the whole send_queue for
 the source's (code, value, id) identity instead of only the priority-bucket tail,

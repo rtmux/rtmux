@@ -61,7 +61,8 @@
 #define INJECT_USAGE                                                           \
     "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "    \
     "tlb-held HART MS [UNDER_MS] | tlb-print UNMAP_HART PRINT_HART KB | "      \
-    "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status " \
+    "fail-alloc POOL PID | fail-turnstile PID | fail-unblock PID [any] | "     \
+    "site-wait SITE | site-status "                                            \
     "SITE | site-ended SITE | site-release "                                   \
     "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "    \
     "imto-arm-is PID | "                                                       \
@@ -4357,6 +4358,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_SCHED_SET_FREE] = "sched-set-free",
             /* Not a flag: sched-set-free-ack reads what it holds. */
             [INJECT_SITE_SCHED_SET_FREE_YIELD] = "sched-set-free-yield",
+            [INJECT_SITE_UNBLOCK_FAILED] = "unblock-failed",
             [STALL_REPRIO_LOCK] = "reprio-lock",
             [STALL_READY_LINK] = "ready-link",
             [STALL_SCHED_SET] = "sched-set",
@@ -4522,6 +4524,10 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 3 && !strcmp(argv[1], "fail-turnstile")) {
         rc = inject_call(INJECT_OP_FAIL_NEXT_TURNSTILE,
                          strtoul(argv[2], NULL, 0), 0);
+    } else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "any"))) &&
+               !strcmp(argv[1], "fail-unblock")) {
+        rc = inject_call(INJECT_OP_FAIL_NEXT_UNBLOCK, strtoul(argv[2], NULL, 0),
+                         argc == 4);
     } else if (argc == 4 && !strcmp(argv[1], "stall-lock")) {
         rc = inject_call(INJECT_OP_STALL_MUTEX_LOCK, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));

@@ -1840,10 +1840,23 @@ reread_state:
                  * answered request, taken as a stale unblock.
                  */
                 pcpu_array[cpu].pc_unblock_gen = gen;
-                rc = notification_deliver(
-                    chp, thp->priority, _NOTIFICATION_CODE_UNBLOCK,
-                    (uintptr_t) rcvid, cop->scoid | RTMUX_SIDE_CHANNEL, 0,
-                    NULL);
+
+                /* A thread's own reserve makes the notice; an unreserved one (a
+                 * thread made at boot, or a network connection's request, whose
+                 * notice goes to the remote IPC service) can fail to be queued,
+                 * as the injection makes it (fail-unblock).
+                 */
+                unsigned resv =
+                    (thp->internal_flags & RTMUX_ITF_UNBLOCK_RESERVED) &&
+                            !(cop->flags & COF_NETCON)
+                        ? NOTIFICATION_DELIVER_RESERVED_FLAG
+                        : 0;
+                rc = inject_should_fail_unblock(thp->process, resv != 0)
+                         ? EAGAIN
+                         : notification_deliver(
+                               chp, thp->priority, _NOTIFICATION_CODE_UNBLOCK,
+                               (uintptr_t) rcvid,
+                               cop->scoid | RTMUX_SIDE_CHANNEL, resv, NULL);
                 pcpu_array[cpu].pc_unblock_gen = 0;
                 pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
 
@@ -1913,6 +1926,12 @@ reread_state:
             IPC_BLK(thp);
         }
 #endif
+
+        /* The request ends here without the server's answer (a NO_UNBLOCK
+         * timeout, a channel's drain, a dying process's destroy): a notice an
+         * earlier unblock queued for it goes too.
+         */
+        msg_request_drop_unblock(thp, cop);
         if (thp->args.ms.server) {
             /* The server's next receive clears its client link, then the
              * client's args.ms.server, as two stores; an abort between them

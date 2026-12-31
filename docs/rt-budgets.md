@@ -6012,7 +6012,11 @@ The rows below are the segments gated so far:
   which brings the timer pool down to its floor, then makes and joins 128
   threads, which span a whole window: every sample then takes its objects from
   the pools and returns them there, with no heap call, and the row fell by
-  1108, to the same count with either probe and either firmware.
+  1108, to the same count with either probe and either firmware. It rose by 137
+  when each create came to reserve the notification of the thread's unblock,
+  given back at its reap (`object_reserve`, `RTMUX_ITF_UNBLOCK_RESERVED`): a
+  destroy, signal or timeout that ends a reply wait can then always tell the
+  server.
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6522,9 +6526,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31520
-p99-count: 31520
-budget-count: 31520
+max-count: 31657
+p99-count: 31657
+budget-count: 31657
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

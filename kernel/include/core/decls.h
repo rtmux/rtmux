@@ -721,10 +721,18 @@ void inject_busy_return(bool dispatch);
 void inject_busy_settled(const thread_t *srv);
 bool inject_idle_hold(unsigned cpu);
 int inject_should_fail_turnstile(process_t *prp); /* debug/inject.c */
+int inject_should_fail_unblock(const process_t *prp, bool reserved);
 void inject_note_manip_failure(unsigned pages);
 bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp);
 bool inject_pte_table_fail(const void *adp, unsigned op);
 #else
+static inline int inject_should_fail_unblock(const process_t *prp,
+                                             bool reserved)
+{
+    (void) prp;
+    (void) reserved;
+    return 0;
+}
 static inline void inject_mutex_lock_stall(process_t *prp)
 {
     (void) prp;

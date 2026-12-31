@@ -210,6 +210,11 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         stamped_dead = 1;
                         kspinlock_unlock(&chp->lock);
 
+                        /* An exec's first pass queued the unblock of a reply
+                         * wait, which this pass ends without the server.
+                         */
+                        msg_request_drop_unblock(thp, cop);
+
                         /* Drop the send/reply reference as a client drop: the
                          * last one clears the client and sends the disconnect
                          * notice. The connection itself goes with the server's
