@@ -105,9 +105,9 @@ ldso-path-test_DEPS = ../../lib/ldso/ldso-path.h
 ldso-path-test_FLAGS = $(LDSO_CPPFLAGS) $(HOST_CFLAGS)
 
 HOST_TESTS += cpio-parser-test
-cpio-parser-test_SRCS = ../../kernel/startup/lib/cpio.c
-cpio-parser-test_DEPS = ../../internal/include/sys/cpio.h
-cpio-parser-test_FLAGS = $(HOST_CFLAGS) -idirafter ../../include -idirafter ../../internal/include
+cpio-parser-test_SRCS = ../../kernel/startup/lib/cpio.c ../../servers/roottask/path/cpio-index.c
+cpio-parser-test_DEPS = ../../internal/include/sys/cpio.h ../../servers/roottask/include/cpio-index.h
+cpio-parser-test_FLAGS = $(HOST_CFLAGS) -I../../servers/roottask/include -idirafter ../../include -idirafter ../../internal/include
 
 HOST_TESTS += startup-strtoul-test
 startup-strtoul-test_DEPS = ../../kernel/startup/lib/strtoul.c

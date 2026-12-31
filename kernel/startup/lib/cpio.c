@@ -9,7 +9,6 @@
  * \license SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <stdbool.h>
 #include <sys/cpio.h>
 #include <string.h>
 
@@ -30,6 +29,9 @@ typedef struct {
     char namesize[8];
     char check[8];
 } __attribute__((packed)) cpio_newc_header_t;
+
+_Static_assert(sizeof(cpio_newc_header_t) == CPIO_NEWC_HEADER_LEN,
+               "the name follows the header");
 
 /* Parse 8-character hex string to uint32_t */
 static uint32_t parse_hex8(const char *hex, int *ok)
@@ -137,8 +139,7 @@ int cpio_next(const uint8_t *data,
     if ((size_t) filesize > size - off)
         return 0;
 
-    strncpy(info->filename, filename, sizeof(info->filename) - 1);
-    info->filename[sizeof(info->filename) - 1] = '\0';
+    memcpy(info->filename, filename, namesize); /* its NUL was checked */
     info->filesize = filesize;
     info->mode = mode;
     info->uid = uid;
@@ -202,39 +203,20 @@ const char *cpio_child_name(const char *entry, const char *dir, size_t len)
     return *name != '\0' ? name : NULL;
 }
 
-/* Internal context for cpio_find_file */
-typedef struct {
-    const char *target_name;
-    cpio_file_info_t *result;
-    bool found;
-} cpio_find_ctx_t;
-
-static void cpio_find_callback(const cpio_file_info_t *file_info,
-                               void *user_data)
-{
-    cpio_find_ctx_t *ctx = (cpio_find_ctx_t *) user_data;
-
-    if (ctx->found)
-        return;
-
-    if (strcmp(cpio_normalize_name(file_info->filename), ctx->target_name) ==
-        0) {
-        *ctx->result = *file_info;
-        ctx->found = true;
-    }
-}
-
 int cpio_find_file(const uint8_t *data,
                    size_t size,
                    const char *filename,
                    cpio_file_info_t *info)
 {
-    cpio_find_ctx_t ctx;
-    ctx.target_name = cpio_normalize_name(filename);
-    ctx.result = info;
-    ctx.found = false;
+    const char *name = cpio_normalize_name(filename);
+    cpio_file_info_t entry;
+    size_t off = 0;
 
-    cpio_iterate(data, size, cpio_find_callback, &ctx);
-
-    return ctx.found;
+    while (cpio_next(data, size, &off, &entry)) {
+        if (strcmp(cpio_normalize_name(entry.filename), name) == 0) {
+            *info = entry;
+            return 1;
+        }
+    }
+    return 0;
 }

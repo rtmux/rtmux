@@ -29,6 +29,7 @@
 #include <sys/syspage.h>
 #include <sys/mman.h> /* mmap, MAP_PHYS|MAP_SHARED, NOFD */
 #include <devctl/common.h>
+#include "cpio-index.h"
 #include "externs.h"
 #include "root-mutex.h"
 #include "pinode.h"
@@ -37,6 +38,7 @@
 /* CPIO archive location (filled in by cpiofs_init) */
 static const uint8_t *cpio_base;
 static size_t cpio_size;
+static struct cpio_index cpiofs_index; /* its names, for lookups */
 static dev_t cpiofs_devno;
 
 /* Device number of the read-only boot cpio, resolved from stat.st_rdev on any
@@ -213,7 +215,7 @@ static int cpiofs_search(ioserv_context_t *ctp,
             return ENAMETOOLONG;
         memcpy(prefix, path, plen);
         prefix[plen] = '\0';
-        if (!cpio_find_file(cpio_base, cpio_size, prefix, &info) ||
+        if (!cpio_index_find(&cpiofs_index, prefix, &info) ||
             !S_ISDIR(info.mode))
             break;
         if ((err = cpiofs_check_perm(ctp, &info, S_IXOTH, ioflag)))
@@ -268,7 +270,7 @@ static int cpiofs_open(ioserv_context_t *ctp,
     if (err)
         return err;
 
-    if (!cpio_find_file(cpio_base, cpio_size, path, &info)) {
+    if (!cpio_index_find(&cpiofs_index, path, &info)) {
         /* On this read-only filesystem O_CREAT of a not-found leaf is EROFS
          * once its path prefix resolves, but path-resolution errors take
          * precedence: walk each prefix component and report a missing one as
@@ -285,7 +287,7 @@ static int cpiofs_open(ioserv_context_t *ctp,
                     return ENAMETOOLONG;
                 memcpy(prefix, path, plen);
                 prefix[plen] = '\0';
-                if (!cpio_find_file(cpio_base, cpio_size, prefix, &pinfo))
+                if (!cpio_index_find(&cpiofs_index, prefix, &pinfo))
                     return ENOENT;
                 if (!S_ISDIR(pinfo.mode))
                     return ENOTDIR;
@@ -329,7 +331,7 @@ static int cpiofs_open(ioserv_context_t *ctp,
         target = cpio_normalize_name(target);
         if ((err = cpiofs_search(ctp, target, msg->connect.ioflag)))
             return err;
-        if (!cpio_find_file(cpio_base, cpio_size, target, &info))
+        if (!cpio_index_find(&cpiofs_index, target, &info))
             return ENOENT;
     }
 
@@ -421,7 +423,7 @@ static int cpiofs_rename(ioserv_context_t *ctp,
         return EOK; /* the root, which the caller refuses as a mount point */
     if ((err = cpiofs_search(ctp, path, msg->connect.ioflag)))
         return err;
-    if (!cpio_find_file(cpio_base, cpio_size, path, &info))
+    if (!cpio_index_find(&cpiofs_index, path, &info))
         return ENOENT;
     if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) && !S_ISDIR(info.mode))
         return ENOTDIR;
@@ -843,6 +845,8 @@ int cpiofs_init(void)
         root_log("cpiofs: invalid CPIO archive at %p\n", cpio_base);
         return -1;
     }
+    if (!cpio_index_init(&cpiofs_index, cpio_base, cpio_size))
+        root_warn("cpiofs: no memory to index the archive; lookups scan it\n");
 
     root_dbg("cpiofs: CPIO archive at %p (PA %lx), %lu bytes\n", cpio_base,
              (unsigned long) cpio_phys_start, (unsigned long) cpio_size);

@@ -5813,11 +5813,11 @@ request to roottask.
 
 | Row | Lowest | Samples at the lowest | Median (rounded down) |
 | --- | --- | --- | --- |
-| `spawn-bss-0` | 6267603 | 1 of 40 | 6276249 |
-| `spawn-bss-8m` | 8418751 | 1 of 40 | 8419890 |
+| `spawn-bss-0` | 3473554 | 1 of 40 | 3477091 |
+| `spawn-bss-8m` | 5621998 | 1 of 40 | 5622819 |
 
-The 8 MiB cost 2143641 instructions at the median (2151148 at the lowest),
-34.2 percent of `spawn-bss-0`. Spread over the 2048 pages that is about 1050
+The 8 MiB cost 2145728 instructions at the median (2148444 at the lowest),
+61.7 percent of `spawn-bss-0`. Spread over the 2048 pages that is about 1050
 instructions a page, an end-to-end difference between the two spawns, not the
 cost of one step: it holds the allocation, the zeroing and the page-table
 entries at load, and, in the samples whose wait was queued first, the unmap and
@@ -5826,7 +5826,8 @@ them. The median is the mean of the two
 middle samples, rounded down to a whole instruction (the probe divides the sum
 by two in integers). Two runs of the build gave the same four figures. Before
 roottask cleared a page 64 bytes a pass, the same 8 MiB cost 4002664 at the
-median (6501481 and 10504145).
+median (6501481 and 10504145). Before the lookups on the boot image went through
+an index, `spawn-bss-0` read 6282032 at the median and `spawn-bss-8m` 8438175.
 The rows are not gated: a sample's count moves by up to about 50000
 instructions, as roottask's allocators and the process table move from one
 spawn to the next, so only one or two of the forty samples give the lowest and
