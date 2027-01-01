@@ -8,7 +8,7 @@
 /*
  * Backing storage for root_process[] — the roottask-side per-process state
  * array that holds fields previously parked in the kernel-half process_t (root,
- * cwd, events, wap, debug_waiting).
+ * cwd, events, wap).
  *
  * See servers/roottask/include/root-process.h for the rationale.
  */

@@ -226,6 +226,10 @@ int test_window_arm(unsigned where, unsigned ms);
 bool test_window_held(unsigned where, int tries);
 /* Send _PROC_JOBCTL_DEBUG (arg, arg2) to roottask: EOK or the errno. */
 int test_jobctl_debug(unsigned arg, int arg2);
+/* test_jobctl_debug repeated while it answers EBUSY, for up to ms: EOK, or
+ * its last answer.
+ */
+int test_jobctl_debug_until(unsigned arg, int arg2, int ms);
 void test_receive_within(uint64_t ns);
 /* CLOCK_MONOTONIC in ns. */
 uint64_t test_mono_ns(void);
@@ -462,6 +466,7 @@ int phys_holder_child(const char *kernel, const char *frame);
 void test_debug_lifetime(void);
 int debug_lifetime_target_child(void);
 int debug_lifetime_owner_child(int argc, char *argv[]);
+int debug_exec_waiter_child(int argc, char *argv[]);
 int debug_stop_spin_child(void);
 int stop_continue_window(void);
 int debug_stop_park_child(void);

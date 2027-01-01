@@ -281,15 +281,17 @@ struct proc_gate proc_wait_entry_gate = {.gates = 2};
  * process's lock, which the exec holds until the new image can run, so a
  * request that is current here stays its sender's until the lock is released.
  */
-static bool wait_request_current(int rcvid)
+bool proc_request_current(int rcvid, struct _msg_info *info)
 {
-    struct _msg_info info;
+    struct _msg_info own;
 
-    return msg_info(rcvid, &info) != -1 && !(info.flags & RTMUX_MI_STALE);
+    if (!info)
+        info = &own;
+    return msg_info(rcvid, info) != -1 && !(info->flags & RTMUX_MI_STALE);
 }
 
 /* Answer the caller's own request with status, as the dispatcher would, but
- * before the process's lock is released (wait_request_current), then release
+ * before the process's lock is released (proc_request_current), then release
  * it.
  */
 static int wait_answer(ioserv_context_t *ctp, int status, pid_t pid)
@@ -628,7 +630,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     }
 
     /* Every answer, a refusal included, is given under the lock, once the
-     * request is known to be current (wait_request_current).
+     * request is known to be current (proc_request_current).
      */
     alive = 0;
     locked_pid = ctp->info.pid;
@@ -636,7 +638,7 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     if (!(prp = root_proc_lock(locked_pid))) {
         return EL2HLT;
     }
-    current = wait_request_current(ctp->rcvid);
+    current = proc_request_current(ctp->rcvid, NULL);
     wait_entry_checked(locked_pid, first);
     if (!current)
         return proc_error(IOSERV_NOREPLY, locked_pid);

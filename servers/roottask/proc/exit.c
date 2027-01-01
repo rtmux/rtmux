@@ -312,10 +312,16 @@ int proc_gate_stage(struct proc_gate *g, int stage)
 void proc_gate_hold(struct proc_gate *g, pid_t pid, int n)
 {
     static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+    int reached;
 
     if (atomic_load(&g->pid) != pid)
         return;
-    atomic_store(&g->reached, n);
+
+    /* Not back below a stage marked since (proc_gate_mark). */
+    reached = atomic_load(&g->reached);
+    while (reached < n &&
+           !atomic_compare_exchange_weak(&g->reached, &reached, n))
+        ;
     for (int ms = 0; atomic_load(&g->pid) == pid && atomic_load(&g->open) < n;
          ms++) {
         if (ms == PROC_GATE_MS) {
@@ -324,6 +330,15 @@ void proc_gate_hold(struct proc_gate *g, pid_t pid, int n)
         }
         (void) nanosleep(&ts, NULL);
     }
+}
+
+/* pid came to stage n (after n - 1) while held at gate n - 1. */
+void proc_gate_mark(struct proc_gate *g, pid_t pid, int n)
+{
+    int before = n - 1;
+
+    if (atomic_load(&g->pid) == pid)
+        (void) atomic_compare_exchange_strong(&g->reached, &before, n);
 }
 
 /* Gate 1 of pid's first request since g was armed (the one that finds no gate
@@ -815,8 +830,11 @@ void proc_terminate_pid(pid_t pid)
         exit_mark_gate(pid, 2);
     }
 
-    /* No debugger will see this process stop again. */
+    /* No debugger will see this process stop again, and the waits and arms its
+     * own threads made as a debugger go before its connections do.
+     */
     procfs_target_gone(pid);
+    procfs_client_gone(pid);
 
     /* Cleanup: channels, timers, FDs, connections */
     proc_event_destroy(pid);
