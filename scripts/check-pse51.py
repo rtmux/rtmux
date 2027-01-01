@@ -5,7 +5,7 @@
 # PSE51 is the minimal realtime POSIX profile: single-process assumptions,
 # threads, signals, clocks/timers, device I/O, and the required realtime/thread
 # option macros.  This check is intentionally narrower than
-# docs/posix-compliance.md, which tracks the whole exported POSIX-shaped surface.
+# the generated POSIX matrix (build/docs/posix-compliance.md), which tracks the whole exported POSIX-shaped surface.
 
 import pathlib
 import re

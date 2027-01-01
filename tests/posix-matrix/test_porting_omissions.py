@@ -6,6 +6,7 @@ removing a table row, or adding a not-supported row with no table entry, must
 each be reported.  Works on in-memory copies; no repository file is touched.
 """
 import importlib.util
+import os
 import pathlib
 import sys
 
@@ -17,7 +18,11 @@ spec = importlib.util.spec_from_file_location("gen_posix_matrix",
 gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
 
-matrix = gen.OUT.read_text(encoding="utf-8")
+# check-posix-matrix passes the matrix its --check just generated; run alone,
+# this generates it.
+_checked = os.environ.get("POSIX_MATRIX")
+matrix = (pathlib.Path(_checked).read_text(encoding="utf-8") if _checked
+          else gen.generate(gen.scan_drift_candidates()))
 porting = gen.PORTING_DOC.read_text(encoding="utf-8")
 failures = []
 

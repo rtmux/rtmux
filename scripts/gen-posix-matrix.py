@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 #
-# Generate docs/posix-compliance.md from exported headers, libc POSIX stubs,
+# Generate the POSIX compliance matrix (build/docs/posix-compliance.md, or
+# --output PATH) from exported headers, libc POSIX stubs,
 # sysconf option reporting, and the userland conformance test registry.
 #
 # Drift detection has three layers:
@@ -14,6 +15,7 @@
 
 import argparse
 import collections
+import os
 import pathlib
 import re
 import sys
@@ -26,7 +28,11 @@ from posix_profile import (LKL_FLOOR, OPTION_CAPABILITY_ONLY,
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-OUT = ROOT / "docs" / "posix-compliance.md"
+# The matrix is not kept in the repository: it is built here by
+# `make posix-matrix` and by CI, which publishes it. `--check` validates what it
+# would generate and compares it with no committed copy.
+OUT = ROOT / "build" / "docs" / "posix-compliance.md"
+MATRIX = "POSIX matrix"
 PORTING_DOC = ROOT / "docs" / "porting.md"
 
 # PSE51-docs (externals/PSE51-docs/pse51/<fn>/README.md) is the per-function
@@ -1896,18 +1902,27 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--strict-options", action="store_true")
+    parser.add_argument("--output", type=pathlib.Path, default=OUT,
+                        help="where to write the matrix (default %(default)s)")
+    parser.add_argument("--write-checked", dest="written", type=pathlib.Path,
+                        help="with --check, also write what was checked here")
     args = parser.parse_args()
     drift = scan_drift_candidates()
     content = generate(drift)
+    if args.check and args.written is not None:
+        # The matrix just generated, for a check that reads it next
+        # (tests/posix-matrix/test_porting_omissions.py), so it is not
+        # generated twice. Written whole and renamed: the check variants may
+        # run at once under make -j.
+        args.written.parent.mkdir(parents=True, exist_ok=True)
+        tmp = args.written.with_name(f".{args.written.name}.{os.getpid()}")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, args.written)
     if args.check:
-        old = OUT.read_text(encoding="utf-8") if OUT.exists() else ""
         rc = 0
-        if old != content:
-            print(f"{OUT.relative_to(ROOT)} is out of date", file=sys.stderr)
-            rc = 1
         if drift:
             print(
-                f"{OUT.relative_to(ROOT)}: drift — {len(drift)} unclassified "
+                f"{MATRIX}: drift — {len(drift)} unclassified "
                 f"POSIX-shaped symbol(s); regenerate and classify:",
                 file=sys.stderr,
             )
@@ -1923,7 +1938,7 @@ def main():
         rt_errors = validate_rt_evidence()
         if rt_errors:
             print(
-                f"{OUT.relative_to(ROOT)}: {len(rt_errors)} RT-evidence "
+                f"{MATRIX}: {len(rt_errors)} RT-evidence "
                 "citation problem(s):",
                 file=sys.stderr,
             )
@@ -1933,7 +1948,7 @@ def main():
         sysconf_errors = validate_sysconf_evidence()
         if sysconf_errors:
             print(
-                f"{OUT.relative_to(ROOT)}: {len(sysconf_errors)} sysconf-evidence "
+                f"{MATRIX}: {len(sysconf_errors)} sysconf-evidence "
                 "citation problem(s):",
                 file=sys.stderr,
             )
@@ -1996,7 +2011,7 @@ def main():
         row_errors = validate_matrix_classification(content)
         if row_errors:
             print(
-                f"{OUT.relative_to(ROOT)}: {len(row_errors)} POSIX matrix "
+                f"{MATRIX}: {len(row_errors)} POSIX matrix "
                 "classification problem(s):",
                 file=sys.stderr,
             )
@@ -2004,11 +2019,10 @@ def main():
                 print(f"  {err}", file=sys.stderr)
             rc = 1
         omission_errors = validate_porting_omissions(
-            OUT.read_text(encoding="utf-8") if OUT.exists() else "",
-            PORTING_DOC.read_text(encoding="utf-8"))
+            content, PORTING_DOC.read_text(encoding="utf-8"))
         if omission_errors:
             print(
-                f"{OUT.relative_to(ROOT)}: {len(omission_errors)} porting "
+                f"{MATRIX}: {len(omission_errors)} porting "
                 "omission problem(s):",
                 file=sys.stderr,
             )
@@ -2018,7 +2032,7 @@ def main():
         closure_errors = validate_profile_closure(content)
         if closure_errors:
             print(
-                f"{OUT.relative_to(ROOT)}: {len(closure_errors)} POSIX profile "
+                f"{MATRIX}: {len(closure_errors)} POSIX profile "
                 "closure problem(s):",
                 file=sys.stderr,
             )
@@ -2058,8 +2072,8 @@ def main():
                     print(f"  {rel}: {sc}: {reason}", file=sys.stderr)
                 rc = 1
         return rc
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(content, encoding="utf-8")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(content, encoding="utf-8")
     return 0
 
 

@@ -3,8 +3,10 @@
 RTMux is a capability microkernel with a POSIX userland built on top. This guide
 is for someone bringing an existing POSIX program: what to use instead of the
 interfaces that are deliberately absent, and what behaves differently. The
-claimed profiles and per-interface status are generated in
-`docs/posix-compliance.md`; this page covers what that table does not say.
+claimed profiles and per-interface status are generated in the
+[POSIX compliance matrix](https://rtmux.github.io/rtmux/posix-compliance.html) (`make posix-matrix` writes it to
+`build/docs/posix-compliance.md`); this page covers what that table does not
+say.
 
 ## Process creation
 
@@ -41,7 +43,7 @@ compound redirections and nested grammar. Its `gaps.sh` cases also run under das
 
 ## Profiles and what is claimed
 
-The matrix in `docs/posix-compliance.md` is the source of truth. An interface
+The generated matrix is the source of truth. An interface
 not listed there is not claimed; an unclaimed interface fails closed with the
 documented errno, or is absent from libc entirely (see the omission table).
 
