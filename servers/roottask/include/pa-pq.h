@@ -130,6 +130,27 @@ static inline void pa_pq_node(struct pa_quantum *pq, struct pa_pq_node *out)
     *out = kap.node;
 }
 
+/* Place pq, a run that joins an object's list, at qpos, and give its fields as
+ * they were before, all in one call. The last run of a chain (next is NULL)
+ * gets next as its successor; an earlier one keeps its own.
+ */
+static inline void pa_pq_place(struct pa_quantum *pq,
+                               unsigned qpos,
+                               struct pa_quantum *next,
+                               struct pa_pq_node *was)
+{
+    struct kcall_args_pa_pq_op kap;
+
+    /* A refused call leaves *was zero, as pa_pq_node does. */
+    memset(&kap, 0, sizeof kap);
+    kap.pq = pq;
+    kap.op = PA_PQ_SET_INUSE_QPOS;
+    kap.set = qpos;
+    kap.clr = (uintptr_t) next;
+    (void) syscall_priv(__KSYS_PRIV_PA_PQ_OP, &kap);
+    *was = kap.node;
+}
+
 /* Range accessors: one privileged call for a run of up to PA_PQ_RANGE_MAX
  * quanta where the single-quantum accessors above take one call for each. They
  * cover only quanta of the kernel's array; a fake quantum, or a run that leaves
@@ -137,18 +158,26 @@ static inline void pa_pq_node(struct pa_quantum *pq, struct pa_pq_node *out)
  * time as before.
  */
 
-/* Read the flags of n quanta from pq into out. 0, or an errno. */
+/* Read the flags of n quanta from pq into out, and then, with a set that is not
+ * 0, set those bits on each quantum that has every bit of need (n at most
+ * PA_PQ_RANGE_BOTH_MAX). 0, or an errno, and then nothing is changed.
+ */
 static inline int pa_pq_flags_range(struct pa_quantum *pq,
                                     unsigned n,
-                                    uint16_t *out)
+                                    uint16_t *out,
+                                    unsigned set,
+                                    unsigned need)
 {
     struct kcall_args_pa_pq_op kap;
 
     memset(&kap, 0, sizeof kap);
     kap.pq = pq;
-    kap.op = PA_PQ_GET_FLAGS_RANGE;
+    kap.op = set ? PA_PQ_MODIFY_FLAGS_RANGE : PA_PQ_GET_FLAGS_RANGE;
+    kap.set = set;
     kap.n = n;
     kap.buf = out;
+    kap.tmask = need;
+    kap.tval = need;
     return (int) syscall_priv(__KSYS_PRIV_PA_PQ_OP, &kap);
 }
 
@@ -219,13 +248,16 @@ static inline void pa_pq_modify_flags_all(struct pa_quantum *pq,
 /* A window onto the flags of the quanta from one start, read PA_PQ_RANGE_MAX at
  * a time as the walk moves along. The values are a snapshot: another thread's
  * change to a quantum after its window was read is not seen, as one a moment
- * after a single read was not.
+ * after a single read was not. A window may also set flags on the quanta as it
+ * reads them (pa_pq_win_init_set); the values are those from before.
  */
 struct pa_pq_win {
     struct pa_quantum *base; /* quantum 0 of the window's walk */
     size_t count;            /* quanta in the walk */
     size_t first;            /* index of f[0] */
     unsigned have;           /* valid entries in f */
+    unsigned set;            /* flags each read sets ... */
+    unsigned need;           /* ... on the quanta that have all of these */
     bool single;             /* the range call was refused: one at a time */
     bool fake;               /* ... and base is a fake run: one record */
     uint16_t f[PA_PQ_RANGE_MAX];
@@ -239,8 +271,59 @@ static inline void pa_pq_win_init(struct pa_pq_win *w,
     w->count = count;
     w->first = 0;
     w->have = 0;
+    w->set = 0;
+    w->need = 0;
     w->single = false;
     w->fake = false;
+}
+
+/* As pa_pq_win_init, for a walk that will set flags set on every quantum that
+ * has all of need: reading a window does it, in the same call. Quanta past i
+ * are then set before pa_pq_win_flags is asked for them. A fake run is left as
+ * it is.
+ */
+static inline void pa_pq_win_init_set(struct pa_pq_win *w,
+                                      struct pa_quantum *base,
+                                      size_t count,
+                                      unsigned set,
+                                      unsigned need)
+{
+    pa_pq_win_init(w, base, count);
+    w->set = set;
+    w->need = need;
+}
+
+/* Read the window that starts at quantum i. Not inline, so that the look at a
+ * held window, one for each page of a walk, stays a compare and a load.
+ */
+static __attribute__((noinline, unused)) void pa_pq_win_fill(
+    struct pa_pq_win *w,
+    size_t i)
+{
+    unsigned n = pa_pq_chunk(w->count - i);
+
+    if (w->set && n > PA_PQ_RANGE_BOTH_MAX)
+        n = PA_PQ_RANGE_BOTH_MAX;
+    w->first = i;
+    if (w->single ||
+        pa_pq_flags_range(w->base + i, n, w->f, w->set, w->need) != 0) {
+        struct pa_pq_node nd;
+
+        if (!w->single) {
+            w->single = true;
+            pa_pq_node(w->base, &nd);
+            w->fake = nd.blk == PAQ_BLK_FAKE;
+            if (!w->fake && i)
+                pa_pq_node(w->base + i, &nd);
+        } else {
+            pa_pq_node(w->fake ? w->base : w->base + i, &nd);
+        }
+        if (!w->fake && w->set && (nd.flags & w->need) == w->need)
+            pa_pq_or_flags(w->base + i, w->set);
+        w->f[0] = nd.flags;
+        n = 1;
+    }
+    w->have = n;
 }
 
 /* Flags of quantum i of the walk, i < count; a window is read when i is not in
@@ -248,21 +331,18 @@ static inline void pa_pq_win_init(struct pa_pq_win *w,
  */
 static inline unsigned pa_pq_win_flags(struct pa_pq_win *w, size_t i)
 {
-    if (i < w->first || i - w->first >= w->have) {
-        unsigned n = pa_pq_chunk(w->count - i);
-
-        w->first = i;
-        if (w->single || pa_pq_flags_range(w->base + i, n, w->f) != 0) {
-            if (!w->single) {
-                w->single = true;
-                w->fake = pa_pq_blk(w->base) == PAQ_BLK_FAKE;
-            }
-            w->f[0] = (uint16_t) pa_pq_flags(w->fake ? w->base : w->base + i);
-            n = 1;
-        }
-        w->have = n;
-    }
+    if (i < w->first || i - w->first >= w->have)
+        pa_pq_win_fill(w, i);
     return w->f[i - w->first];
+}
+
+/* Whether the walk is over a fake run. The answer comes with the first window,
+ * so a walk that reads the flags anyway makes no call for it.
+ */
+static inline bool pa_pq_win_fake(struct pa_pq_win *w)
+{
+    (void) pa_pq_win_flags(w, 0);
+    return w->fake;
 }
 
 #endif /* _ROOTTASK_PA_PQ_H */

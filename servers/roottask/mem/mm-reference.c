@@ -16,6 +16,7 @@ struct data {
     off64_t off_end;
     struct mm_map *mm;
     struct pa_quantum *pq;
+    struct pa_pq_win *win; /* pq_init's flags of the pages pq_init_run fills */
     uintptr_t va;
     uintptr_t init_run_start;
     int unlock_obp;
@@ -155,18 +156,15 @@ static int pq_init_run(void *dst, size_t len, void *d)
         } else {
             void *endp;
             void *run = NULL; /* the first page of a run still to zero */
-            struct pa_pq_win zw;
-            size_t zi = 0;
+            size_t zi = (size_t) (pq - data->win->base);
             int rc;
-
-            pa_pq_win_init(&zw, pq, (len + QUANTUM_SIZE - 1) >> QUANTUM_BITS);
 
             /* The run is physically contiguous, so consecutive pages that need
              * zeroing go to the kernel as one range; it bounds each call.
              */
             endp = (uint8_t *) dst + len;
             do {
-                if (pa_pq_win_flags(&zw, zi) & PAQ_FLAG_ZEROED) {
+                if (pa_pq_win_flags(data->win, zi) & PAQ_FLAG_ZEROED) {
                     if (run && (rc = pq_zero(mm->obj_ref->pid, PIECE_PA(run),
                                              (size_t) ((uint8_t *) dst -
                                                        (uint8_t *) run),
@@ -329,25 +327,31 @@ static int pq_init(path_object_t *obp,
 #endif
     mm = data->mm;
     pa_pq_win_init(&w, pq, num);
+    data->win = &w;
 
     for (;;) {
         /* skip over pages that don't need initialization */
         size_t skip_start = at;
+        bool unmarked = false;
 
-        while (at < num &&
-               !init_required(mm->mmap_flags, pa_pq_win_flags(&w, at)))
-            at++;
+        for (; at < num; at++) {
+            unsigned f = pa_pq_win_flags(&w, at);
 
-        /* Mark those not yet initialized: the test is on the flags as they are
-         * now, so a page another thread marked meanwhile keeps its own.
+            if (init_required(mm->mmap_flags, f))
+                break;
+            unmarked |= !(f & PAQ_FLAG_INITIALIZED);
+        }
+
+        /* Mark those not yet initialized, if there are any: the test is on the
+         * flags as they are now, so a page another thread marked meanwhile
+         * keeps its own.
          */
-        if (at > skip_start) {
+        if (unmarked)
             pa_pq_modify_flags_all(
                 pq + skip_start, at - skip_start, PAQ_FLAG_INITIALIZED,
                 PAQ_FLAG_INIT_REQUIRED,
                 PAQ_FLAG_INITIALIZED | PAQ_FLAG_INIT_REQUIRED, 0);
-            data->va += (at - skip_start) << QUANTUM_BITS;
-        }
+        data->va += (at - skip_start) << QUANTUM_BITS;
         if (at == num)
             return EOK;
 
@@ -409,6 +413,7 @@ static int pq_map(path_object_t *obp,
     bool file_shared;
     int need_dcache_flush_for_icache;
     unsigned deferred;
+    struct pa_pq_win w;
 
     mm = data->mm;
     or = mm->obj_ref;
@@ -423,7 +428,16 @@ static int pq_map(path_object_t *obp,
     start = data->va;
     paddr = pa_quantum_to_paddr(pq);
     need_dcache_flush_for_icache = 0;
-    if (pa_pq_blk(pq) == PAQ_BLK_FAKE) {
+
+    /* A write reference marks each initialized page it maps as modified. One
+     * that a failure then leaves unmapped keeps the mark, which only says that
+     * the page may have been written.
+     */
+    pa_pq_win_init_set(
+        &w, pq, num,
+        (data->flags & MR_WRITE) && !file_shared ? PAQ_FLAG_MODIFIED : 0,
+        PAQ_FLAG_INITIALIZED);
+    if (pa_pq_win_fake(&w)) {
         /* We only have a single pa_quantum_fake to cover the whole of the run,
          * so we need to adjust the paddr with the offset from the start.
          */
@@ -483,10 +497,8 @@ static int pq_map(path_object_t *obp,
             }
         }
     } else {
-        struct pa_pq_win w;
         size_t at = 0; /* quanta of the range passed */
 
-        pa_pq_win_init(&w, pq, num);
         data->va = start + NQUANTUM_TO_LEN(num);
         curr = start;
         for (;;) {
@@ -520,9 +532,6 @@ static int pq_map(path_object_t *obp,
                 } while (at + i < num &&
                          (pa_pq_win_flags(&w, at + i) & PAQ_FLAG_INITIALIZED));
                 curr += (size_t) i << QUANTUM_BITS;
-                if ((data->flags & MR_WRITE) && !file_shared)
-                    pa_pq_modify_flags_all(pq + at, i, PAQ_FLAG_MODIFIED, 0, 0,
-                                           0);
                 if (!(mmap_flags & PROT_EXEC) && data->icache_check &&
                     any_instrs) {
                     pa_pq_modify_flags_all(pq + at, i, 0, PAQ_FLAG_HAS_INSTRS,
@@ -742,8 +751,8 @@ static int privatize(struct data *data)
     orig_mmap_flags = mm->mmap_flags;
     mm->mmap_flags |= PROT_READ;
     len = (size_t) ((data->off_end - data->off_start) + 1);
-    r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data->off_start,
-                         data->off_end, pq_map, data);
+    r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM | MPW_KEEPS, obp,
+                         data->off_start, data->off_end, pq_map, data);
     mm->mmap_flags = orig_mmap_flags;
     if (r != EOK)
         goto fail2; /* earlier runs of the walk may be mapped */
@@ -776,7 +785,8 @@ static int privatize(struct data *data)
     data->va = start;
     data->off_start = off;
     data->off_end = off + (off64_t) len - 1;
-    r = memobj_pmem_walk(MPW_SYSRAM, anon, off, data->off_end, pq_copy, data);
+    r = memobj_pmem_walk(MPW_SYSRAM | MPW_KEEPS, anon, off, data->off_end,
+                         pq_copy, data);
     if (r != EOK)
         goto fail3;
     /* Switch the map structures to the anonymous memory */
@@ -816,7 +826,8 @@ static int privatize(struct data *data)
         (void) kernel_icache_sync_all(adp);
     data->mm = new;
     data->va = start;
-    r = memobj_pmem_walk(MPW_SYSRAM, anon, off, data->off_end, pq_map, data);
+    r = memobj_pmem_walk(MPW_SYSRAM | MPW_KEEPS, anon, off, data->off_end,
+                         pq_map, data);
 
     /* MAPFIELDS: copy field data from 'mm' to 'new'. The as owner's pid lives
      * on or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
@@ -991,8 +1002,8 @@ int memory_reference(struct mm_map **mmp,
 
     if (!(flags & MR_NOINIT)) {
         data.va = start;
-        r = memobj_pmem_walk(INIT_MPW_FLAGS, obp, data.off_start, data.off_end,
-                             pq_init, &data);
+        r = memobj_pmem_walk(INIT_MPW_FLAGS | MPW_KEEPS, obp, data.off_start,
+                             data.off_end, pq_init, &data);
         if (r != EOK)
             return r;
         if (end > valid_end) {
@@ -1065,7 +1076,7 @@ int memory_reference(struct mm_map **mmp,
     }
 
     data.va = start;
-    r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data.off_start,
+    r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM | MPW_KEEPS, obp, data.off_start,
                          data.off_end, pq_map, &data);
     if (copied && r != EOK) {
         /* privatize mapped the copy over all of the range, and the object it

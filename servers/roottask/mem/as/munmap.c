@@ -33,14 +33,19 @@ static int clean_pmem(path_object_t *obp,
     paddr_t sync_off;
     struct mm_map *mm;
     uintptr_t vaddr;
+    struct pa_pq_win w;
 
     mm = data->mm;
     paddr = pa_quantum_to_paddr(pq);
-    if (pa_pq_blk(pq) == PAQ_BLK_FAKE) {
+    pa_pq_win_init_set(
+        &w, pq, num,
+        data->unmap_flags & MM_UNMAP_INIT_REQUIRED ? PAQ_FLAG_INIT_REQUIRED : 0,
+        0);
+    if (pa_pq_win_fake(&w)) {
         /* If we've never granted write permission to any pages in the mapping,
          * we can't possibly have a sync object in the region
          */
-        if (pa_pq_flags(pq) & PAQ_FLAG_MODIFIED) {
+        if (pa_pq_win_flags(&w, 0) & PAQ_FLAG_MODIFIED) {
             /* We only have a single pa_quantum_fake to cover the whole of the
              * run, so we need to adjust the paddr with the offset from the
              * start.
@@ -60,11 +65,9 @@ static int clean_pmem(path_object_t *obp,
         }
         data->flags |= PAQ_FLAG_INITIALIZED | PAQ_FLAG_INUSE;
     } else {
-        struct pa_pq_win w;
         size_t at;
 
         vaddr = mm->start + (uintptr_t) (off - mm->offset);
-        pa_pq_win_init(&w, pq, num);
         for (at = 0; at < num; at++) {
             unsigned pq_flags = pa_pq_win_flags(&w, at);
 
@@ -81,8 +84,6 @@ static int clean_pmem(path_object_t *obp,
             vaddr += QUANTUM_SIZE;
             paddr += QUANTUM_SIZE;
         }
-        if (data->unmap_flags & MM_UNMAP_INIT_REQUIRED)
-            pa_pq_modify_flags_all(pq, num, PAQ_FLAG_INIT_REQUIRED, 0, 0, 0);
     }
     return EOK;
 }
@@ -195,8 +196,8 @@ int ms_unmap(pid_t pid,
 
             data.mm = mm;
             data.flags = 0;
-            (void) memobj_pmem_walk_mm(MPW_PHYS | MPW_SYSRAM, mm, clean_pmem,
-                                       &data);
+            (void) memobj_pmem_walk_mm(MPW_PHYS | MPW_SYSRAM | MPW_KEEPS, mm,
+                                       clean_pmem, &data);
 
             if (mm_flags_tracked(mm->mmap_flags) &&
                 obp->hdr.type == OBJECT_MEM_FD) {

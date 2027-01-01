@@ -6191,6 +6191,10 @@ The rows below are the segments gated so far:
   made `libc.so` smaller. That is the size of the image and not more work on
   the path: 4 KiB of unused data in the larger `libc.so` raises them by the
   same, and 4 KiB of unused constants in the smaller one takes it back.
+  They fell to 61250 and 63540, and `pte-map-256k` and `pte-unmap-256k` from
+  90712 to 84180 and from 38893 to 35637, when roottask came to ask the kernel
+  for what it needs of a run of pages in fewer calls: 36 private calls for the
+  4 KiB pair where there were 48.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6840,9 +6844,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 90712
-p99-count: 90712
-budget-count: 90712
+max-count: 84180
+p99-count: 84180
+budget-count: 84180
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6859,9 +6863,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 38893
-p99-count: 38893
-budget-count: 38893
+max-count: 35637
+p99-count: 35637
+budget-count: 35637
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6897,9 +6901,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 69397
-p99-count: 69397
-budget-count: 69397
+max-count: 61250
+p99-count: 61250
+budget-count: 61250
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6916,9 +6920,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 71687
-p99-count: 71687
-budget-count: 71687
+max-count: 63540
+p99-count: 63540
+budget-count: 63540
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -8054,10 +8058,15 @@ the array than it had:
   each of up to 256 quanta whose flags match a test, one read-modify-write of
   the flags, with the count changed in the result). A map or an unmap reads a
   window of flags once, decides from it as the single reads did, and marks each
-  stretch of pages it passes with one call.
+  stretch of pages it passes with one call. A modify may also give the flags
+  from before the change, for up to 128 quanta
+  (`PA_PQ_RANGE_BOTH_MAX`), so a walk that marks every page it reads makes one
+  call for both.
 - `PA_PQ_GET_NODE`, which gives flags, `blk`, `run`, `qpos` and `next` of one
   quantum in one call. A walk of an object's chain (insert, walk, delete)
-  asked for three to six of them for each node.
+  asked for three to six of them for each node. `PA_PQ_SET_INUSE_QPOS` gives
+  them too, as they were, and links the last run of a chain to the one after
+  it: an insert makes one call for each new run.
 - The one-quantum ops are unchanged, and roottask goes back to them when a
   range is refused, which is what a fake quantum (one in roottask's own heap)
   gets.
@@ -8073,8 +8082,9 @@ instructions (trap entry and exit, dispatch) and at most about 18 for each
 further quantum, measured with `rdinstret` around the call on one hart of
 QEMU 8.2.2, whose count is about twice QEMU 11's: 1572 for one quantum of a
 modify, 6162 for a modify of 256, the cap, and 5776 for a read of 256. The
-built loop is about 10 instructions a quantum. With interrupts off that is
-at most about 6200 instructions for either op. It is an instruction count on an emulator, not a time on
+built loop is about 10 instructions a quantum. A modify that also gives the
+flags is 6490 for 128, its cap. With interrupts off that is
+at most about 6500 instructions for either op. It is an instruction count on an emulator, not a time on
 hardware, so no claim is made against the 100 us budget; a longer run is
 several calls.
 
