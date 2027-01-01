@@ -935,10 +935,80 @@ static int jc_session_child(const char *owned)
     return 0;
 }
 
+/* Children of test_jobctl_staged_stop. A SIGUSR1 handler, run on the system
+ * thread, sends this process a default SIGTSTP: "staged-exit" blocks it and
+ * SIGVTALRM (a higher number) in the handler's mask and sends both, so that
+ * the drain after the handler takes the stop first and then reaches SIGVTALRM,
+ * whose handler ends the system thread; "staged-exec" leaves SIGTSTP unblocked
+ * and execs as "staged-execd" from the handler, after the stop was taken out
+ * of pending. Either way the process must stop. "staged-cont" blocks SIGTSTP,
+ * sends it and then SIGCONT, which discards it: the process must not stop.
+ */
+static int jc_staged_exec, jc_staged_cont; /* the mode, parsed by jc_staged */
+static sem_t *jc_staged_done = SEM_FAILED;   /* "staged-cont": handler done */
+
+static void jc_staged_usr1(int sig)
+{
+    char *argv[] = {"syscall_testing", "--kill-jc", "staged-execd", NULL};
+
+    (void) sig;
+    (void) kill(getpid(), SIGTSTP);
+    if (jc_staged_exec) {
+        (void) execv("/bin/syscall_testing", argv);
+        _exit(110);
+    }
+    (void) kill(getpid(), jc_staged_cont ? SIGCONT : SIGVTALRM);
+    if (jc_staged_cont && jc_staged_done != SEM_FAILED)
+        (void) sem_post(jc_staged_done);
+}
+
+static void jc_staged_vtalrm(int sig)
+{
+    (void) sig;
+    pthread_exit(NULL);
+}
+
+static int jc_staged(const char *mode)
+{
+    struct sigaction sa;
+    sem_t *ready = kill_sem("jcready", JC_IDX, 0);
+
+    if (ready == SEM_FAILED)
+        return 100;
+    jc_staged_exec = !strcmp(mode, "staged-exec");
+    jc_staged_cont = !strcmp(mode, "staged-cont");
+    if (jc_staged_cont &&
+        (jc_staged_done = kill_sem("jcgo", JC_IDX, 0)) == SEM_FAILED)
+        return 104;
+    if (strcmp(mode, "staged-execd") != 0) {
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = jc_staged_vtalrm;
+        if (sigaction(SIGVTALRM, &sa, NULL) != 0)
+            return 101;
+        sa.sa_handler = jc_staged_usr1;
+        if (!jc_staged_exec) {
+            sigaddset(&sa.sa_mask, SIGTSTP);
+            sigaddset(&sa.sa_mask, SIGVTALRM);
+        }
+        if (sigaction(SIGUSR1, &sa, NULL) != 0)
+            return 102;
+    }
+    (void) sem_post(ready);
+
+    /* Killed by the parent, stopped or not; the cap keeps a lost kill from
+     * leaving it behind.
+     */
+    for (int i = 0; i < JC_SPIN_LOOPS; i++)
+        sleep_ms(5);
+    return 103;
+}
+
 static int jc_child(int argc, char **argv)
 {
     const char *mode = argv[2];
 
+    if (!strncmp(mode, "staged", 6))
+        return jc_staged(mode);
     if (!strncmp(mode, "spin", 4))
         return jc_spin(mode);
     if (!strcmp(mode, "orphan-parent"))
@@ -964,6 +1034,42 @@ static void jc_sems_drop(void)
 
     for (size_t t = 0; t < sizeof tags / sizeof tags[0]; t++)
         kill_sem_drop(tags[t], JC_IDX);
+}
+
+/* A default stop the system thread takes out of pending is carried out, even
+ * when a handler that runs after it ends the system thread or execs, and one a
+ * later SIGCONT discards is not (see jc_staged). The child has a group of its
+ * own, kept from being orphaned.
+ */
+static void test_jobctl_staged_stop(const char *mode, int stops,
+                                    const char *name)
+{
+    int st = 0;
+    pid_t pid;
+
+    jc_sems_create();
+    pid = jc_spawn(mode, 1);
+    if (pid < 0 || !kill_wait_sem("jcready", JC_IDX, JC_WAIT_MS)) {
+        test_fail(name, "child did not start");
+        goto out;
+    }
+    check(kill(pid, SIGUSR1) == 0, "jobctl staged stop SIGUSR1",
+          "kill must succeed");
+    if (stops)
+        check(jc_wait(pid, &st, WUNTRACED, JC_WAIT_MS) == pid &&
+                  WIFSTOPPED(st) && WSTOPSIG(st) == SIGTSTP,
+              name, "the stop must take effect");
+    else
+        /* Once the handler that sent both has returned (jcgo). */
+        check(kill_wait_sem("jcgo", JC_IDX, JC_WAIT_MS) &&
+                  jc_wait(pid, &st, WUNTRACED | WCONTINUED, 300) == 0,
+              name, "a stop the later SIGCONT discarded must not take effect");
+out:
+    if (pid > 0) {
+        (void) kill(pid, SIGKILL);
+        (void) jc_wait(pid, &st, 0, JC_WAIT_MS);
+    }
+    jc_sems_drop();
 }
 
 /* Stop and continue a process that has no terminal: waitpid reports both once,
@@ -1369,6 +1475,12 @@ static void test_jobctl_authority(void)
 void test_jobctl_stop_continue(void)
 {
     test_jobctl_stop("spin", "jobctl SIGTSTP stops, waitpid(WUNTRACED)", SIGTSTP);
+    test_jobctl_staged_stop("staged-exit", 1,
+                            "jobctl staged stop survives an exiting handler");
+    test_jobctl_staged_stop("staged-exec", 1,
+                            "jobctl stop raised in a handler survives exec");
+    test_jobctl_staged_stop("staged-cont", 0,
+                            "jobctl SIGCONT discards a stop held by a handler");
     test_jobctl_stop("spinhard", "jobctl SIGSTOP stops a blocked process",
                      SIGTSTP);
 }

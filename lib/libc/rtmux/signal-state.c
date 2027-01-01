@@ -730,19 +730,37 @@ static void drain(void);
  * receive, and what was held is delivered.
  */
 
+/* A SIGCONT discards the stops generated before it and not yet carried out
+ * (POSIX 2.4.1): the one staged and the pending ones. Caller holds state.lock.
+ */
+static void discard_stops_locked(void)
+{
+    state.stop_req = 0;
+    sigset_clr(&state.pending, SIGTSTP);
+    sigset_clr(&state.pending, SIGTTIN);
+    sigset_clr(&state.pending, SIGTTOU);
+}
+
 /* Carry out a default stop drain() left in stop_req. System thread, with the
- * lock held, which the stop keeps until SIGCONT.
+ * lock held, which the stop keeps until SIGCONT. A stop roottask refuses (an
+ * orphaned group) lets drain() go on with what it left pending behind the stop,
+ * which may stage another. While an exec is being asked for the stop is left
+ * staged: the exec carries it (__libc_signal_exec_begin), or, if it fails, it
+ * is taken then.
  *
  * Returns whether it stopped.
  */
 static int take_stop_req_locked(void)
 {
-    int sig = state.stop_req;
+    int sig;
 
-    if (!sig)
-        return 0;
-    state.stop_req = 0;
-    return jobctl_stop_locked(sig);
+    while (!state.exec_hold && (sig = state.stop_req) != 0) {
+        state.stop_req = 0;
+        if (jobctl_stop_locked(sig))
+            return 1;
+        drain();
+    }
+    return 0;
 }
 
 /* The system thread calls this before every receive on the system channel. */
@@ -794,6 +812,16 @@ void __libc_signal_recv_gone(void)
     state.sys_tid = 0;
     state.sys_idle = 0;
     state.sys_gone = 1;
+
+    /* A stop staged by a handler that ended this thread (pthread_exit) is not
+     * taken: it goes back to pending, as an exec sends it, and so does what
+     * drain_sync left pending behind it, delivered here.
+     */
+    if (state.stop_req) {
+        sigset_set(&state.pending, state.stop_req);
+        state.stop_req = 0;
+        state.sys_wanted = 1;
+    }
 
     /* From here a thread on its way out defers nothing (drain_sync); what one
      * left for this thread before, it runs on its way.
@@ -878,7 +906,15 @@ void __libc_signal_exec_begin(sigset_t *ignored,
         if (state.handlers[signo].sa_handler == SIG_IGN)
             sigset_set(ignored, signo);
     }
+
+    /* A stop drain() staged and the system thread has not taken yet is the new
+     * image's to carry out. It stays staged, not taken while the exec is held
+     * (take_stop_req_locked), so the old image does not stop as well, and a
+     * failed exec still has it taken ahead of what else is pending.
+     */
     *pending = state.pending;
+    if (state.stop_req)
+        sigset_set(pending, state.stop_req);
     pthread_mutex_unlock(&state.lock);
 }
 
@@ -1175,13 +1211,17 @@ static int deliver_one_as(int signo, int own)
             return 0;
         if (default_is_stop(signo)) {
             /* No handler ran. Only the system thread stops the process: it does
-             * so once drain() is done (stop_req); any other thread hands the
-             * signal over to it.
+             * so once drain() is done (stop_req), and drain() runs no handler
+             * after it; any other thread hands the signal over to it. Staged
+             * inside a handler, the stop is taken once the handler returns, or
+             * carried by an exec it makes (__libc_signal_exec_begin).
              */
             if (getpid() == ROOTTASK_PID)
                 return 0;
             if (pthread_self() == state.sys_tid || state.carrying) {
-                state.stop_req = signo;
+                /* The first stop staged is the one carried out. */
+                if (!state.stop_req)
+                    state.stop_req = signo;
             } else {
                 pthread_mutex_unlock(&state.lock);
                 (void) post_via_roottask(signo);
@@ -1275,6 +1315,11 @@ static void drain_sync(int sync, int own)
     int leaver;
     int left = 0;
 
+    /* Even behind a stop the system thread staged: raise() returns once its
+     * handler ran. The stop is taken when the handler that staged it returns
+     * (the first one staged is kept), or goes back to pending if that handler
+     * ends the thread (__libc_signal_recv_gone).
+     */
     if (sync && !state.exec_hold && sigset_test(&state.pending, sync)) {
         sigset_t m = state.mask;
 
@@ -1300,6 +1345,16 @@ static void drain_sync(int sync, int own)
                 continue;
             if (sigset_test(&state.mask, signo))
                 continue;
+
+            /* The system thread staged a stop: it takes it once this returns,
+             * and what is still pending is delivered after SIGCONT. A handler
+             * run first could end the thread, losing the stop. Another thread
+             * goes on: the system thread takes the stop when it has the lock.
+             */
+            if (state.stop_req && pthread_self() == state.sys_tid) {
+                progress = 0;
+                break;
+            }
 
             /* A thread on its way out runs no handler (thread_exit_mark); a
              * default action, which runs none, it carries out.
@@ -1371,9 +1426,7 @@ void __libc_signal_notification_recv(int signo, pid_t sender)
     /* A stop signal discards a pending SIGCONT and the reverse (POSIX 2.4.3).
      */
     if (signo == SIGCONT) {
-        sigset_clr(&state.pending, SIGTSTP);
-        sigset_clr(&state.pending, SIGTTIN);
-        sigset_clr(&state.pending, SIGTTOU);
+        discard_stops_locked();
     } else if (default_is_stop(signo)) {
         sigset_clr(&state.pending, SIGCONT);
     }
@@ -1462,8 +1515,18 @@ static int signal_raise(int signo, int own)
     /* These act on the whole process whatever the mask says, so the system
      * thread takes them like any other process's.
      */
-    if ((signo == SIGSTOP || signo == SIGCONT) && getpid() != ROOTTASK_PID)
+    if ((signo == SIGSTOP || signo == SIGCONT) && getpid() != ROOTTASK_PID) {
+        /* A SIGCONT generated now discards a stop already generated and not yet
+         * carried out (POSIX 2.4.1), the one staged among them: taken first, it
+         * would stop the process after this continue.
+         */
+        if (signo == SIGCONT) {
+            pthread_mutex_lock(&state.lock);
+            discard_stops_locked();
+            pthread_mutex_unlock(&state.lock);
+        }
         return post_via_roottask(signo);
+    }
 
     pthread_mutex_lock(&state.lock);
     if (state.exec_hold) {
