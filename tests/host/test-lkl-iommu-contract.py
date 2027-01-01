@@ -61,7 +61,6 @@ fake DMA allocator, so "ring[0] == 0" is not a discriminating check.
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
