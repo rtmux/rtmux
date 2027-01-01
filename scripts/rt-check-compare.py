@@ -14,10 +14,14 @@ LINE_RE = re.compile(
     r"max_ns=(\d+) p99_ns=(\d+)"
 )
 
+# qemu-regress.sh --keep-logs gives this name to the log of a run that the host
+# was too loaded to judge and that it repeated. A glob for the runs matches it.
+INVALID_RUN_RE = re.compile(r"-invalid\d+\.log$")
+
 
 def read_logs(pattern):
     rows = defaultdict(list)
-    paths = sorted(glob.glob(pattern))
+    paths = sorted(p for p in glob.glob(pattern) if not INVALID_RUN_RE.search(p))
     if not paths:
         raise SystemExit(f"{pattern}: no logs matched")
     for path in paths:
