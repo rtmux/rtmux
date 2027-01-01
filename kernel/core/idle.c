@@ -81,6 +81,14 @@ static int idle_unlink_ready(kdispatch_t *dpp, thread_t *thp, unsigned cpu)
     return 1;
 }
 
+/* The priority a walk of dpp starts at, or -1 when it is empty, for which
+ * DISPATCH_HIGHEST_PRI() has no answer. Caller holds the dpp lock.
+ */
+static inline int idle_walk_start(const kdispatch_t *dpp)
+{
+    return DISPATCH_ANY(dpp) ? (int) DISPATCH_HIGHEST_PRI(dpp) : -1;
+}
+
 /* Find a READY thread for cpu, or NULL; called from cpu_idle().
  *
  * Each dpp lock guards its bitmap/lists and thp->state. The picked thread is
@@ -113,7 +121,7 @@ thread_t *idle_pick_thread(unsigned cpu)
      */
     sie = kspinlock_lock_irqsave(&LOCAL_DPP->lock);
     dpp = pcpu_array[cpu].pc_dispatch;
-    for (int pri = NUM_PRI - 1; pri >= 0; pri--) {
+    for (int pri = idle_walk_start(dpp); pri >= 0; pri--) {
         if (!DISPATCH_ISSET(dpp, pri))
             continue;
         for (thp = DISPATCH_THP(dpp, pri); thp;
@@ -150,7 +158,7 @@ thread_t *idle_pick_thread(unsigned cpu)
          */
         uint32_t harts = 0;
         bool settled = true;
-        for (int pri = NUM_PRI - 1; pri >= 0; pri--) {
+        for (int pri = idle_walk_start(dpp); pri >= 0; pri--) {
             if (!DISPATCH_ISSET(dpp, pri))
                 continue;
             for (thp = DISPATCH_THP(dpp, pri); thp;

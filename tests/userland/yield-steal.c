@@ -16,6 +16,10 @@
  * A third case has no yields: hart 0 spins in SCHED_FIFO one priority below the
  * peer. The hart that displaced the peer must tell hart 0 to take it.
  *
+ * Two more cases have hart 0 idle and a thread it may run queued below one it
+ * may not, on hart 1's queue and on its own: it must pass over the first and run
+ * the second.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -27,6 +31,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/rtmux-core.h>
+#include <sys/states.h>
 #include <unistd.h>
 
 #include "test.h"
@@ -206,6 +212,228 @@ static bool yield_steal_case(int policy, int harts, int prio, bool lower, bool l
     return true;
 }
 
+/* A send to a receiver that may not run on the sender's hart leaves the receiver
+ * on the queue of that hart, which is how each case gets its queue. The channel
+ * lends no priority, so the receiver keeps its own.
+ *
+ * Steal: the sender on hart 1 readies two threads pinned there, then sends to a
+ * server pinned to hart 0, below both. One of the two runs and spins; the other
+ * stays queued above the server.
+ *
+ * Local: the sender on hart 0 sends to a server pinned to hart 1, where a
+ * higher-priority thread spins, and hart 0 goes idle. The spinner then wakes a
+ * lower-priority thread pinned to hart 0.
+ */
+struct pass_over {
+    int chid, coid;
+    sem_t go[2];
+    sem_t done; /* posted by the thread under test */
+    atomic_int spinning, sent, stop;
+    atomic_int banned_ran;  /* how many threads hart 0 may not run have run */
+    atomic_int banned_seen; /* banned_ran when the thread under test ran */
+    _Atomic uint64_t start; /* just before the thread under test was readied */
+    _Atomic uint64_t ran;   /* when it ran */
+};
+
+struct pass_arg {
+    struct pass_over *s;
+    int i;
+};
+
+/* Spins for HOLD_MS after the start, or until the thread under test has run. */
+static void pass_hold(struct pass_over *s)
+{
+    while (!atomic_load(&s->stop) &&
+           test_mono_ns() - atomic_load(&s->start) < (uint64_t) HOLD_MS * 1000000)
+        ;
+}
+
+static void pass_ran(struct pass_over *s)
+{
+    atomic_store(&s->ran, test_mono_ns());
+    atomic_store(&s->banned_seen, atomic_load(&s->banned_ran));
+    atomic_store(&s->stop, 1);
+    (void) sem_post(&s->done);
+}
+
+static void pass_serve(struct pass_over *s, int hart, bool tested)
+{
+    char req;
+    int rcvid;
+
+    if (test_pin_mask(1u << hart) != 0)
+        return;
+    rcvid = msg_receive(s->chid, &req, sizeof req, NULL);
+    if (rcvid <= 0)
+        return;
+    if (tested)
+        pass_ran(s);
+    else
+        atomic_fetch_add(&s->banned_ran, 1);
+    (void) msg_reply(rcvid, 0, NULL, 0);
+}
+
+static void *pass_server_0(void *raw)
+{
+    pass_serve(raw, 0, true);
+    return NULL;
+}
+
+static void *pass_server_1(void *raw)
+{
+    pass_serve(raw, 1, false);
+    return NULL;
+}
+
+/* Steal: one of the two threads queued above the server. */
+static void *pass_above(void *raw)
+{
+    struct pass_arg *a = raw;
+
+    if (test_pin_mask(2u) != 0 || sem_wait(&a->s->go[a->i]) != 0)
+        return NULL;
+    atomic_fetch_add(&a->s->banned_ran, 1);
+    pass_hold(a->s);
+    return NULL;
+}
+
+static void *pass_sender_1(void *raw)
+{
+    struct pass_over *s = raw;
+    char req = 0;
+
+    if (test_pin_mask(2u) != 0)
+        return NULL;
+    (void) sem_post(&s->go[0]);
+    (void) sem_post(&s->go[1]);
+    atomic_store(&s->start, test_mono_ns());
+    (void) msg_send(s->coid, &req, sizeof req, NULL, 0);
+    return NULL;
+}
+
+/* Local: the thread under test. */
+static void *pass_below(void *raw)
+{
+    struct pass_over *s = raw;
+
+    if (test_pin_mask(1u) == 0 && sem_wait(&s->go[0]) == 0)
+        pass_ran(s);
+    return NULL;
+}
+
+static void *pass_spinner(void *raw)
+{
+    struct pass_over *s = raw;
+    uint64_t t;
+
+    if (test_pin_mask(2u) != 0)
+        return NULL;
+    atomic_store(&s->spinning, 1);
+    while (!atomic_load(&s->sent) && !atomic_load(&s->stop))
+        ;
+    for (t = test_mono_ns(); test_mono_ns() - t < 20000000;)
+        ; /* hart 0 has sent and gone idle */
+    atomic_store(&s->start, test_mono_ns());
+    (void) sem_post(&s->go[0]);
+    pass_hold(s);
+    return NULL;
+}
+
+static void *pass_sender_0(void *raw)
+{
+    struct pass_over *s = raw;
+    char req = 0;
+
+    if (test_pin_mask(1u) != 0)
+        return NULL;
+    while (!atomic_load(&s->spinning) && !atomic_load(&s->stop))
+        ;
+    atomic_store(&s->sent, 1);
+    (void) msg_send(s->coid, &req, sizeof req, NULL, 0);
+    return NULL;
+}
+
+/* Release every thread of a case that has failed, so that each can be joined. */
+static void pass_let_go(struct pass_over *s)
+{
+    atomic_store(&s->stop, 1);
+    (void) sem_post(&s->go[0]);
+    (void) sem_post(&s->go[1]);
+    if (s->chid != -1)
+        (void) channel_destroy(s->chid);
+    s->chid = -1;
+}
+
+static void pass_over_case(int prio, bool local)
+{
+    const char *name = local ? "an idle hart runs a thread queued below one it may not run"
+                             : "an idle hart steals a thread queued below one it may not run";
+    struct pass_over s = {.coid = -1};
+    struct pass_arg arg[2] = {{&s, 0}, {&s, 1}};
+    pthread_t tid[4];
+    uint64_t gap;
+    char detail[128];
+    struct timespec until;
+    int n = 0, seen;
+    bool ok;
+
+    (void) sem_init(&s.go[0], 0, 0);
+    (void) sem_init(&s.go[1], 0, 0);
+    (void) sem_init(&s.done, 0, 0);
+    ok = test_chan_open(RTMUX_FLG_CHF_FIXED_PRIORITY, &s.chid, &s.coid);
+
+    /* Each waits on its hart before the sender starts. */
+    if (local) {
+        ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio + 1, pass_server_1, &s) &&
+             test_thread_blocked(tid[n++], STATE_RECEIVE);
+        ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio, pass_below, &s) &&
+             test_thread_blocked(tid[n++], STATE_SEM);
+        ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio + 2, pass_spinner, &s) && ++n;
+        ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio + 1, pass_sender_0, &s) && ++n;
+    } else {
+        ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio, pass_server_0, &s) &&
+             test_thread_blocked(tid[n++], STATE_RECEIVE);
+        for (int i = 0; i < 2; i++)
+            ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio + 1, pass_above, &arg[i]) &&
+                 test_thread_blocked(tid[n++], STATE_SEM);
+        ok = ok && !test_start_thread(&tid[n], SCHED_FIFO, prio + 2, pass_sender_1, &s) && ++n;
+    }
+    if (!ok)
+        pass_let_go(&s);
+
+    /* One wait, not a poll, whose wakeups could make hart 0 look again. A thread
+     * left on its queue is raised above the others, to run and be joined, and
+     * one still waiting, as when another could not be pinned, is released.
+     */
+    if (ok && clock_gettime(CLOCK_REALTIME, &until) == 0) {
+        until.tv_sec += 2;
+        if (sem_timedwait(&s.done, &until) != 0) {
+            (void) pthread_setschedprio(tid[local ? 1 : 0], prio + 2);
+            pass_let_go(&s);
+        }
+    }
+    for (int i = 0; i < n; i++)
+        (void) pthread_join(tid[i], NULL);
+    if (s.coid != -1)
+        (void) __connect_detach((uint64_t) s.coid);
+    if (s.chid != -1)
+        (void) channel_destroy(s.chid);
+    (void) sem_destroy(&s.go[0]);
+    (void) sem_destroy(&s.go[1]);
+    (void) sem_destroy(&s.done);
+    if (!ok || !atomic_load(&s.ran)) {
+        test_fail(name, ok ? "the thread did not run" : "fixture: a thread did not start or wait");
+        return;
+    }
+
+    /* Steal: one of the two above may have run, the other was still queued. */
+    gap = atomic_load(&s.ran) - atomic_load(&s.start);
+    seen = atomic_load(&s.banned_seen);
+    snprintf(detail, sizeof detail, "it waited %llu ms, and %d of those above it had run",
+             (unsigned long long) (gap / 1000000), seen);
+    check(gap < (uint64_t) GAP_LIMIT_MS * 1000000 && seen <= (local ? 0 : 1), name, detail);
+}
+
 void test_yield_steal(void)
 {
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
@@ -240,5 +468,7 @@ void test_yield_steal(void)
         ;
     for (int i = 0; !yield_steal_case(SCHED_FIFO, (int) harts, prio, true, i == 2); i++)
         ;
+    pass_over_case(prio, false);
+    pass_over_case(prio, true);
     (void) pthread_setschedparam(pthread_self(), policy, &mine);
 }

@@ -6291,6 +6291,12 @@ Paths with no row of their own:
   leaves the dirty bit to software (Svade), which depends on the emulated hart
   and its firmware settings, not on the kernel; no server in the boot image
   serves a file that can be mapped shared and writable, either.
+- the idle loop's pick (`idle_pick_thread`): 1000 no-ops added to it moved no
+  row, so the thread create and join row does not reach it. A separate
+  measurement does, a create and join by a thread at the default priority under
+  an instruction-counting QEMU plugin: 38442 instructions while the pick tested
+  every priority level from the top, and 31149 once the pick started at the
+  highest ready one.
 - an interrupt to its IST: `interrupt_ist_fire` exists only with
   `CONFIG_DEBUG_INJECT`, which the configuration the gate pins (`config-hash`)
   leaves off, and the probe has no device interrupt it can raise.
