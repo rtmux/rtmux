@@ -11569,18 +11569,28 @@ static void test_spawn_file_actions_chdir(void)
             "spawn addchdir sets child cwd", NULL, shm, {NULL}, EOK},
         &fa);
 
-    /* The intermediate image has no libc path-cache entry for this fd. */
-    int dir = open(shm, O_RDONLY);
-    char number[16];
-    snprintf(number, sizeof number, "%d", dir);
-    char *args[] = {"syscall_testing", "--spawn-inherited-fchdir", number, NULL};
-    int code = -1;
-    int child_rc = dir < 0 ? errno : spawn_wait_code("/bin/syscall_testing", NULL,
+    /* The intermediate image has no libc path-cache entry for this fd, so the
+     * file system itself must name it: shared memory, and the root of romfs and
+     * a directory in it.
+     */
+    char *inherited[] = {shm, "/usr", "/usr/conf"};
+    int child_rc, code;
+    for (size_t i = 0; i < sizeof inherited / sizeof inherited[0]; i++) {
+        int dir = open(inherited[i], O_RDONLY);
+        char number[16], detail[96];
+        snprintf(number, sizeof number, "%d", dir);
+        char *args[] = {"syscall_testing", "--spawn-inherited-fchdir", number,
+                        inherited[i], NULL};
+        code = -1;
+        child_rc = dir < 0 ? errno : spawn_wait_code("/bin/syscall_testing", NULL,
                                                      NULL, args, NULL, NULL, &code);
-    check(child_rc == EOK && code == 0, "spawn fchdir through inherited directory handle",
-          child_rc ? strerror(child_rc) : "grandchild cwd mismatch");
-    if (dir >= 0)
-        close(dir);
+        snprintf(detail, sizeof detail, "%s: %s", inherited[i],
+                 child_rc ? strerror(child_rc) : "grandchild cwd mismatch");
+        check(child_rc == EOK && code == 0,
+              "spawn fchdir through inherited directory handle", detail);
+        if (dir >= 0)
+            close(dir);
+    }
 
     /* /dev/zero supports _IO_OPENFD. Reopen its explicitly named handle,
      * then verify only the new descriptor survives into the image. */
