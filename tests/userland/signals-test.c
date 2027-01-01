@@ -3417,10 +3417,13 @@ static int wait_stop_killed_child(void)
 /* A wait for a child's stops alone, already queued when the child is killed,
  * fails with ECHILD: the child can report no stop again. The exit answered only
  * waits for exits, and left this one waiting for good. Run "syscall_testing
- * mode", a helper that checks one case and exits 0 when it holds, within 10 s.
- * arg: a further argument for the helper, or NULL.
+ * mode", a helper that checks one case and exits 0 when it holds, within ms
+ * (run_kill_helper: 10 s). arg: a further argument for the helper, or NULL.
  */
-static void run_kill_helper(const char *name, const char *mode, const char *arg)
+static void run_kill_helper_ms(const char *name,
+                               const char *mode,
+                               const char *arg,
+                               int ms)
 {
     char *argv[] = {"syscall_testing", (char *) mode, (char *) arg, NULL};
     char why[64];
@@ -3431,13 +3434,18 @@ static void run_kill_helper(const char *name, const char *mode, const char *arg)
         test_fail(name, "fixture: spawn");
         return;
     }
-    if (!test_waitpid_ms(pid, &st, 10000)) {
+    if (!test_waitpid_ms(pid, &st, ms)) {
         (void) test_kill_reap_ms(pid, &st, 5000);
         test_fail(name, "fixture: the helper did not end");
         return;
     }
     snprintf(why, sizeof why, "helper status 0x%x", (unsigned) st);
     check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
+}
+
+static void run_kill_helper(const char *name, const char *mode, const char *arg)
+{
+    run_kill_helper_ms(name, mode, arg, 10000);
 }
 
 static void test_wait_stop_only_killed(void)
@@ -4839,6 +4847,337 @@ static int scope_mask_clear(void)
     return 0;
 }
 
+/* Two handlers at once, A on one thread and B on another, edit SIGUSR2, which
+ * the base blocks: B unblocks it, then A blocks and raises it. A's block is the
+ * later edit, so the signal stays pending while A blocks it, though B's scope
+ * opened after A's. Each handler's end takes away its own edit only. In
+ * order-b B ends first and A's block stays, until A unblocks it. In order-a
+ * A's end lets it through, as B's unblock is then the last edit; B's end, after
+ * A's, puts back the base's block.
+ * order-churn is order-a with enough edits of SIGUSR2 in A, before B's unblock
+ * (ending blocked) and again before A's block (ending unblocked), and in a
+ * handler nested in A that returns before A's raise, that their count is
+ * renumbered each time: B's unblock, after the first, lets a raise through (a
+ * count held at its top would let A's scope, opened first, win); without the
+ * renumbering a 15-bit or 16-bit count would wrap between B's unblock and A's
+ * block and put B's later; and the last renumbering, with the nested edits
+ * gone as it returns, has to keep A's block, in the older scope, after B's
+ * unblock (signal-state.c, mask_seq_renumber).
+ *
+ * order-base: an unblock outside any handler, after B blocked, lets the signal
+ * through at once. order-jump: B opens before A; a handler nested in A
+ * unblocks, B blocks, and the nested one is left by a jump into A that keeps
+ * the mask: B's block still wins over what the jump carried into A, until B
+ * ends. order-cancel: a handler nested in A blocks, B unblocks, and A's thread
+ * is cancelled in the nested one: until A's scope ends too the block is kept,
+ * under B's later unblock while that is in force.
+ *
+ * The process keeps one mask, so what is tested is the order of the edits of
+ * it, not a mask per thread: with one, a signal raised on A's thread would stay
+ * pending after A's end as well, as its thread still blocks it.
+ */
+static _Atomic int ord_a_in, ord_b_in, ord_b_done, ord_a_raised, ord_a_saw;
+static _Atomic int ord_a_release, ord_b_release, ord_hits, ord_jumped;
+static _Atomic int ord_probed;
+static _Atomic int ord_in_cleanup, ord_checked;
+static int ord_mode;             /* ORD_* */
+static uint64_t ord_deadline_ns; /* ord_wait */
+#define ORD_WATCHDOG_MS 30000
+static sigjmp_buf ord_jmp;
+
+enum { ORD_B, ORD_A, ORD_CHURN, ORD_BASE, ORD_JUMP, ORD_CANCEL };
+
+/* Until flag is set, in a handler: the helper's watchdog bounds the fixture. */
+static void ord_await(_Atomic int *flag)
+{
+    while (!*flag)
+        sleep_ms(1);
+}
+
+static void ord_count_handler(int signo)
+{
+    (void) signo;
+    ord_hits++;
+}
+
+static void ord_mask(int how, int signo)
+{
+    sigset_t s;
+
+    sigemptyset(&s);
+    sigaddset(&s, signo);
+    (void) sigprocmask(how, &s, NULL);
+}
+
+/* order-churn: pairs edits of SIGUSR2 in A, each a block and an unblock, the
+ * last of them how (each signal has a count of its own); 17000 pass the place
+ * the count is renumbered at.
+ */
+static void ord_churn(int pairs, int how)
+{
+    if (ord_mode != ORD_CHURN)
+        return;
+    for (int i = 0; i < pairs; i++) {
+        ord_mask(how == SIG_BLOCK ? SIG_UNBLOCK : SIG_BLOCK, SIGUSR2);
+        ord_mask(how, SIGUSR2);
+    }
+}
+
+static void ord_a_cleanup(void *arg)
+{
+    (void) arg;
+    ord_in_cleanup = 1;
+    ord_await(&ord_checked);
+}
+
+/* Nested in A: cancelled in its run (order-cancel), left by a jump into A
+ * (order-jump), or returning after the third churn (order-churn), whose edits
+ * end with it, before A raises SIGUSR2.
+ */
+static void ord_inner_handler(int signo)
+{
+    (void) signo;
+    if (ord_mode == ORD_CHURN) {
+        ord_churn(17000, SIG_BLOCK); /* its edits end with it */
+        return;
+    }
+    if (ord_mode == ORD_JUMP) {
+        ord_mask(SIG_UNBLOCK, SIGUSR2);
+        ord_a_in = 1;
+        ord_await(&ord_b_done);
+        siglongjmp(ord_jmp, 1);
+    }
+    ord_mask(SIG_BLOCK, SIGUSR2);
+    ord_a_in = 1;
+    for (;;)
+        (void) sleep(10); /* a cancellation point */
+}
+
+static void ord_a_handler(int signo)
+{
+    (void) signo;
+    if (ord_mode == ORD_CANCEL) {
+        pthread_cleanup_push(ord_a_cleanup, NULL);
+        (void) raise(SIGVTALRM);
+        pthread_cleanup_pop(0);
+        return;
+    }
+    if (ord_mode == ORD_JUMP) {
+        if (sigsetjmp(ord_jmp, 0) == 0)
+            (void) raise(SIGVTALRM);
+        ord_jumped = 1;
+        ord_await(&ord_a_release);
+        return;
+    }
+    ord_churn(32500, SIG_BLOCK);
+    ord_a_in = 1;
+    ord_await(&ord_b_done);
+    if (ord_mode == ORD_CHURN)
+        ord_await(&ord_probed);
+    ord_churn(17000, SIG_UNBLOCK);
+    ord_mask(SIG_BLOCK, SIGUSR2);
+    if (ord_mode == ORD_CHURN)
+        (void) raise(SIGVTALRM);
+    (void) raise(SIGUSR2);
+    ord_a_saw = ord_hits;
+    ord_a_raised = 1;
+    ord_await(&ord_a_release);
+    if (ord_mode == ORD_B) {
+        ord_a_saw = ord_hits; /* B has ended: still pending */
+        ord_mask(SIG_UNBLOCK, SIGUSR2);
+    }
+}
+
+static void ord_b_handler(int signo)
+{
+    (void) signo;
+    ord_b_in = 1;
+    if (ord_mode != ORD_BASE)
+        ord_await(&ord_a_in);
+    ord_mask(
+        ord_mode == ORD_BASE || ord_mode == ORD_JUMP ? SIG_BLOCK : SIG_UNBLOCK,
+        SIGUSR2);
+    ord_b_done = 1;
+    ord_await(&ord_b_release);
+}
+
+static void *ord_raise_thread(void *arg)
+{
+    (void) raise((int) (intptr_t) arg);
+    return NULL;
+}
+
+/* Until flag is want, in the main thread, by one deadline for the whole mode,
+ * set as it starts: well inside the helper's watchdog (ORD_WATCHDOG_MS).
+ */
+static int ord_wait(_Atomic int *flag, int want)
+{
+    while (*flag < want && test_mono_ns() < ord_deadline_ns)
+        sleep_ms(1);
+    return *flag >= want;
+}
+
+/* Start a thread that raises signo, and wait for flag: 1 once both are done. */
+static int ord_start(pthread_t *t, int signo, _Atomic int *flag)
+{
+    return pthread_create(t, NULL, ord_raise_thread,
+                          (void *) (intptr_t) signo) == 0 &&
+           ord_wait(flag, 1);
+}
+
+/* Whether SIGUSR2 raised now runs at once (1) or stays pending (0). */
+static int ord_raise_runs(void)
+{
+    int before = ord_hits;
+
+    (void) raise(SIGUSR2);
+    return ord_hits != before;
+}
+
+static int mask_order_child(const char *mode)
+{
+    static const char *const names[] = {
+        [ORD_B] = "order-b",         [ORD_A] = "order-a",
+        [ORD_CHURN] = "order-churn", [ORD_BASE] = "order-base",
+        [ORD_JUMP] = "order-jump",   [ORD_CANCEL] = "order-cancel",
+    };
+    struct sigaction sa;
+    pthread_t ta, tb;
+
+    ord_mode = -1;
+    for (int i = 0; i < (int) (sizeof names / sizeof names[0]); i++)
+        if (!strcmp(mode, names[i]))
+            ord_mode = i;
+    if (ord_mode < 0)
+        return 1;
+    ord_deadline_ns = test_mono_ns() + (ORD_WATCHDOG_MS - 5000) * 1000000ULL;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = ord_count_handler;
+    sa.sa_flags = SA_NODEFER; /* no block of its own, wherever it runs */
+    if (sigaction(SIGUSR2, &sa, NULL) != 0)
+        return 2;
+    sa.sa_flags = 0;
+    sa.sa_handler = ord_a_handler;
+    if (sigaction(SIGUSR1, &sa, NULL) != 0)
+        return 2;
+    sa.sa_handler = ord_inner_handler;
+    if (sigaction(SIGVTALRM, &sa, NULL) != 0)
+        return 2;
+    sa.sa_handler = ord_b_handler;
+    if (sigaction(SIGALRM, &sa, NULL) != 0)
+        return 2;
+    if (ord_mode != ORD_BASE && ord_mode != ORD_CANCEL)
+        ord_mask(SIG_BLOCK, SIGUSR2);
+
+    if (ord_mode == ORD_BASE) {
+        if (!ord_start(&tb, SIGALRM, &ord_b_done))
+            return 3;
+        if (ord_raise_runs())
+            return 4; /* B's block not in force */
+        ord_mask(SIG_UNBLOCK, SIGUSR2);
+        if (ord_hits != 1)
+            return 5; /* the later unblock waited for B's end */
+        if (!ord_raise_runs())
+            return 6;
+        ord_b_release = 1;
+        (void) pthread_join(tb, NULL);
+        if (!ord_raise_runs())
+            return 7;
+        return scope_mask_clear();
+    }
+
+    if (ord_mode == ORD_JUMP) {
+        if (!ord_start(&tb, SIGALRM, &ord_b_in) ||
+            !ord_start(&ta, SIGUSR1, &ord_jumped))
+            return 3;
+        if (ord_raise_runs())
+            return 4; /* what the jump carried won over B's later block */
+        ord_b_release = 1;
+        (void) pthread_join(tb, NULL);
+        if (ord_hits != 1)
+            return 5; /* the nested unblock was not carried into A */
+        ord_a_release = 1;
+        (void) pthread_join(ta, NULL);
+        if (ord_raise_runs())
+            return 6; /* the base's block not back after A's end */
+        ord_mask(SIG_UNBLOCK, SIGUSR2);
+        if (ord_hits != 2)
+            return 7;
+        return scope_mask_clear();
+    }
+
+    if (!ord_start(&ta, SIGUSR1, &ord_a_in) ||
+        !ord_start(&tb, SIGALRM, &ord_b_done))
+        return 3;
+
+    /* B's unblock came after A's churned block, in B's later scope: it lets
+     * the signal through, as a count held at its top would not (A's scope,
+     * opened first, would win the tie).
+     */
+    if (ord_mode == ORD_CHURN) {
+        if (!ord_raise_runs())
+            return 9;
+        ord_hits = 0;
+        ord_probed = 1;
+    }
+
+    if (ord_mode == ORD_CANCEL) {
+        if (pthread_cancel(ta) != 0)
+            return 4;
+        if (!ord_wait(&ord_in_cleanup, 1))
+            return 3;
+        if (!ord_raise_runs())
+            return 5; /* B's later unblock lost to the kept block */
+        ord_b_release = 1;
+        (void) pthread_join(tb, NULL);
+        if (ord_raise_runs())
+            return 6; /* the nested handler's block not kept */
+        ord_checked = 1;
+        (void) pthread_join(ta, NULL);
+
+        /* Taken here if the system thread was not woken for it: what is
+         * tested is the mask once A's scope ended, not that wake.
+         */
+        (void) sigprocmask(SIG_BLOCK, NULL, NULL);
+        if (!ord_wait(&ord_hits, 2))
+            return 7; /* not let through once A's scope ended */
+        return scope_mask_clear();
+    }
+
+    if (!ord_wait(&ord_a_raised, 1))
+        return 3;
+    if (ord_a_saw != 0)
+        return 4; /* A's later block did not hold it back */
+    if (ord_mode == ORD_B) {
+        ord_b_release = 1;
+        (void) pthread_join(tb, NULL);
+        if (ord_hits != 0)
+            return 5; /* A's block was lost with B's end */
+        ord_a_release = 1;
+        (void) pthread_join(ta, NULL);
+        if (ord_a_saw != 0 || ord_hits != 1)
+            return 6;
+        if (ord_raise_runs())
+            return 7; /* the base's block not back after A's end */
+    } else {
+        ord_a_release = 1;
+        (void) pthread_join(ta, NULL);
+        if (ord_hits != 1)
+            return 5; /* B's unblock was lost with A's end */
+        if (!ord_raise_runs())
+            return 6;
+        ord_b_release = 1;
+        (void) pthread_join(tb, NULL);
+        if (ord_raise_runs())
+            return 7; /* the base's block not back after B's end */
+    }
+    ord_mask(SIG_UNBLOCK, SIGUSR2);
+    if (ord_hits != (ord_mode == ORD_B ? 2 : 3))
+        return 8;
+    return scope_mask_clear();
+}
+
 static int mask_scope_child(const char *mode)
 {
     struct sigaction sa;
@@ -4847,6 +5186,8 @@ static int mask_scope_child(const char *mode)
     memset(&sa, 0, sizeof sa);
     sigemptyset(&sa.sa_mask);
     scope_main = pthread_self();
+    if (!strncmp(mode, "order-", 6))
+        return mask_order_child(mode);
     if (!strcmp(mode, "pselect")) {
         sigset_t pm;
         fd_set rd;
@@ -5043,10 +5384,23 @@ static void test_signal_mask_scopes(void)
         {"pselect-exit",
          "sigmask: a thread ended in a pselect's setup leaves no wait"},
         {"abort", "sigmask: another thread's pselect mask spares abort"},
+        {"order-b",
+         "sigmask: a later block in an older handler holds back its signal"},
+        {"order-a",
+         "sigmask: ending the later block shows the earlier unblock"},
+        {"order-churn",
+         "sigmask: the edit order outlives the renumbering of its count"},
+        {"order-base", "sigmask: a later unblock outside handlers wins"},
+        {"order-jump",
+         "sigmask: what a jump keeps does not win over a later block"},
+        {"order-cancel",
+         "sigmask: a cancel keeps a nested block under a later unblock"},
     };
 
     for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++)
-        run_kill_helper(modes[i][1], "--kill-mask-scope", modes[i][0]);
+        run_kill_helper_ms(
+            modes[i][1], "--kill-mask-scope", modes[i][0],
+            strncmp(modes[i][0], "order-", 6) ? 10000 : ORD_WATCHDOG_MS);
 }
 
 void test_signals(void)

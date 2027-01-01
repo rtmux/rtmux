@@ -44,6 +44,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <unistd.h>
+#include <stddef.h>
 #include <string.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -102,13 +103,15 @@ static inline int sigset_empty(const sigset_t *s)
 static struct {
     struct sigaction handlers[LIBC_NSIG + 1]; /* index 1..LIBC_NSIG */
 
-    /* The signal mask. `base` is what sigprocmask sets outside a handler;
-     * `scopes` the pselect waits and handler runs open now, oldest first, each
-     * with its own part (libc_mask_scope_t); `mask` the mask in force, worked
-     * out from them (mask_compute) whenever one changes. All guarded by lock.
+    /* The signal mask. `scopes` the pselect waits, handler runs and jumps'
+     * holds open now, oldest first, each with its own edits (libc_mask_scope_t;
+     * a hold's count for no mask, and what it holds is added over the rest
+     * while its jump walks); `mask` the mask in force, kept as they change:
+     * worked out again from them and mask_base (mask_compute), or, as a scope
+     * whose edits are each the latest opens with no jump's hold open, set from
+     * it (scope_open). All guarded by lock.
      */
     sigset_t mask;
-    sigset_t base;
     libc_mask_scope_t *scopes;
     sigset_t pending;
 
@@ -179,6 +182,30 @@ static struct {
     .sys_coid = -1,
 };
 
+/* What sigprocmask asks outside a handler, and each signal's last edit's place
+ * in the order of that signal's edits (mask_seq_next). Apart from the table, so
+ * that they take no initialized data. Guarded by state.lock.
+ */
+static libc_mask_edits_t mask_base;
+static uint16_t mask_last_seq[LIBC_NSIG];
+
+/* A jump's hold (__libc_signal_jump): its scope's edits are the last of each
+ * signal by the scopes the jump leaves, closed what those of them closed in its
+ * walk blocked, which a cancel of the walk hands on, and held what it blocks
+ * after every scope while the walk runs.
+ */
+struct jump_hold {
+    libc_mask_scope_t scope;
+    libc_mask_edits_t closed;
+    sigset_t held;
+};
+
+static struct jump_hold *jump_hold_of(const libc_mask_scope_t *sc)
+{
+    return (struct jump_hold *) ((uintptr_t) sc -
+                                 offsetof(struct jump_hold, scope));
+}
+
 /* Take SIGKILL and SIGSTOP out of s: no mask blocks them. */
 static inline void sigset_clr_uncatchable(sigset_t *s)
 {
@@ -186,70 +213,270 @@ static inline void sigset_clr_uncatchable(sigset_t *s)
     sigset_clr(s, SIGSTOP);
 }
 
-/* The mask the scopes open give, from the base, applied in the order they
- * opened: a pselect's mask, or a SIG_SETMASK made in a handler, replaces the
- * mask before it; a handler adds its own mask and the blocks it made and takes
- * away its unblocks, and what was asked blocked outside any handler since the
- * scope opened is blocked again while it still is; what a scope holds (a jump's
- * hold, or what a cancel of its thread handed on to it) is added after all of
- * them. With own set, only the calling thread's scopes count, holds not, and
- * not those of its scopes that lie below the address below (NULL: none): the
- * mask it would have alone, or once it left the frames there. Caller holds
+/* The scopes that count for a mask (mask_of): every one but a jump's hold,
+ * whose edits are only carried; with own set, only self's.
+ */
+static int scope_counts(const libc_mask_scope_t *sc, int own, pthread_t self)
+{
+    return sc->kind != LIBC_SCOPE_HOLD &&
+           (!own || pthread_equal(sc->owner, self));
+}
+
+/* The mask the edits give: each signal as the base or the scope open that named
+ * it last asked, whatever order the scopes opened in, so that a later change
+ * wins, made outside any handler or in one that began before; what a jump's
+ * hold holds is added after all of them. With own set, only the calling
+ * thread's scopes count, holds not: the mask it would have alone. Caller holds
  * state.lock.
  */
-static void mask_of(sigset_t *m, int own, const void *below)
+static void mask_of(sigset_t *m, int own)
 {
     const libc_mask_scope_t *sc;
     pthread_t self = own ? pthread_self() : 0;
-    sigset_t held = {0};
+    sigset_t held = {0}, edited = {0};
 
-    *m = state.base;
+    *m = mask_base.val;
+    if (!state.scopes)
+        return;
     for (sc = state.scopes; sc; sc = sc->next) {
-        for (int i = 0; i < 2 && !own; i++)
-            held.bits[i] |=
-                sc->held.bits[i] | (sc->held_base.bits[i] & state.base.bits[i]);
-        if (sc->kind == LIBC_SCOPE_HOLD)
-            continue;
-        if (own && (!pthread_equal(sc->owner, self) ||
-                    (uintptr_t) sc < (uintptr_t) below))
-            continue;
+        int counts = scope_counts(sc, own, self);
 
-        /* What a cancel handed on to the thread's scope is the thread's own. */
-        for (int i = 0; i < 2 && own; i++)
-            held.bits[i] |=
-                sc->held.bits[i] | (sc->held_base.bits[i] & state.base.bits[i]);
-        if (sc->replace)
-            *m = sc->set;
-        for (int i = 0; i < 2; i++)
-            m->bits[i] =
-                ((m->bits[i] | sc->block.bits[i]) & ~sc->unblock.bits[i]) |
-                (sc->after.bits[i] & state.base.bits[i]);
+        for (int i = 0; i < 2; i++) {
+            if (!own && sc->kind == LIBC_SCOPE_HOLD)
+                held.bits[i] |= jump_hold_of(sc)->held.bits[i];
+            if (counts)
+                edited.bits[i] |= sc->edits.edited.bits[i];
+        }
+    }
+
+    /* Before the holds are added, only a signal some scope named can differ
+     * from the base.
+     */
+    for (int i = 0; i < 2; i++) {
+        for (uint32_t left = edited.bits[i], bit = 0; left; left >>= 1, bit++) {
+            unsigned n = (unsigned) i * SIGSET_BITS + bit;
+            uint16_t last = mask_base.seq[n];
+            uint32_t on = mask_base.val.bits[i] & (1u << bit);
+
+            if (!(left & 1))
+                continue;
+            for (sc = state.scopes; sc; sc = sc->next) {
+                if ((sc->edits.edited.bits[i] & (1u << bit)) &&
+                    sc->edits.seq[n] > last && scope_counts(sc, own, self)) {
+                    last = sc->edits.seq[n];
+                    on = sc->edits.val.bits[i] & (1u << bit);
+                }
+            }
+
+            m->bits[i] = (m->bits[i] & ~(1u << bit)) | on;
+        }
     }
     for (int i = 0; i < 2; i++)
         m->bits[i] |= held.bits[i];
 }
 
-static void mask_compute(void)
+/* Each edit's place in the order of its signal's edits is a 15-bit count of
+ * that signal's, renumbered before it runs out: only the order among the edits
+ * of one signal by the base and the scopes open counts, so they are given the
+ * ranks 1, 2, ... in their order, and the count goes on from the highest; edits
+ * that share a place keep sharing one. The top bit marks one ranked already
+ * while that is done. It is done by the edit of the signal that finds its count
+ * at LIBC_MASK_SEQ_MAX, and takes time quadratic in the number of scopes open.
+ * Only with LIBC_MASK_SEQ_MAX distinct places of one signal's edits in use at
+ * once (records open that name it, a jump hold's closed record among them;
+ * records that share a place take one) does it free none: that signal's count
+ * then stays at the top, and its later edits share the last place, where the
+ * one mask_of meets first counts (the base, then the scopes in the order they
+ * opened), whether or not it is the latest. Other signals' counts go on.
+ */
+#define LIBC_MASK_SEQ_MAX 0x7fffu
+#define LIBC_MASK_SEQ_RANKED 0x8000u
+
+/* Whether e named signal n + 1: its place is read only then. */
+static int mask_named(const libc_mask_edits_t *e, unsigned n)
 {
-    mask_of(&state.mask, 0, NULL);
+    return (e->edited.bits[n / SIGSET_BITS] >> (n % SIGSET_BITS)) & 1;
 }
 
-/* Open scope on the calling thread, after every one open. Caller holds
- * state.lock.
+/* Point *low at signal n + 1's edit in e if that is not ranked yet and the
+ * earliest so far.
  */
-static void scope_open(libc_mask_scope_t *scope)
+static void mask_seq_lowest(libc_mask_edits_t *e, unsigned n, uint16_t **low)
+{
+    uint16_t *at = &e->seq[n];
+
+    if (mask_named(e, n) && !(*at & LIBC_MASK_SEQ_RANKED) &&
+        (!*low || *at < **low))
+        *low = at;
+}
+
+static void mask_seq_unmark(libc_mask_edits_t *e, unsigned n)
+{
+    if (mask_named(e, n))
+        e->seq[n] &= (uint16_t) ~LIBC_MASK_SEQ_RANKED;
+}
+
+static __noinline void mask_seq_renumber(unsigned n)
+{
+    unsigned rank = 0, prev = 0;
+    libc_mask_scope_t *sc;
+
+    for (;;) {
+        uint16_t *low = NULL;
+
+        mask_seq_lowest(&mask_base, n, &low);
+        for (sc = state.scopes; sc; sc = sc->next) {
+            mask_seq_lowest(&sc->edits, n, &low);
+            if (sc->kind == LIBC_SCOPE_HOLD)
+                mask_seq_lowest(&jump_hold_of(sc)->closed, n, &low);
+        }
+        if (!low)
+            break;
+
+        /* Edits in one place keep sharing one; past the last place, the rest
+         * share it.
+         */
+        if (*low != prev && rank < LIBC_MASK_SEQ_MAX)
+            rank++;
+        prev = *low;
+        *low = (uint16_t) (LIBC_MASK_SEQ_RANKED | rank);
+    }
+    mask_seq_unmark(&mask_base, n);
+    for (sc = state.scopes; sc; sc = sc->next) {
+        mask_seq_unmark(&sc->edits, n);
+        if (sc->kind == LIBC_SCOPE_HOLD)
+            mask_seq_unmark(&jump_hold_of(sc)->closed, n);
+    }
+    mask_last_seq[n] = (uint16_t) rank;
+}
+
+/* The place of the next edit of signal n + 1, after every one made of it. With
+ * LIBC_MASK_SEQ_MAX parts of the mask open at once that named it, renumbering
+ * leaves no room: its edits from then on share the last place (see
+ * LIBC_MASK_SEQ_MAX). Caller holds state.lock.
+ */
+static uint16_t mask_seq_next(unsigned n)
+{
+    if (mask_last_seq[n] >= LIBC_MASK_SEQ_MAX)
+        mask_seq_renumber(n);
+    if (mask_last_seq[n] < LIBC_MASK_SEQ_MAX)
+        mask_last_seq[n]++;
+    return mask_last_seq[n];
+}
+
+/* Record in e the edit sigprocmask's how and set ask: SIG_BLOCK and SIG_UNBLOCK
+ * name the signals in set; SIG_SETMASK names every signal, or with own (the
+ * calling thread's own mask, mask_of) those it changes in own, so that putting
+ * back a mask saved before names only what changed since. e is the base or a
+ * scope open, or one not open yet that has no edits.
+ *
+ * Returns 1 when each edit is now the latest of its signal, in a place of its
+ * own (not the last, which a saturated count shares; see LIBC_MASK_SEQ_MAX).
+ * Caller holds state.lock.
+ */
+static int mask_edit(libc_mask_edits_t *e,
+                     int how,
+                     const sigset_t *set,
+                     const sigset_t *own)
+{
+    int alone = 1;
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t named = set->bits[i], all;
+
+        if (how == SIG_SETMASK)
+            named = own ? own->bits[i] ^ set->bits[i] : ~0u;
+        all = named;
+        if (how == SIG_UNBLOCK)
+            e->val.bits[i] &= ~named;
+        else
+            e->val.bits[i] = (e->val.bits[i] & ~named) | (set->bits[i] & named);
+
+        /* Each named signal's place, in a walk that steps over a byte naming
+         * none and ends past the highest.
+         */
+        for (unsigned bit = 0; named; named >>= 1, bit++) {
+            unsigned n = (unsigned) i * SIGSET_BITS + bit;
+
+            if (!(named & 0xffu)) {
+                named >>= 7;
+                bit += 7;
+                continue;
+            }
+            if (named & 1) {
+                e->seq[n] = mask_seq_next(n);
+                alone &= e->seq[n] < LIBC_MASK_SEQ_MAX;
+            }
+        }
+
+        /* Named once placed: a renumbering in mask_seq_next reads the places of
+         * the signals e names, and this one's was not set yet.
+         */
+        e->edited.bits[i] |= all;
+    }
+    return alone;
+}
+
+/* Carry into e each edit of from (only those that block, with blocks_only set)
+ * that is later than e's of the same signal, in its place in the order: as
+ * though e had made it then. Caller holds state.lock.
+ */
+static void mask_carry(libc_mask_edits_t *e,
+                       const libc_mask_edits_t *from,
+                       int blocks_only)
+{
+    for (int i = 0; i < 2; i++) {
+        uint32_t left = from->edited.bits[i];
+
+        if (blocks_only)
+            left &= from->val.bits[i];
+        for (unsigned bit = 0; left; left >>= 1, bit++) {
+            unsigned n = (unsigned) i * SIGSET_BITS + bit;
+            uint32_t b = 1u << bit;
+
+            if (!(left & 1) ||
+                ((e->edited.bits[i] & b) && from->seq[n] <= e->seq[n]))
+                continue;
+            e->seq[n] = from->seq[n];
+            e->edited.bits[i] |= b;
+            e->val.bits[i] = (e->val.bits[i] & ~b) | (from->val.bits[i] & b);
+        }
+    }
+}
+
+static void mask_compute(void)
+{
+    mask_of(&state.mask, 0);
+}
+
+/* Open scope on the calling thread, after every one open. latest: each of its
+ * edits is the latest of its signal in a place of its own (mask_edit's answer,
+ * with nothing edited since), so that the mask in force takes those signals
+ * from it and no other changes: with no jump's hold open, whose hold is added
+ * over all, that is done without working out the mask again (mask_of). Caller
+ * holds state.lock.
+ */
+static void scope_open(libc_mask_scope_t *scope, int latest)
 {
     libc_mask_scope_t **pp = &state.scopes;
 
     scope->next = NULL;
     scope->owner = pthread_self();
-    sigemptyset(&scope->after);
-    while (*pp)
-        pp = &(*pp)->next;
+    for (; *pp; pp = &(*pp)->next)
+        latest &= (*pp)->kind != LIBC_SCOPE_HOLD;
 
     /* Atomic: __libc_signal_thread_exit_begin reads the head unlocked. */
     __atomic_store_n(pp, scope, __ATOMIC_RELAXED);
-    mask_compute();
+    if (!latest || scope->kind == LIBC_SCOPE_HOLD) {
+        mask_compute();
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        uint32_t ed = scope->edits.edited.bits[i];
+
+        state.mask.bits[i] =
+            (state.mask.bits[i] & ~ed) | (scope->edits.val.bits[i] & ed);
+    }
 }
 
 /* Close scope, wherever it is in the list; one not in it is left alone. Caller
@@ -281,6 +508,16 @@ static libc_mask_scope_t *scope_handler_own(void)
         if (sc->kind == LIBC_SCOPE_HANDLER && pthread_equal(sc->owner, self))
             found = sc;
     return found;
+}
+
+/* Where the calling thread's sigprocmask goes: its innermost handler's edits,
+ * or the base's. Caller holds state.lock.
+ */
+static libc_mask_edits_t *mask_own_edits(void)
+{
+    libc_mask_scope_t *sc = scope_handler_own();
+
+    return sc ? &sc->edits : &mask_base;
 }
 
 /* Default-action policy. POSIX defines five categories; we collapse them into
@@ -703,7 +940,8 @@ void __libc_signal_init(void)
         sigemptyset(&state.handlers[i].sa_mask);
     }
     sigemptyset(&state.mask);
-    sigemptyset(&state.base);
+    memset(&mask_base, 0, sizeof mask_base);
+    memset(mask_last_seq, 0, sizeof mask_last_seq);
     sigemptyset(&state.pending);
     memset(state.pending_pid, 0, sizeof state.pending_pid);
     intr_rearm();
@@ -877,9 +1115,10 @@ void __libc_signal_recv_exit(int code)
 
 /* Prepare for an exec and report the signal state it carries into the new
  * image: the signals that are ignored, the ones that are blocked, and the ones
- * that are pending. Handlers do not survive an exec, so a caught signal is in
- * none of the first two. Every call is paired with __libc_signal_exec_end() if
- * the exec returns. Parameters:
+ * that are pending. Handlers do not survive an exec, so a caught signal is not
+ * among the ignored; the blocked set is the caller's mask, whatever the
+ * dispositions. Every call is paired with __libc_signal_exec_end() if the exec
+ * returns. Parameters:
  *   ignored : out — the signals whose disposition is SIG_IGN
  *   blocked : out — the blocked set
  *   pending : out — the signals received and not delivered
@@ -916,7 +1155,7 @@ void __libc_signal_exec_begin(sigset_t *ignored,
      * own scopes (a handler it runs, with what that handler blocked), not
      * another thread's handler or pselect.
      */
-    mask_of(blocked, 1, NULL);
+    mask_of(blocked, 1);
 
     /* A signal held while the system thread was being parked, unblocked in the
      * mask the new image starts with and at its default action of ending the
@@ -984,7 +1223,7 @@ void __libc_signal_exec_inherit(uint64_t ignored, uint64_t blocked)
         if ((ignored & bit) && !signo_uncatchable(signo))
             state.handlers[signo].sa_handler = SIG_IGN;
         if ((blocked & bit) && !signo_uncatchable(signo))
-            sigset_set(&state.base, signo);
+            sigset_set(&mask_base.val, signo);
     }
     mask_compute();
     intr_rearm();
@@ -1142,47 +1381,33 @@ static void leaver_drain(void)
 }
 
 /* A cancel ends scope and then each other scope of its thread, outward: until
- * the last has ended, what closing scope let through stays blocked, kept by the
- * next of them with what an inner scope handed on to scope, so that no other
- * thread delivers through the masks in between. before is the thread's own mask
- * (mask_of, own) and before_all the mask in force while scope was open: what
- * the close let through in either is kept, so another thread's scopes neither
- * hide it nor are extended, and so is what scope blocked itself (its replacing
- * set, or its blocks), which the base may block as well for now. A jump has its
- * hold for that. Called once scope is closed. Caller holds state.lock.
+ * the last has ended, what scope blocked is carried by the next of them in its
+ * place in the order of the edits, so that no other thread delivers through the
+ * masks in between; a later edit, of another thread or of a cleanup on this
+ * one, still wins over it, as over any. In a jump's walk the hold keeps it, to
+ * hand on if the walk is cancelled. Called once scope is closed. Caller holds
+ * state.lock.
  */
-static void scope_hand_on_locked(const libc_mask_scope_t *scope,
-                                 const sigset_t *before,
-                                 const sigset_t *before_all)
+static void scope_hand_on_locked(const libc_mask_scope_t *scope)
 {
     pthread_t self = pthread_self();
     libc_mask_scope_t *sc, *next = NULL;
+    const libc_mask_edits_t *blocked = scope->kind == LIBC_SCOPE_HOLD
+                                           ? &jump_hold_of(scope)->closed
+                                           : &scope->edits;
 
     for (sc = state.scopes; sc; sc = sc->next) {
         if (sc == scope || !pthread_equal(sc->owner, self))
             continue;
-        if (sc->kind == LIBC_SCOPE_HOLD)
+        if (sc->kind == LIBC_SCOPE_HOLD) {
+            /* In a jump's walk, whose hold blocks for now. */
+            mask_carry(&jump_hold_of(sc)->closed, blocked, 1);
             return;
+        }
         next = sc;
     }
     if (next) {
-        sigset_t after;
-
-        mask_of(&after, 1, NULL);
-        for (int i = 0; i < 2; i++) {
-            uint32_t mine = (((scope->replace ? scope->set.bits[i] : 0) |
-                              scope->block.bits[i]) &
-                             ~scope->unblock.bits[i]) |
-                            scope->held.bits[i];
-            uint32_t let = (before->bits[i] & ~after.bits[i]) |
-                           (before_all->bits[i] & ~state.mask.bits[i]);
-
-            /* What only the base's block (after) kept back ends with it. */
-            uint32_t base = let & ~mine & scope->after.bits[i];
-
-            next->held.bits[i] |= mine | (let & ~base);
-            next->held_base.bits[i] |= base | scope->held_base.bits[i];
-        }
+        mask_carry(&next->edits, blocked, 1);
         mask_compute();
     }
 }
@@ -1206,36 +1431,30 @@ static void scope_left_drain(void)
  */
 static void scope_leave_locked(libc_mask_scope_t *scope)
 {
-    sigset_t before, before_all = state.mask;
-
-    mask_of(&before, 1, NULL);
-
     /* Already closed (a pselect whose restore ran a handler that ended the
      * thread): what it blocked is over, nothing to hand on.
      */
     if (!scope_close(scope))
         return;
-    scope_hand_on_locked(scope, &before, &before_all);
+    scope_hand_on_locked(scope);
     hold_report();
     scope_left_drain();
 }
 
-/* A handler's thread leaving it, cancelled or jumping past it: what its return
- * would have done. Takes state.lock.
+/* A handler's thread leaving it, cancelled or jumping past it: its scope is
+ * closed and what it blocked handed on (scope_hand_on_locked), then the rest is
+ * what its return would have done. Takes state.lock.
  */
 static void handler_left(void *arg)
 {
     struct handler_run *run = arg;
-    sigset_t before, before_all;
 
-    /* Closed here, so that what it let through is known: handler_end_locked
+    /* Closed here, so that what it blocked is handed on: handler_end_locked
      * then finds it closed.
      */
     pthread_mutex_lock(&state.lock);
-    before_all = state.mask;
-    mask_of(&before, 1, NULL);
     scope_close(&run->scope);
-    scope_hand_on_locked(&run->scope, &before, &before_all);
+    scope_hand_on_locked(&run->scope);
     handler_end_locked(run);
     scope_left_drain();
     pthread_mutex_unlock(&state.lock);
@@ -1247,8 +1466,17 @@ static void handler_left(void *arg)
 static int deliver_one_as(int signo, int own)
 {
     struct sigaction sa;
-    struct handler_run run = {.sa = &sa};
+    struct handler_run run;
+    sigset_t block;
     pid_t sender;
+
+    /* Its edits' places are read only for the signals it names. */
+    run.scope.next = NULL;
+    run.scope.kind = LIBC_SCOPE_HANDLER;
+    sigemptyset(&run.scope.edits.val);
+    sigemptyset(&run.scope.edits.edited);
+    run.sa = &sa;
+    run.on_sys = 0;
 
     if (!own && sigset_test(&state.mask, signo)) {
         /* blocked — leave it pending */
@@ -1296,14 +1524,16 @@ static int deliver_one_as(int signo, int own)
 
     /* Real handler. POSIX: while running, the signal itself is blocked (unless
      * SA_NODEFER), and any signals listed in sa_mask are also blocked: the
-     * handler's scope adds them, and its end takes them away again, with
-     * whatever the handler changed with sigprocmask, and nothing else.
+     * handler's scope blocks them, an edit made now, and its return takes it
+     * away again, with whatever the handler changed with sigprocmask, and
+     * nothing else (a cancel hands its blocks on, a jump its edits).
      */
-    run.scope.block = sa.sa_mask;
+    block = sa.sa_mask;
     if (!(sa.sa_flags & SA_NODEFER))
-        sigset_set(&run.scope.block, signo);
-    sigset_clr_uncatchable(&run.scope.block);
-    scope_open(&run.scope);
+        sigset_set(&block, signo);
+    sigset_clr_uncatchable(&block);
+    scope_open(&run.scope,
+               mask_edit(&run.scope.edits, SIG_BLOCK, &block, NULL));
 
     /* SA_RESETHAND — reset to SIG_DFL before the handler runs */
     if (sa.sa_flags & SA_RESETHAND) {
@@ -1412,7 +1642,7 @@ static void drain_sync(int sync, int own)
          * drop the lock to post a default stop.
          */
         if (own)
-            mask_of(&m, 1, NULL);
+            mask_of(&m, 1);
         if (!sigset_test(&m, sync))
             (void) deliver_one_as(sync, own);
     }
@@ -1763,88 +1993,19 @@ int __libc_sigaction(int signo,
 /* Change the calling thread's part of the mask, as sigprocmask's how and set
  * (SIGKILL and SIGSTOP taken out): inside a handler the change is the
  * handler's, undone when it returns, as a thread's mask is restored when its
- * handler returns; elsewhere it is the base, which a pselect open meanwhile
- * hides until it ends. Caller holds state.lock.
+ * handler returns; elsewhere it is the base's. Either way it is the last edit
+ * of what it names, which takes effect at once, whatever scopes are open, until
+ * a later one; only what a jump's hold blocks while it walks stays blocked.
+ * Caller holds state.lock.
  */
 static void mask_set_own_locked(int how, const sigset_t *set)
 {
-    libc_mask_scope_t *sc = scope_handler_own();
-    sigset_t nset = *set;
+    sigset_t nset = *set, own;
 
     sigset_clr_uncatchable(&nset);
-    if (!sc) {
-        for (int i = 0; i < 2; i++) {
-            if (how == SIG_SETMASK)
-                state.base.bits[i] = nset.bits[i];
-            else if (how == SIG_BLOCK)
-                state.base.bits[i] |= nset.bits[i];
-            else
-                state.base.bits[i] &= ~nset.bits[i];
-        }
-
-        /* What is asked blocked takes effect at once, also under a scope open
-         * now that would let it through (another thread's pselect or handler),
-         * for as long as the base has it (mask_of); a jump's hold records
-         * blocks and unblocks both, as its end must not undo them.
-         */
-        for (libc_mask_scope_t *s = state.scopes; s; s = s->next) {
-            for (int i = 0; i < 2; i++) {
-                uint32_t on = how == SIG_UNBLOCK ? 0 : nset.bits[i];
-                uint32_t off = how == SIG_BLOCK     ? 0
-                               : how == SIG_UNBLOCK ? nset.bits[i]
-                                                    : ~nset.bits[i];
-
-                s->after.bits[i] = (s->after.bits[i] | on) & ~off;
-
-                /* A hold the base's block kept ends with that block. */
-                s->held_base.bits[i] &= ~off;
-                if (s->kind == LIBC_SCOPE_HOLD)
-                    s->unblock.bits[i] = (s->unblock.bits[i] | off) & ~on;
-            }
-        }
-    } else if (how == SIG_SETMASK) {
-        sc->replace = 1;
-        sc->set = nset;
-        sigemptyset(&sc->block);
-        sigemptyset(&sc->unblock);
-        for (int i = 0; i < 2; i++)
-            sc->after.bits[i] &= nset.bits[i];
-    } else {
-        /* A block takes back an earlier unblock of the same signal, and the
-         * reverse.
-         */
-        sigset_t *add = how == SIG_BLOCK ? &sc->block : &sc->unblock;
-        sigset_t *del = how == SIG_BLOCK ? &sc->unblock : &sc->block;
-
-        /* The handler's own unblock comes after any block asked outside it
-         * since it opened.
-         */
-        for (int i = 0; i < 2; i++) {
-            add->bits[i] |= nset.bits[i];
-            del->bits[i] &= ~nset.bits[i];
-            if (how == SIG_UNBLOCK)
-                sc->after.bits[i] &= ~nset.bits[i];
-        }
-    }
-
-    /* The thread's own unblock comes after a block a cancel handed on to its
-     * scopes (scope_hand_on_locked); a jump's hold stays to its end.
-     */
-    if (how != SIG_BLOCK) {
-        pthread_t self = pthread_self();
-
-        for (libc_mask_scope_t *s = state.scopes; s; s = s->next) {
-            if (s->kind == LIBC_SCOPE_HOLD || !pthread_equal(s->owner, self))
-                continue;
-            for (int i = 0; i < 2; i++) {
-                uint32_t keep =
-                    how == SIG_UNBLOCK ? ~nset.bits[i] : nset.bits[i];
-
-                s->held.bits[i] &= keep;
-                s->held_base.bits[i] &= keep;
-            }
-        }
-    }
+    if (how == SIG_SETMASK)
+        mask_of(&own, 1);
+    mask_edit(mask_own_edits(), how, &nset, how == SIG_SETMASK ? &own : NULL);
     mask_compute();
 }
 
@@ -1861,7 +2022,7 @@ int __libc_sigprocmask(int how, const sigset_t *set, sigset_t *oset)
     }
     pthread_mutex_lock(&state.lock);
     if (oset)
-        mask_of(oset, 1, NULL);
+        mask_of(oset, 1);
     if (set) {
         mask_set_own_locked(how, set);
         hold_report();
@@ -1877,7 +2038,7 @@ int __libc_sigprocmask(int how, const sigset_t *set, sigset_t *oset)
 void __libc_signal_own_mask(sigset_t *set)
 {
     pthread_mutex_lock(&state.lock);
-    mask_of(set, 1, NULL);
+    mask_of(set, 1);
     pthread_mutex_unlock(&state.lock);
 }
 
@@ -1892,8 +2053,10 @@ static void jump_hold_drop(void *arg)
 void __libc_signal_jump(const void *sp, const sigset_t *saved)
 {
     struct __cleanup_handler *c = __tls()->__cleanup, rec;
-    libc_mask_scope_t hold = {.kind = LIBC_SCOPE_HOLD};
-    sigset_t with, without, b, u;
+    struct jump_hold jh = {.scope.kind = LIBC_SCOPE_HOLD};
+    libc_mask_scope_t *hold = &jh.scope;
+    pthread_t self = pthread_self();
+    sigset_t with;
 
     if (!c || (uintptr_t) c >= (uintptr_t) sp) {
         if (saved)
@@ -1901,25 +2064,26 @@ void __libc_signal_jump(const void *sp, const sigset_t *saved)
         return;
     }
 
-    /* While the scopes being left end one by one, nothing the thread blocks now
-     * or the mask the jump ends with blocks is let through: the hold blocks
+    /* While the scopes being left end one by one, nothing the thread's own mask
+     * blocks as the jump starts, nor saved, is let through: the hold blocks
      * both, after every scope (another thread's blocks end with its scopes).
-     * With no saved mask the thread keeps its own: what the scopes being left
-     * add or take away, from one base.
+     * The hold's edits are the last of each signal by the scopes being left, in
+     * their places in the order: with no saved mask they are carried on once
+     * those ended, so that none wins over a later edit, another thread's or the
+     * base's made during the walk.
      */
     pthread_mutex_lock(&state.lock);
-    mask_of(&with, 1, NULL);
-    mask_of(&without, 1, sp);
-    for (int i = 0; i < 2; i++) {
-        hold.held.bits[i] = with.bits[i] | (saved ? saved->bits[i] : 0);
-        b.bits[i] = with.bits[i] & ~without.bits[i];
-        u.bits[i] = without.bits[i] & ~with.bits[i];
-    }
+    mask_of(&with, 1);
+    for (int i = 0; i < 2; i++)
+        jh.held.bits[i] = with.bits[i] | (saved ? saved->bits[i] : 0);
+    for (libc_mask_scope_t *sc = state.scopes; sc; sc = sc->next)
+        if (scope_counts(sc, 1, self) && (uintptr_t) sc < (uintptr_t) sp)
+            mask_carry(&hold->edits, &sc->edits, 0);
     rec.__routine = jump_hold_drop;
-    rec.__save = &hold;
+    rec.__save = hold;
     rec.__next = c;
     __tls()->__cleanup = &rec;
-    scope_open(&hold);
+    scope_open(hold, 0);
     hold_report();
     pthread_mutex_unlock(&state.lock);
 
@@ -1936,19 +2100,12 @@ void __libc_signal_jump(const void *sp, const sigset_t *saved)
     __tls()->__cleanup = rec.__next;
 
     pthread_mutex_lock(&state.lock);
-    scope_close(&hold);
+    scope_close(hold);
     if (saved) {
         mask_set_own_locked(SIG_SETMASK, saved);
     } else {
-        /* Not what another thread asked, blocked or unblocked, while the scopes
-         * were left (recorded in the hold's after and unblock).
-         */
-        for (int i = 0; i < 2; i++) {
-            u.bits[i] &= ~hold.after.bits[i];
-            b.bits[i] &= ~hold.unblock.bits[i];
-        }
-        mask_set_own_locked(SIG_BLOCK, &b);
-        mask_set_own_locked(SIG_UNBLOCK, &u);
+        mask_carry(mask_own_edits(), &hold->edits, 0);
+        mask_compute();
     }
     hold_report();
     if (!sigset_empty(&state.pending))
@@ -1961,11 +2118,11 @@ int __libc_signal_pselect_begin(const sigset_t *set,
                                 libc_mask_scope_t *scope,
                                 unsigned *seq)
 {
+    sigset_t nset = *set;
+
     memset(scope, 0, sizeof *scope);
     scope->kind = LIBC_SCOPE_PSELECT;
-    scope->replace = 1;
-    scope->set = *set;
-    sigset_clr_uncatchable(&scope->set);
+    sigset_clr_uncatchable(&nset);
 
     pthread_mutex_lock(&state.lock);
     if (coid != -1 && state.pselect_coid != -1) {
@@ -1974,8 +2131,11 @@ int __libc_signal_pselect_begin(const sigset_t *set,
         return -1;
     }
 
+    /* The wait's mask, in place of all the mask before it, but for what a
+     * jump's hold blocks while it walks.
+     */
     *seq = state.delivered;
-    scope_open(scope);
+    scope_open(scope, mask_edit(&scope->edits, SIG_SETMASK, &nset, NULL));
     hold_report();
     if (coid != -1)
         state.pselect_coid = coid;

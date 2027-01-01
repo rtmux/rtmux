@@ -6214,6 +6214,13 @@ The rows below are the segments gated so far:
   `drain_sync` began to read the calling thread's TLS flag of a thread on its
   way out of `pthread_exit` on each call while the system thread is present, in
   place of a count of such threads that skipped the test while it was zero.
+  It rose to 1710 when each signal's mask came to take its latest edit
+  whatever order the handler and wait scopes opened in: the handler's block of
+  its own signal is now an edit that takes that signal's next place in the
+  order, in a walk over the signals it names. The scope's open sets those
+  signals in the mask in force without working it out again, as its edits are
+  each the latest, and the close that leaves no scope open takes the base's
+  mask as it is.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6935,9 +6942,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1682
-p99-count: 1682
-budget-count: 1682
+max-count: 1710
+p99-count: 1710
+budget-count: 1710
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
