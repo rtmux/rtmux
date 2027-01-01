@@ -174,6 +174,12 @@ process-slot-test_DEPS = ../../servers/roottask/sys/root-process.c \
                          ../../servers/roottask/include/root-mutex.h
 process-slot-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS) -pthread
 
+# romfs's path lookup, with the block cache stood in for.
+HOST_TESTS += romfs-lookup-test
+romfs-lookup-test_SRCS = $(ROMFS_DIR)/fs.c
+romfs-lookup-test_DEPS = $(ROMFS_DIR)/fs.h $(ROMFS_DIR)/bio.h
+romfs-lookup-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
+
 # roottask's /sys OCB pool, from several threads at once.
 HOST_TESTS += sysfs-ocb-test
 sysfs-ocb-test_SRCS = ../../servers/roottask/path/sysfs-ocb.c
