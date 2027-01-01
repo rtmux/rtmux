@@ -12,7 +12,7 @@ maturity.
 This document is a strategic manifesto, not a claims ledger.  Release claims
 must be backed by generated evidence:
 
-- POSIX surface: `docs/posix-compliance.md`
+- POSIX surface: [the generated POSIX compliance matrix](https://rtmux.github.io/rtmux/posix-compliance.html) (`make posix-matrix`)
 - Realtime budgets: `docs/rt-budgets.md`
 - LKL boundary: `docs/lkl-domain.md`
 - SMP and PI contracts: `docs/smp-contract.md`, `docs/pi-pc-design.md`
@@ -92,7 +92,7 @@ The full profile targets POSIX.1:
 - feature macros match the configured profile;
 - `sysconf`, `pathconf`, and `confstr` agree with those macros;
 - each advertised interface has errno behavior and a runtime regression;
-- `docs/posix-compliance.md` is generated truth.
+- The POSIX compliance matrix is generated truth, built by CI and not committed.
 
 This matters because POSIX makes RTMux usable without forcing applications into
 a private vendor API.  An RTOS should be judged by portable contracts and
@@ -532,7 +532,7 @@ The manifesto becomes real only if these claims are backed by tests and
 measurements:
 
 - POSIX profile checks prove each advertised profile.
-- `docs/posix-compliance.md` remains generated truth.
+- The POSIX compliance matrix remains generated truth.
 - `docs/rt-budgets.md` contains hardware latency blocks before hard-RT claims.
 - Capability delegation and revoke pass stale-handle, crash, owner-death, and
   timeout tests.

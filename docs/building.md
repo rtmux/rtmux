@@ -56,7 +56,7 @@ DEFCONFIG=configs/profile-minimal.config make defconfig && make -Bj
 
 `minimal` is a subset of `realtime` and `lkl`; both are subsets of `full`;
 `realtime` and `lkl` are incomparable. `scripts/posix_profile.py` is the
-registry. See [posix-compliance.md](posix-compliance.md) and
+registry. See the [POSIX compliance matrix](https://rtmux.github.io/rtmux/posix-compliance.html) and
 [posix-capability-boundary.md](posix-capability-boundary.md).
 
 ## LKL servers

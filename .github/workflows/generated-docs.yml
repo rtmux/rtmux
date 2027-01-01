@@ -1,0 +1,82 @@
+# Build the generated documents that are not kept in the repository, so that
+# frequent merges do not conflict on them.
+#
+#   generate -- runs make posix-matrix (the POSIX compliance matrix, from the
+#               headers, libc and the test registry; it needs no toolchain)
+#               and uploads it as the posix-compliance artifact on every run
+#   pages    -- on main only, renders it and deploys it to GitHub Pages at
+#               https://rtmux.github.io/rtmux/posix-compliance.html
+#
+# The matrix's own checks (check-posix-matrix and the others) run in the static
+# job of build-rtmux.yml; this workflow only builds and publishes.
+name: Generated documents
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: generated-docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Generate the POSIX compliance matrix
+        run: make posix-matrix PYTHON=python3
+      - name: Lay out the site
+        run: |
+          mkdir -p site
+          # Front matter makes Jekyll render each page rather than copy it.
+          {
+            printf -- '---\ntitle: RTMux POSIX compliance matrix\n---\n\n'
+            cat build/docs/posix-compliance.md
+          } > site/posix-compliance.md
+          {
+            printf -- '---\ntitle: RTMux generated documents\n---\n\n'
+            printf '# RTMux generated documents\n\n'
+            printf 'Built from %s by CI; not kept in the repository.\n\n' "$GITHUB_SHA"
+            printf -- '- [POSIX compliance matrix](posix-compliance.html)\n'
+          } > site/index.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: posix-compliance
+          path: build/docs/posix-compliance.md
+          if-no-files-found: error
+      - name: Render the site
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: site
+          destination: _site
+      - name: Upload the site
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  pages:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

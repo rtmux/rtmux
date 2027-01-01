@@ -1079,14 +1079,17 @@ check-version-skew: check-qemu-deps
 
 POSIX_MATRIX_SCRIPT = scripts/gen-posix-matrix.py
 
+# The matrix is generated, not kept in the repository: CI publishes it.
 posix-matrix:
-	$(msg) GEN docs/posix-compliance.md
-	$(Q)$(PYTHON) $(POSIX_MATRIX_SCRIPT)
+	$(msg) GEN $(OUT)/docs/posix-compliance.md
+	$(Q)$(PYTHON) $(POSIX_MATRIX_SCRIPT) --output $(OUT)/docs/posix-compliance.md
 
 check-posix-matrix:
-	$(msg) CHECK docs/posix-compliance.md
-	$(Q)$(PYTHON) $(POSIX_MATRIX_SCRIPT) --check
-	$(Q)$(PYTHON) tests/posix-matrix/test_porting_omissions.py
+	$(msg) CHECK POSIX matrix
+	$(Q)$(PYTHON) $(POSIX_MATRIX_SCRIPT) --check \
+	    --write-checked $(OUT)/posix-matrix-checked.md
+	$(Q)POSIX_MATRIX=$(OUT)/posix-matrix-checked.md \
+	    $(PYTHON) tests/posix-matrix/test_porting_omissions.py
 
 check-posix-matrix-strict-ignore:
 	$(msg) CHECK POSIX drift has no ignore bypass
