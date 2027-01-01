@@ -69,7 +69,8 @@ iodir-test_DEPS = $(TEST_DIR)/test-iodir.c ../../lib/libc/posix/iodir.c \
 HOST_TESTS += cap-table-test
 cap-table-test_SRCS = ../../kernel/cap/table.c
 cap-table-test_DEPS = ../../kernel/include/cap-table.h
-cap-table-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread
+cap-table-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread \
+                       -DCAP_TABLE_HOST_TEST
 
 HOST_TESTS += bootstrap-manifest-test
 bootstrap-manifest-test_SRCS = ../../servers/roottask/sys/bootstrap-manifest.c

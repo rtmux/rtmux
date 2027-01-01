@@ -10,6 +10,18 @@
 #include <string.h>
 #include <cap-table.h>
 
+#if defined(KERNEL_INTERNAL) && defined(CONFIG_DEBUG_INJECT)
+#include <log.h>
+#define CAP_CHECK(cond)   \
+    do {                  \
+        if (!(cond))      \
+            crash(#cond); \
+    } while (0)
+#elif defined(CAP_TABLE_HOST_TEST)
+#include <assert.h>
+#define CAP_CHECK(cond) assert(cond)
+#endif
+
 /*@ assigns \nothing; */
 static inline void cap_cpu_relax(void)
 {
@@ -185,10 +197,11 @@ static uint32_t cap_slot_find(rtmux_cap_table_t *table, uint32_t from)
     return 0;
 }
 
-/* The generation bump cannot wrap to the reserved 0: saturated slots are never
+/* The only way a slot goes live, so the one place that raises scan_end. The
+ * generation bump cannot wrap to the reserved 0: saturated slots are never
  * taken.
  */
-static rtmux_cap_t cap_slot_fill(rtmux_cap_slot_t *slot,
+static rtmux_cap_t cap_slot_fill(rtmux_cap_table_t *table,
                                  uint32_t index,
                                  uint64_t group,
                                  void *object,
@@ -196,6 +209,10 @@ static rtmux_cap_t cap_slot_fill(rtmux_cap_slot_t *slot,
                                  uint32_t rights,
                                  uint8_t obj_type)
 {
+    rtmux_cap_slot_t *slot = &table->slots[index];
+
+    if (index >= table->scan_end)
+        table->scan_end = index + 1;
     slot->generation++;
     slot->group = group;
     slot->object = object;
@@ -226,9 +243,24 @@ int rtmux_cap_table_init(rtmux_cap_table_t *table,
     table->revoke_stale_count = 0;
     table->lookup_denied_count = 0;
     table->last_denied = 0;
+    table->scan_end = 0;
     if (slots)
         memset(slots, 0, table->nslots * sizeof slots[0]);
     return EOK;
+}
+
+/* Where a scan for bound slots stops; the table lock is held. Each slot from
+ * there on is as rtmux_cap_table_init() left it. A bound one would outlive its
+ * revocation, so the host tests and fault-injection kernels check for it on
+ * every scan.
+ */
+static inline uint32_t cap_scan_end(const rtmux_cap_table_t *table)
+{
+#ifdef CAP_CHECK
+    for (uint32_t i = table->scan_end; i < table->nslots; i++)
+        CAP_CHECK(!cap_slot_active(&table->slots[i]));
+#endif
+    return table->scan_end;
 }
 
 /* The group, not the object, is the revocation domain: two allocs of one object
@@ -237,9 +269,10 @@ int rtmux_cap_table_init(rtmux_cap_table_t *table,
  */
 static bool cap_group_live(rtmux_cap_table_t *table, uint64_t group)
 {
+    const uint32_t end = cap_scan_end(table);
     uint32_t i;
 
-    for (i = 1; i < table->nslots; i++) {
+    for (i = 1; i < end; i++) {
         rtmux_cap_slot_t *slot = &table->slots[i];
 
         if (slot->group == group && cap_slot_active(slot))
@@ -275,10 +308,11 @@ static int cap_next_group(rtmux_cap_table_t *table, uint64_t *group)
  */
 static bool cap_group_retire(rtmux_cap_table_t *table, uint64_t group)
 {
+    const uint32_t end = cap_scan_end(table);
     uint32_t i;
     bool unpinned = true;
 
-    for (i = 1; i < table->nslots; i++) {
+    for (i = 1; i < end; i++) {
         rtmux_cap_slot_t *slot = &table->slots[i];
 
         if (slot->group != group || !cap_slot_active(slot))
@@ -329,8 +363,7 @@ static int cap_alloc_new_locked(rtmux_cap_table_t *table,
         return ENOSPC;
     }
 
-    *out = cap_slot_fill(&table->slots[i], i, group, object, context, rights,
-                         obj_type);
+    *out = cap_slot_fill(table, i, group, object, context, rights, obj_type);
     table->alloc_count++;
     return EOK;
 }
@@ -379,14 +412,15 @@ int rtmux_cap_get_or_alloc_context(rtmux_cap_table_t *table,
                                    uint32_t rights,
                                    rtmux_cap_t *out)
 {
-    uint32_t i;
+    uint32_t i, end;
     int ret;
 
     if (!table || !table->slots || !out || !object || rights == 0)
         return EINVAL;
 
     cap_lock(&table->lock);
-    for (i = 1; i < table->nslots; i++) {
+    end = cap_scan_end(table);
+    for (i = 1; i < end; i++) {
         rtmux_cap_slot_t *slot = &table->slots[i];
 
         if (slot->state == RTMUX_CAP_LIVE && slot->object == object &&
@@ -713,8 +747,8 @@ int rtmux_cap_delegate(rtmux_cap_table_t *table,
     }
 
     /* joins the root's revocation group */
-    *out = cap_slot_fill(&table->slots[i], i, slot->group, slot->object,
-                         slot->context, rights, slot->obj_type);
+    *out = cap_slot_fill(table, i, slot->group, slot->object, slot->context,
+                         rights, slot->obj_type);
     table->delegate_count++;
     cap_unlock(&table->lock);
     return EOK;
@@ -822,9 +856,8 @@ int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
     for (i = 0; i < nxfers; i++) {
         rtmux_cap_slot_t *src = &src_table->slots[rtmux_cap_slot(xfers[i].cap)];
 
-        out[i] = cap_slot_fill(&dst_table->slots[dst_index[i]], dst_index[i],
-                               groups[i], src->object, src->context,
-                               xfers[i].rights, src->obj_type);
+        out[i] = cap_slot_fill(dst_table, dst_index[i], groups[i], src->object,
+                               src->context, xfers[i].rights, src->obj_type);
         if (objects)
             objects[i] = src->object;
         if (contexts)
@@ -850,14 +883,15 @@ static bool cap_has_object_scan(rtmux_cap_table_t *table,
                                 bool typed,
                                 uint8_t obj_type)
 {
-    uint32_t i;
+    uint32_t i, end;
     bool found = false;
 
     if (!table || !table->slots || !object || rights == 0)
         return false;
 
     cap_lock(&table->lock);
-    for (i = 1; i < table->nslots; i++) {
+    end = cap_scan_end(table);
+    for (i = 1; i < end; i++) {
         rtmux_cap_slot_t *slot = &table->slots[i];
 
         if (slot->state == RTMUX_CAP_LIVE && slot->object == object &&
@@ -895,14 +929,15 @@ int rtmux_cap_revoke_object_context(rtmux_cap_table_t *table,
                                     const void *object,
                                     uint64_t context)
 {
-    uint32_t i;
+    uint32_t i, end;
     uint32_t revoked = 0;
 
     if (!table || !table->slots || !object)
         return EINVAL;
 
     cap_lock(&table->lock);
-    for (i = 1; i < table->nslots; i++) {
+    end = cap_scan_end(table);
+    for (i = 1; i < end; i++) {
         rtmux_cap_slot_t *slot = &table->slots[i];
 
         if (slot->object == object && slot->state == RTMUX_CAP_LIVE &&

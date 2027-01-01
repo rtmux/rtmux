@@ -1147,6 +1147,36 @@ static int row_connect_reuse(uint64_t *out)
     return rc;
 }
 
+/* As the reuse row, with the connection's capability minted in between by
+ * asking for its server info, so the detach has one to revoke: the two rows
+ * above attach by number and mint none.
+ */
+static int row_connect_cap(uint64_t *out)
+{
+    struct _server_info info;
+    int chid = channel_create(0), coid, rc, failed = 0;
+
+    if (chid == -1)
+        return -2;
+    rc = MEASURE_ROW(
+        "connection attach, mint and detach",
+        ((void) (coid = connect_attach((uint32_t) 0, 0, chid,
+                                       RTMUX_SIDE_CHANNEL, 0)),
+         (void) (failed |=
+                 coid == -1 ||
+                 connect_server_info(0, (uint64_t) coid, &info) != coid ||
+                 info.endpoint_cap == 0 ||
+                 __connect_detach((uint64_t) coid) != 0)),
+        out);
+    (void) channel_destroy(chid);
+    if (failed) {
+        printf("icount-gate: FAIL connection-cap: an attach, info or detach "
+               "failed\n");
+        return -3;
+    }
+    return rc;
+}
+
 /* ---- timer rows: disarming the earliest timer on a loaded wheel ---- */
 
 /* The timer queue is one wheel under one lock, and the cached earliest
@@ -2623,6 +2653,14 @@ int main(int argc, char *argv[])
     rc = row_connect_reuse(&n);
     if (rc == 0)
         printf("icount-gate: row connection-reuse count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_connect_cap(&n);
+    if (rc == 0)
+        printf("icount-gate: row connection-cap count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else

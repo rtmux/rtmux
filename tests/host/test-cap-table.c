@@ -1011,6 +1011,87 @@ static void test_sweep_refuses_transfer(void)
     assert(rtmux_cap_transfer_to(&src, &dst, &xfers[1], out, 1) == EOK);
 }
 
+/* Every scan stops at the highest slot ever filled, so the cap in that slot is
+ * the one a wrong mark would miss. Put it there by each way a slot is filled,
+ * and find it with each scan.
+ */
+enum high_fill { HIGH_ALLOC, HIGH_DELEGATE, HIGH_TRANSFER, HIGH_CROSS, HIGH_N };
+
+static void test_scans_reach_highest_slot(void)
+{
+    rtmux_cap_slot_t src_slots[4], dst_slots[8];
+    rtmux_cap_table_t src, dst;
+    rtmux_cap_transfer_t xfer = {.rights = RIGHTS_READ};
+    rtmux_cap_t root, top, again;
+    int low, obj;
+    void *out;
+
+    for (int how = 0; how < HIGH_N; how++) {
+        for (int pinned = 0; pinned < 2; pinned++) {
+            /* A table used before starts again with no slot filled. */
+            rtmux_cap_table_init(&src, src_slots, 4);
+            rtmux_cap_table_init(&dst, dst_slots, 8);
+            assert(rtmux_cap_alloc(&dst, &low, RIGHTS_READ, &again) == EOK);
+            switch (how) {
+            case HIGH_ALLOC:
+                assert(rtmux_cap_alloc(&dst, &obj, RIGHTS_READ, &top) == EOK);
+                break;
+            case HIGH_DELEGATE:
+                assert(rtmux_cap_alloc(&dst, &obj, RIGHTS_READ, &root) == EOK);
+                assert(rtmux_cap_delegate(&dst, root, RIGHTS_READ, &top) ==
+                       EOK);
+                break;
+            case HIGH_TRANSFER:
+                assert(rtmux_cap_alloc(&dst, &obj, RIGHTS_READ, &xfer.cap) ==
+                       EOK);
+                assert(rtmux_cap_transfer(&dst, &xfer, &top, 1) == EOK);
+                break;
+            default:
+                assert(rtmux_cap_alloc(&src, &obj, RIGHTS_READ, &xfer.cap) ==
+                       EOK);
+                assert(rtmux_cap_transfer_to(&src, &dst, &xfer, &top, 1) ==
+                       EOK);
+                break;
+            }
+
+            /* Freeing and refilling a lower slot must not lower the mark. */
+            assert(rtmux_cap_revoke(&dst, again, NULL) == EOK);
+            assert(rtmux_cap_alloc(&dst, &low, RIGHTS_READ, &again) == EOK);
+            assert(rtmux_cap_slot(again) == 1 && rtmux_cap_slot(top) > 1);
+
+            assert(rtmux_cap_has_object(&dst, &obj, RIGHTS_READ));
+            if (pinned)
+                assert(rtmux_cap_lookup_pin(&dst, top, RIGHTS_READ, &out) ==
+                       EOK);
+            assert(rtmux_cap_revoke_object(&dst, &obj) == EOK);
+            assert(dst_slots[rtmux_cap_slot(top)].state ==
+                   (pinned ? RTMUX_CAP_REVOKING : RTMUX_CAP_DEAD));
+            assert(rtmux_cap_lookup_pin(&dst, top, RIGHTS_READ, &out) ==
+                   ESTALE);
+            assert(!rtmux_cap_has_object(&dst, &obj, RIGHTS_READ));
+            if (pinned) {
+                assert(rtmux_cap_unpin(&dst, top) == &obj);
+                assert(dst_slots[rtmux_cap_slot(top)].state == RTMUX_CAP_DEAD);
+            }
+        }
+    }
+
+    /* The get half of get-or-alloc finds the top cap, not a second one. */
+    rtmux_cap_table_init(&dst, dst_slots, 8);
+    assert(rtmux_cap_get_or_alloc_context(&dst, &obj, 7, RIGHTS_READ, &top) ==
+           EOK);
+    assert(rtmux_cap_get_or_alloc_context(&dst, &obj, 7, RIGHTS_READ, &again) ==
+           EOK);
+    assert(again == top);
+
+    /* A full table: the last slot is scanned too. */
+    for (int i = 2; i < 8; i++)
+        assert(rtmux_cap_alloc(&dst, &low, RIGHTS_READ, &top) == EOK);
+    assert(rtmux_cap_slot(top) == 7);
+    assert(rtmux_cap_revoke_object(&dst, &low) == EOK);
+    assert(dst_slots[7].state == RTMUX_CAP_DEAD);
+}
+
 int main(void)
 {
     test_type_minted_mark();
@@ -1041,6 +1122,7 @@ int main(void)
     test_has_object();
     test_typed_object_discrimination();
     test_sweep_refuses_transfer();
+    test_scans_reach_highest_slot();
     puts("cap-table-test: ok");
     return 0;
 }
