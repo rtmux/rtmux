@@ -573,9 +573,9 @@ The logs behind this account are temporary host files, not repository fixtures.
 Not a gauge file, but it lives beside `/sys/kstats`. `/sys/log` (mode 0400, so
 `EACCES` for a non-root opener, and for a non-root `stat()` too, since `stat` goes through
 the same open path and `/sys` has no separate metadata gate; this is intended) streams roottask's log ring
-(`CONFIG_ROOTTASK_SYSLOG_SIZE`, 1 MiB by default). The ring is larger than
-roottask's arena, so it is read by absolute 64-bit byte sequence instead of
-being copied at `open()`. Open fixes the window the ring holds at that moment,
+(`CONFIG_ROOTTASK_SYSLOG_SIZE`, 128 KiB by default). A copy for each
+reader would use up roottask's fixed arena, so the ring is read by absolute
+64-bit byte sequence instead of being copied at `open()`. Open fixes the window the ring holds at that moment,
 oldest byte first, newest last; `st_size` is the window length; a read returns
 at most 4096 bytes. If roottask logs enough to overwrite part of the window
 before it is read, the read fails with `EOVERFLOW`; `lseek(fd, 0, SEEK_SET)`

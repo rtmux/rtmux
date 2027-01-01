@@ -10612,7 +10612,7 @@ int sys_log_child(void)
  */
 static void test_sys_log_read(void)
 {
-    static char buf[1024 * 1024 + 4096];
+    static char buf[CONFIG_ROOTTASK_SYSLOG_SIZE + 1]; /* the ring and a NUL */
     char mark[64], line[96], long_mark[ROOT_LOG_MARK_TEST_MAX + 1];
     char *argv[] = {"syscall_testing", "--sys-log-child", NULL};
     const char *last, *lit;
@@ -10647,10 +10647,10 @@ static void test_sys_log_read(void)
     if (n > 0) {
         buf[n] = '\0';
 
-        /* Not wrapped (the ring is 1 MiB), so the oldest byte is the first
-         * roottask line.
+        /* Short of the ring's size it has not wrapped, so the oldest byte is
+         * the first roottask line.
          */
-        if (n < 1024 * 1024)
+        if (n < CONFIG_ROOTTASK_SYSLOG_SIZE)
             check(!strncmp(buf, "RT", 2), "sys_log_read oldest first",
                   "an unwrapped ring must start at its first line");
 
@@ -10850,12 +10850,13 @@ static unsigned log_mark_serial(void)
  * EOVERFLOW, and the lines between the reader and what the ring holds now are
  * gone, so no exact count exists. That returns SYS_LOG_WRAPPED, with the
  * matching lines already seen after the mark in *seen: enough for a caller to
- * fail on lines it did see, never to pass on lines it could not.
+ * fail on lines it did see, never to pass on lines it could not. So does a full
+ * ring without the mark, which a -vv boot's trace overwrites within one test.
  */
 static int sys_log_count_after(const char *mark, const char *what, int *seen)
 {
     static char line[512], chunk[4096]; /* the most one /sys/log read gives */
-    size_t used = 0;
+    size_t used = 0, total = 0;
     int fd = open("/sys/log", O_RDONLY), count = -1;
     ssize_t n;
 
@@ -10864,6 +10865,7 @@ static int sys_log_count_after(const char *mark, const char *what, int *seen)
         return -1;
     }
     while ((n = read(fd, chunk, sizeof chunk)) > 0) {
+        total += (size_t) n;
         for (ssize_t i = 0; i < n; i++) {
             if (chunk[i] != '\n') {
                 if (used < sizeof line - 1)
@@ -10883,6 +10885,13 @@ static int sys_log_count_after(const char *mark, const char *what, int *seen)
                "lines\n",
                errno, count < 0 ? 0 : count);
         *seen = count < 0 ? 0 : count;
+        (void) close(fd);
+        return SYS_LOG_WRAPPED;
+    }
+    if (n == 0 && count < 0 && total >= CONFIG_ROOTTASK_SYSLOG_SIZE) {
+        printf("sys_log_count_after: the full log ring has lost \"%s\"\n",
+               mark);
+        *seen = 0;
         (void) close(fd);
         return SYS_LOG_WRAPPED;
     }

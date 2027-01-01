@@ -8,7 +8,8 @@
  * describing itself" lives here.
  *
  * /sys/log — roottask's log ring, root only (mode 0400). Streamed from the ring
- * by absolute sequence, not snapshotted: it is larger than roottask's arena.
+ * by absolute sequence, not snapshotted: a copy for each open would use up
+ * roottask's fixed arena.
  *
  * Initial entries:
  *

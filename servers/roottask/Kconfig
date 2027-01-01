@@ -23,15 +23,20 @@ config ROOTTASK_HEAP_SIZE
 
 config ROOTTASK_SYSLOG_SIZE
     int "Roottask log buffer size (bytes)"
-    default 1048576
+    default 131072
+    range 4096 16777216
     help
-      Size of the roottask ring buffer for diagnostic messages.
+      Size of the roottask ring buffer for diagnostic messages.  It is
+      part of roottask's image, so it comes out of the boot heap, which
+      cannot grow.  It need not be a power of two; the oldest bytes
+      are overwritten when it is full.
       All roottask log output is stored here and can be read as
       /sys/log (mode 0400, root only).  Trace messages are made only
       when booted with -vv, so a crash report from any other boot has
-      none.
+      none.  A boot to the login prompt logs about 12 KB, or 100 KB with
+      -vv; to keep more of a -vv boot, raise this.
 
-      Default: 1048576 (1 MiB).
+      Default: 131072 (128 KiB).
 
 config ROOTTASK_SYSLOG_STDOUT
     bool "Echo roottask log to console"
