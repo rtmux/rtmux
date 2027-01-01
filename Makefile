@@ -208,13 +208,14 @@ initramfs: $(INITRAMFS_CPIO)
 # binaries don't haunt the next archive, and writes the CPIO via a
 # tempfile so an interrupted run never leaves a half-written archive
 # at the canonical path.
+#
+# The archive stays in RAM for good, so no ELF in it keeps debug data; the ones
+# under $(OUT) do, for gdb and addr2line.
 $(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
 	$(msg) MKDIR $(INITRAMFS_DIR)/
 	$(Q)rm -rf $(INITRAMFS_DIR)
 	$(Q)mkdir -p $(INITRAMFS_DIR)/boot $(INITRAMFS_DIR)/lib $(INITRAMFS_DIR)/sbin
 	$(Q)cp $(ROOTTASK_BIN) $(INITRAMFS_DIR)/boot/
-	$(Q)cp $(ROOTTASK_BIN) $(INITRAMFS_DIR)/sbin/coresrv
-	$(Q)cp $(ROOTTASK_BIN) $(INITRAMFS_DIR)/sbin/namesrv
 	$(Q)cp $(LIBC_SO) $(INITRAMFS_DIR)/lib/
 	$(Q)cp $(LDSO_SO) $(INITRAMFS_DIR)/lib/
 	$(Q)ln -sf ld-rtmux.so $(INITRAMFS_DIR)/lib/ld.so.1
@@ -231,6 +232,11 @@ ifeq ($(CONFIG_LKL_SERVERS),y)
 endif
 	$(Q)$(MAKE) -C userland install
 	$(Q)$(MAKE) -C tests/userland install
+	$(msg) STRIP $(INITRAMFS_DIR)
+	$(Q)find $(INITRAMFS_DIR) -type f -exec sh -c 'for f; do \
+	    test "$$(head -c 4 "$$f" | od -An -tx1)" = " 7f 45 4c 46" || continue; \
+	    $(STRIP) --strip-debug "$$f" || exit 1; \
+	done' sh {} +
 	$(msg) BINLIST $(INITRAMFS_DIR)/bin.list
 	$(Q)LC_ALL=C ls -A $(INITRAMFS_DIR)/bin > $(INITRAMFS_DIR)/bin.list
 ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
@@ -590,13 +596,15 @@ check-kcall-layouts: all
 	$(Q)$(PYTHON) scripts/check-kcall-layouts.py --self-test
 	$(Q)$(PYTHON) scripts/check-kcall-layouts.py --kernel "$(KERNEL_BIN)" --roottask "$(OUT)/servers/roottask/roottask"
 
-# Text, data and bss of the kernel, roottask and libc.so against
-# docs/size-baseline.txt; any section growing past its percentage fails.
+# Text, data and bss of the kernel, roottask and libc.so, and the size of the
+# boot image, against docs/size-baseline.txt; any growing past its percentage
+# fails.
 check-size-budget: all
 	$(msg) CHECK "binary size budget"
 	$(Q)$(PYTHON) scripts/check-size-budget.py --self-test
 	$(Q)$(PYTHON) scripts/check-size-budget.py --size "$(SIZE)" \
-	    --kernel "$(KERNEL_BIN)" --roottask "$(ROOTTASK_BIN)" --libc "$(LIBC_SO)"
+	    --kernel "$(KERNEL_BIN)" --roottask "$(ROOTTASK_BIN)" --libc "$(LIBC_SO)" \
+	    --initramfs "$(INITRAMFS_CPIO)"
 
 check-make-target-names:
 	$(msg) CHECK "make target naming"

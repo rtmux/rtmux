@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Fail when the kernel, roottask or libc.so grew past the recorded baseline.
+"""Fail when the kernel, roottask, libc.so or the boot image grew past the
+recorded baseline.
 
 The baseline is docs/size-baseline.txt: per binary, a growth limit in percent
 and the text, data and bss sizes `size` reports.  Each section is compared on
-its own, so a gain in text cannot hide behind a loss in bss.  Growth of more
-than the limit fails. So does a shrink of more than the limit, which asks for
-the baseline to be lowered so a later regression is measured from the new
-floor; a smaller shrink passes with that note.
+its own, so a gain in text cannot hide behind a loss in bss.  The row of
+initramfs.cpio holds the size of the file instead.  Growth of more than the
+limit fails. So does a shrink of more than the limit, which asks for the
+baseline to be lowered so a later regression is measured from the new floor; a
+smaller shrink passes with that note.
 
 The baseline also names the sha256 of the `.config` it was taken from, as a
 `config sha256:HEX` line; a build of any other configuration is refused rather
 than compared, as the instruction-count gate does.
 
 usage: check-size-budget.py --size TOOL --kernel ELF --roottask ELF
-                            --libc SO [--baseline FILE] [--config FILE]
+                            --libc SO --initramfs CPIO [--baseline FILE]
+                            [--config FILE]
        check-size-budget.py --self-test
 """
 import contextlib
@@ -27,6 +30,7 @@ import sys
 import tempfile
 
 SECTIONS = ("text", "data", "bss")
+IMAGE = "initramfs.cpio"
 
 
 def load_baseline(path):
@@ -40,18 +44,20 @@ def load_baseline(path):
             if line[0] == "config" and len(line) == 2:
                 base_cfg = line[1]
                 continue
-            if len(line) != 5:
-                raise SystemExit(f"{path}:{n}: want name pct text data bss")
+            cols = ("bytes",) if line[0] == IMAGE else SECTIONS
+            want = " ".join(("name pct", *cols))
+            if len(line) != 2 + len(cols):
+                raise SystemExit(f"{path}:{n}: want {want}")
             if line[0] in base:
                 raise SystemExit(f"{path}:{n}: duplicate row {line[0]}")
             try:
                 pct = float(line[1])
                 sizes = [int(v) for v in line[2:]]
             except ValueError:
-                raise SystemExit(f"{path}:{n}: want name pct text data bss as numbers")
+                raise SystemExit(f"{path}:{n}: want {want} as numbers")
             if not math.isfinite(pct) or pct < 0 or min(sizes) < 0:
                 raise SystemExit(f"{path}:{n}: bad percentage or size")
-            base[line[0]] = (pct, dict(zip(SECTIONS, sizes)))
+            base[line[0]] = (pct, dict(zip(cols, sizes)))
     return base, base_cfg
 
 
@@ -69,10 +75,17 @@ def measure(size_tool, path):
         raise SystemExit(f"size-budget: cannot read the sizes of {path}: {e}")
 
 
+def image_size(path):
+    try:
+        return {"bytes": os.path.getsize(path)}
+    except OSError as e:
+        raise SystemExit(f"size-budget: cannot read the size of {path}: {e}")
+
+
 def compare(name, limit, base, got):
     rc = 0
-    for sec in SECTIONS:
-        have, want = got[sec], base[sec]
+    for sec, want in base.items():
+        have = got[sec]
         grew = have - want
         allowed = want * limit / 100.0
         if grew > allowed:
@@ -95,7 +108,7 @@ def compare(name, limit, base, got):
 def self_test():
     base = {"text": 1000, "data": 100, "bss": 0}
 
-    def quiet(got):
+    def quiet(got, base=base):
         # the cases below report as a real run does; keep that out of the log
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -105,7 +118,8 @@ def self_test():
     bad = quiet({"text": 1021, "data": 100, "bss": 0})
     bss = quiet({"text": 1000, "data": 100, "bss": 1})
     for text in ("k nan 1 1 1\n", "k -1 1 1 1\n", "k 2 1 1 1\nk 2 1 1 1\n",
-                 "k 2 x 1 1\n", "k 2 1 1 -1\n"):
+                 "k 2 x 1 1\n", "k 2 1 1 -1\n", "k 2 1\n",
+                 f"{IMAGE} 2 1 1 1\n", f"{IMAGE} 2 x\n"):
         with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
             f.write(text)
             f.flush()
@@ -117,7 +131,18 @@ def self_test():
         return 1
     low = quiet({"text": 979, "data": 100, "bss": 0})
     near = quiet({"text": 981, "data": 100, "bss": 0})
-    if ok != 0 or bad != 1 or bss != 1 or low != 1 or near != 0:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write(f"{IMAGE} 2 1000\n")
+        f.flush()
+        image = load_baseline(f.name)[0][IMAGE][1]
+    with tempfile.NamedTemporaryFile("wb") as f:
+        f.write(bytes(1020))
+        f.flush()
+        fits = quiet(image_size(f.name), image)
+        f.write(b"x")
+        f.flush()
+        over = quiet(image_size(f.name), image)
+    if (ok, bad, bss, low, near, fits, over) != (0, 1, 1, 1, 0, 0, 1):
         print("size-budget: self-test failed", file=sys.stderr)
         return 1
     print("size-budget: self-test ok")
@@ -133,12 +158,12 @@ def main(argv):
     args = argv[1:]
     while args:
         k = args.pop(0)
-        if k not in ("--size", "--kernel", "--roottask", "--libc", "--baseline",
-                     "--config") or not args:
+        if k not in ("--size", "--kernel", "--roottask", "--libc", "--initramfs",
+                     "--baseline", "--config") or not args:
             print(__doc__, file=sys.stderr)
             return 2
         opts[k] = args.pop(0)
-    for k in ("--size", "--kernel", "--roottask", "--libc"):
+    for k in ("--size", "--kernel", "--roottask", "--libc", "--initramfs"):
         if k not in opts:
             print(__doc__, file=sys.stderr)
             return 2
@@ -155,10 +180,10 @@ def main(argv):
               file=sys.stderr)
         return 1
     paths = {"kernel": opts["--kernel"], "roottask": opts["--roottask"],
-             "libc.so": opts["--libc"]}
+             "libc.so": opts["--libc"], IMAGE: opts["--initramfs"]}
     rc = 0
     for name in sorted(set(base) - set(paths)):
-        print(f"size-budget: baseline row {name} names no binary", file=sys.stderr)
+        print(f"size-budget: baseline row {name} names nothing measured", file=sys.stderr)
         rc = 1
     for name, path in paths.items():
         if name not in base:
@@ -166,7 +191,8 @@ def main(argv):
             rc = 1
             continue
         limit, sizes = base[name]
-        rc |= compare(name, limit, sizes, measure(opts["--size"], path))
+        got = image_size(path) if name == IMAGE else measure(opts["--size"], path)
+        rc |= compare(name, limit, sizes, got)
     return rc
 
 

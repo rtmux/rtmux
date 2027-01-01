@@ -6170,11 +6170,13 @@ The rows below are the segments gated so far:
   so that none merge. roottask keeps a process's anonymous memory as one list in
   address order and finds the first run of a request through an index by offset
   (`struct pmem_index`, `servers/roottask/mem/mm-memobj.c`), so the two rows are
-  69396 and 71686: 14 instructions for each further mapping, or 21 when the page
+  69397 and 71687: 14 instructions for each further mapping, or 21 when the page
   lies below the kept ones, whose index entries then move. Before the index each
   request walked the list from the head, and the first row read 217169, about
   3690 for each mapping kept. A sample of either row takes about 0.14 ms, under
-  the 1 ms clock period.
+  the 1 ms clock period. Both rose by 1, and `pte-map-256k` fell by 38 and
+  `pte-unmap-256k` by 21, when the boot archive lost its debug data: a smaller
+  archive leaves other physical pages free.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6812,9 +6814,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 90711
-p99-count: 90711
-budget-count: 90711
+max-count: 90673
+p99-count: 90673
+budget-count: 90673
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6831,9 +6833,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 38893
-p99-count: 38893
-budget-count: 38893
+max-count: 38872
+p99-count: 38872
+budget-count: 38872
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6869,9 +6871,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 69396
-p99-count: 69396
-budget-count: 69396
+max-count: 69397
+p99-count: 69397
+budget-count: 69397
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6888,9 +6890,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 71686
-p99-count: 71686
-budget-count: 71686
+max-count: 71687
+p99-count: 71687
+budget-count: 71687
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7553,6 +7555,11 @@ by one, so growth in text is not hidden by a smaller bss. A shrink past the
 same percentage fails too, so the baseline is lowered and a later regression is
 measured from the new floor; a smaller shrink passes with a note.
 
+The size of `build/initramfs.cpio` has a row too, as the whole archive stays in
+RAM. The build strips debug data from every ELF in it; without that step the
+archive more than doubles. The limit is 5 percent, about 240 KB, since the
+archive also carries the test programs, which grow with every test added.
+
 The baseline was taken from the defconfig build with the CI-pinned xPack GCC
 15.2.0. Two builds, the second a forced full rebuild (`make -Bj`), gave
 byte-identical sizes, so build-to-build noise is zero and the percentage only
@@ -7566,8 +7573,9 @@ whose 128-bit shifts would need libgcc; those and the rest of the kernel are
 them when the sha256 of `.config` is not the baseline's, so a build of another
 configuration is re-baselined or rebuilt, not compared. To re-baseline after an
 intended change, run `make check-size-budget`, copy the sizes from
-`riscv-none-elf-size` into `docs/size-baseline.txt` in the same change, and
-state the reason in the commit message. When the configuration changed, the
+`riscv-none-elf-size` (for the archive, the bytes the gate prints) into
+`docs/size-baseline.txt` in the same change, and state the reason in the commit
+message. When the configuration changed, the
 gate stops at the `.config` check before it compares anything: put the new
 `sha256sum .config` in the `config` line and run it again to see the sizes.
 
