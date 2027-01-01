@@ -39,7 +39,9 @@ Additional request payload is copied with `ioserv_msgread()` /
 Replies use `IOSERV_PTR()`, `IOSERV_NPARTS()`, `msg_reply()`, or
 `IOSERV_NOREPLY` according to the existing ioserv contract.
 
-`read` and `write` must clamp or reject client sizes before copying. `pread` /
+`read` and `write` must clamp or reject client sizes before copying. What
+libc does with a reply count above the request is in `docs/vfs-contract.md`
+(Transport). `pread` /
 `pwrite` style requests use `_IO_XTYPE_OFFSET`; normal requests update the OCB
 position only after a successful operation. `sync` is either a real backend
 flush, as in `lkl-fsd`, or an explicit no-op for read-only/in-memory services,

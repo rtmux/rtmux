@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include <sys/iomsg.h>
+#include "io-count.h"
 
 ssize_t pread(int fd, void *buff, size_t nbytes, off_t offset)
 {
@@ -39,7 +40,9 @@ ssize_t pread(int fd, void *buff, size_t nbytes, off_t offset)
     msg.read.zero = 0;
     msg.xoffset.offset = offset;
 
-    return msg_send(fd, &msg,
-                    offsetof(struct read_offset, xoffset) + sizeof msg.xoffset,
-                    buff, nbytes);
+    return __libc_io_count(
+        msg_send(fd, &msg,
+                 offsetof(struct read_offset, xoffset) + sizeof msg.xoffset,
+                 buff, nbytes),
+        nbytes);
 }

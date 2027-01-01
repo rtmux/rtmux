@@ -38,9 +38,11 @@ ssize_t readlink(const char *path, char *buf, size_t bufsize)
 
     /* path_len is the service's count of target bytes: some count a terminating
      * NUL and some do not, and zero means it sent a string alone. The target is
-     * the bytes before any NUL in that count, which readlink() returns without
-     * a NUL of its own. The scan stays within the reply buffer whatever the
-     * service claims.
+     * the bytes before any NUL in that count: readlink() returns their number,
+     * and adds a NUL after them only when the buffer has room. The scan stays
+     * within the reply buffer whatever the service claims: readlink bounds this
+     * count to the reply buffer before it scans, and fails ENAMETOOLONG above
+     * it.
      */
     room = msg.r.path_len ? msg.r.path_len : sizeof msg.path;
     if (room > sizeof msg.path) {

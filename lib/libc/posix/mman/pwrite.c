@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include <sys/iomsg.h>
+#include "io-count.h"
 
 ssize_t pwrite(int fd, const void *buff, size_t nbytes, off_t offset)
 {
@@ -43,5 +44,5 @@ ssize_t pwrite(int fd, const void *buff, size_t nbytes, off_t offset)
     SETIOV(iov + 0, &msg,
            offsetof(struct write_offset, xoffset) + sizeof msg.xoffset);
     SETIOV(iov + 1, buff, nbytes);
-    return msg_sendv(fd, iov, 2, 0, 0);
+    return __libc_io_count(msg_sendv(fd, iov, 2, 0, 0), nbytes);
 }

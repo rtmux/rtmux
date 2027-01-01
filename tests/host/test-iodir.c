@@ -136,7 +136,10 @@ int main(void)
             break;
         }
         errno = 0;
-        assert(!readdir(dir) && (errno == EIO || errno == EOVERFLOW));
+        /* Case 5 is a count above the buffer. The production _readx fails
+         * that with EIO; the stub passes it on to reach readdir's own
+         * EOVERFLOW check. */
+        assert(!readdir(dir) && errno == (i == 5 ? EOVERFLOW : EIO));
     }
 
     _Alignas(struct dirent) char entry[64];

@@ -6,9 +6,11 @@
  */
 
 #include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <sys/iomsg.h>
 #include <sys/uio.h>
+#include "io-count.h"
 
 ssize_t _readx(int fd,
                void *buff,
@@ -20,7 +22,12 @@ ssize_t _readx(int fd,
     iov_t iov[2];
     struct _io_read msg;
 
-    if ((int) xdatalen < 0) {
+    /* The reply fills xdata, then buff: a count is good up to their sum. A sum
+     * above INT32_MAX is refused before the request is sent, as read refuses
+     * such an nbytes: the kernel holds a receive length in 32 bits, and the sum
+     * can neither overflow size_t nor exceed SSIZE_MAX within that bound.
+     */
+    if (nbytes > INT32_MAX || xdatalen > INT32_MAX - nbytes) {
         errno = EINVAL;
         return -1;
     }
@@ -34,5 +41,7 @@ ssize_t _readx(int fd,
     SETIOV(iov + 1, buff, nbytes);
     SETIOV(iov + 0, xdata, xdatalen);
 
-    return msg_sendv(fd, (void *) &msg, -(int) sizeof msg, iov, 2);
+    return __libc_io_count(
+        msg_sendv(fd, (void *) &msg, -(int) sizeof msg, iov, 2),
+        nbytes + xdatalen);
 }

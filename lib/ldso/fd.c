@@ -10,11 +10,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdint.h>
 
 #include <sys/iomsg.h>
 #include <sys/rtmux-core.h>
 
 #include "close-fd.h"
+#include "io-count.h"
 
 /* AT_FDCWD: "current working directory" sentinel for *at() functions. RTMux
  * does not define this yet; use the POSIX standard value.
@@ -55,13 +57,20 @@ ssize_t rtmux_ldso_read(int fd, void *buf, size_t nbytes)
     msg.i.nbytes = nbytes;
     msg.i.xtype = _IO_XTYPE_NONE;
     msg.i.zero = 0;
-    return msg_send(fd, &msg.i, sizeof msg.i, buf, nbytes);
+    return __libc_io_count(msg_send(fd, &msg.i, sizeof msg.i, buf, nbytes),
+                           nbytes);
 }
 
 ssize_t rtmux_ldso_write(int fd, const void *buf, size_t nbytes)
 {
     io_write_t msg;
     iov_t iov[2];
+
+    /* The wire count is an int32_t while the iov carries the whole buffer. */
+    if (nbytes > INT32_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
 
     msg.i.type = _IO_WRITE;
     msg.i.combine_len = sizeof msg.i;
@@ -70,7 +79,7 @@ ssize_t rtmux_ldso_write(int fd, const void *buf, size_t nbytes)
     msg.i.zero = 0;
     SETIOV(iov + 0, &msg.i, sizeof msg.i);
     SETIOV(iov + 1, buf, nbytes);
-    return msg_sendv(fd, iov, 2, 0, 0);
+    return __libc_io_count(msg_sendv(fd, iov, 2, 0, 0), nbytes);
 }
 
 ssize_t rtmux_ldso_pread(int fd, void *buf, size_t nbytes, off_t offset)
@@ -86,7 +95,7 @@ ssize_t rtmux_ldso_pread(int fd, void *buf, size_t nbytes, off_t offset)
     msg.rd.i.xtype = _IO_XTYPE_OFFSET;
     msg.rd.i.zero = 0;
     msg.xoff.offset = offset;
-    return msg_send(fd, &msg, sizeof msg, buf, nbytes);
+    return __libc_io_count(msg_send(fd, &msg, sizeof msg, buf, nbytes), nbytes);
 }
 
 int rtmux_ldso_fstat(int fd, struct stat *sb)

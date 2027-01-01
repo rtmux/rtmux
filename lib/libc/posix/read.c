@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <sys/iomsg.h>
+#include "io-count.h"
 #include "signal-state.h"
 
 ssize_t read(int fd, void *buff, size_t nbytes)
@@ -30,5 +31,5 @@ ssize_t read(int fd, void *buff, size_t nbytes)
     __libc_wait_enter(&w);
     r = msg_send(fd, &msg.i, sizeof msg.i, buff, nbytes);
     __libc_wait_exit(&w);
-    return r;
+    return __libc_io_count(r, nbytes);
 }

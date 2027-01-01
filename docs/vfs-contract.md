@@ -15,7 +15,17 @@ Directory reads return whole records. Each `d_reclen` covers the header,
 the NUL-terminated name and any padding or extras. Successive headers must
 be aligned for `struct dirent`. The name length excludes the terminator.
 Libc also accepts older procfs records that counted it. A malformed reply
-fails the read with EIO, and an oversized reply fails with EOVERFLOW.
+fails the read with EIO, and so does a count above the buffer the read asked
+to fill, when one reaches libc.
+
+Libc trusts no read or write count past its request. The kernel clamps a
+read's count to the client's reply buffer only when the reply is sent with
+parts, and never clamps a write's, so a service can answer either with any
+count. libc's `read`, `write`, `pread`, `pwrite` and `_readx`, and the
+dynamic loader's read, write and pread, fail with EIO when the count that
+reaches them exceeds the bytes asked for, or is negative without being -1.
+stdio takes a successful count as the bytes in its buffer or the bytes
+written, so it gets that failure and marks the stream in error instead.
 
 ## Namespace Policy
 

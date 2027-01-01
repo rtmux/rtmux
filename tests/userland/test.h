@@ -104,6 +104,7 @@ void test_vi_save_shm(void);
 void test_vi_save_ext4(void);
 void test_native_file_io(void);
 void test_native_io_boundaries(void);
+void test_io_reply_count(void);
 int spawn_echo_child(const char *tag);
 int spawn_bigargs_child(int argc, char *argv[]);
 void test_posix_cap_boundary(void);
