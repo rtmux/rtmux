@@ -75,10 +75,10 @@ void proc_reaper_pass(void)
                                        PROC_CODE_TERM, suspect[i]);
     }
     suspects = 0;
-    for (unsigned n = 0; n < ROOT_PROCESS_MAX && asked < REAPER_BATCH; n++) {
+    for (unsigned n = 0; n < root_slot_limit() && asked < REAPER_BATCH; n++) {
         pid_t pid = root_slot_pid(next);
 
-        next = (next + 1) % ROOT_PROCESS_MAX;
+        next = next + 1 < root_slot_limit() ? next + 1 : 0;
         if (pid <= ROOTTASK_PID)
             continue;
         asked++;

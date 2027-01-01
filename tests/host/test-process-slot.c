@@ -40,10 +40,14 @@ typedef struct {
     int sess_fd;
     siginfo_t siginfo;
 } root_proc_info_t;
-#define root_proc(pid) (&root_process[(pid) % ROOT_PROCESS_MAX])
+#define ROOT_PINDEX(pid) ((unsigned) (pid) % ROOT_PROCESS_MAX)
+#define root_proc(pid) (&root_process[ROOT_PINDEX(pid)])
 #define atomic_add_value(p, n) __atomic_fetch_add(p, n, __ATOMIC_RELAXED)
+extern unsigned root_slot_top;
 static void proc_slot_tag(root_process_t *p, pid_t pid)
 {
+    /* A walk must be able to reach a slot before it can be seen. */
+    assert(ROOT_PINDEX(pid) < root_slot_top);
     p->pid = pid;
     if (pid)
         p->exec_gen++;
@@ -90,6 +94,7 @@ int main(void)
 {
     session_t old = {.links = 1}, next = {.links = 1};
     root_process_init(2, 1);
+    assert(root_slot_top == ROOT_PINDEX(2) + 1);
     root_proc(2)->session = &old;
     root_proc(2)->lock = &old;
     root_proc(2)->debug_name = malloc(8);
@@ -109,7 +114,13 @@ int main(void)
     assert(root_process_fini(4) == &next && next.links == 1);
     proc_session_unref(&next);
     assert(!root_process_fini(4));
-    assert(next.links == 0 && reaps == 2 && frees == 2);
+    /* The mark keeps to the highest slot claimed, and never falls. */
+    root_process_init(3, 1);
+    assert(root_slot_top == 2);
+    assert(!root_process_fini(3));
+    root_process_init(2, 1);
+    assert(!root_process_fini(2) && root_slot_top == 2);
+    assert(next.links == 0 && reaps == 4 && frees == 4);
     puts("process-slot-test: PASS");
     return 0;
 }

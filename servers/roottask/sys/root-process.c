@@ -27,6 +27,8 @@
  */
 root_process_t root_process[ROOT_PROCESS_MAX];
 
+unsigned root_slot_top;
+
 /* Serializes slot init against slot fini. The kernel frees a pid's index when
  * it destroys the process, which is before roottask calls root_process_fini for
  * it, so a new process can be created at the same index (pid + 4096) while the
@@ -245,6 +247,9 @@ void root_process_init(pid_t pid, pid_t parent_pid)
     pthread_mutex_lock(&slot_lock);
     if (tmp->pid)
         sep = root_process_release(tmp);
+    if (ROOT_PINDEX(pid) >= root_slot_top)
+        __atomic_store_n(&root_slot_top, ROOT_PINDEX(pid) + 1,
+                         __ATOMIC_RELEASE);
     proc_slot_tag(tmp, pid);
     tmp->parent_pid = parent_pid;
     tmp->pgrp = pid;

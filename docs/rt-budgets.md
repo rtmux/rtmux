@@ -6129,6 +6129,9 @@ The rows below are the segments gated so far:
   began to keep a signal the channel has no room for: `signal_post_locked` now
   looks at the target's kept set before it asks the kernel, and
   `kext_signal_deliver` checks whether the notification was queued.
+  It rose by 2 when roottask's walks of its process slots came
+  to end at the highest slot used: the walk for a group is in the function that
+  also serves one pid, which now saves one more register.
 - semaphore round trip on a shared chain (`sync-roundtrip-shared-chain`): the
   semaphore round trip with a third thread waiting on a semaphore 2048 bytes
   away in the same page. The chain index takes key bits 4 to 10 exclusive-or'd
@@ -6828,9 +6831,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 15552
-p99-count: 15552
-budget-count: 15552
+max-count: 15554
+p99-count: 15554
+budget-count: 15554
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

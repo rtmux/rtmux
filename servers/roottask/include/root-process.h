@@ -299,6 +299,19 @@ static inline root_process_t *root_proc(pid_t pid)
     return &root_process[ROOT_PINDEX(pid)];
 }
 
+/* One past the highest slot a process has ever claimed: a walk of the table
+ * ends there. It only grows, and it grows before the slot is tagged, so a walk
+ * that asks again at each step meets every process a walk of all slots would.
+ * The kernel gives a new process the lowest free index, so this is about the
+ * most processes there have been at once.
+ */
+extern unsigned root_slot_top;
+
+static inline unsigned root_slot_limit(void)
+{
+    return __atomic_load_n(&root_slot_top, __ATOMIC_ACQUIRE);
+}
+
 /* The pid that slot i of root_process[] is tagged with, or 0, read without a
  * lock, for a walk of the table: only a hint, which root_proc_lock(pid)
  * confirms.
