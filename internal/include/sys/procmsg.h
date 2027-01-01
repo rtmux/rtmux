@@ -715,6 +715,10 @@ enum {
  * answers as EXIT_MARK_STAGE does. WAITSTOP_GATE and WAITSTOP_STAGE: the same
  * for the pid's first DEVCTL_PROC_WAITSTOP, held before roottask takes the
  * target's lock.
+ *
+ * SLOT_CHUNK_FAIL: with arg2 1, memory for a new chunk of process slots is
+ * refused, until arg2 0; with arg2 -1 it succeeds if one was refused since the
+ * last arm (EBUSY if not).
  */
 #define PGRP_DEBUG_SELECTORS(W, S)    \
     W(PGRP_WINDOW_NONE, 0)            \
@@ -760,7 +764,8 @@ enum {
     S(PGRP_DEBUG_RLIMIT_ENTRY_GATE, 30) \
     S(PGRP_DEBUG_RLIMIT_ENTRY_STAGE, 31) \
     S(PGRP_DEBUG_WAITSTOP_GATE, 32)     \
-    S(PGRP_DEBUG_WAITSTOP_STAGE, 33)
+    S(PGRP_DEBUG_WAITSTOP_STAGE, 33) \
+    S(PGRP_DEBUG_SLOT_CHUNK_FAIL, 34)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

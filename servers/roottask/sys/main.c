@@ -198,7 +198,7 @@ int roottask_main(int argc, char **argv)
     {
         roottask_prp = (process_t *) syscall_priv(__KSYS_PRIV_SELF_PRP, NULL);
 
-        /* Claim roottask's own root_process[] slot. Subsequent path_init,
+        /* Claim roottask's own process slot. Subsequent path_init,
          * proc_dispatch_init etc. write to root_proc(ROOTTASK_PID)->{root,cwd,
          * events,wap}, so the slot must exist before any of those run. roottask
          * is pid 1; it has no parent (parent_pid = 0).

@@ -17192,6 +17192,7 @@ void test_vfs(void)
     test_sysfs_open_stress();
     test_spawn_concurrent();
     test_orphan_exit();
+    test_slot_chunk();
     test_malloc_growth();
     test_posix_errno_corners();
     test_posix_access_and_path_corners();

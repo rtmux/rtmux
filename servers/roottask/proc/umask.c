@@ -33,10 +33,12 @@ int proc_umask(ioserv_context_t *ctp, proc_umask_t *msg)
     case _PROC_UMASK_GET:
     case _PROC_UMASK_SET: {
         pid_t target_pid = msg->i.pid ? (pid_t) msg->i.pid : ctp->info.pid;
-        root_process_t *tmp = root_proc(target_pid);
+        root_process_t *tmp;
+
         if (!(prp = root_proc_lock(target_pid))) {
             return ESRCH;
         }
+        tmp = root_proc(target_pid);
         old_umask = tmp->umask;
         if (msg->i.subtype == _PROC_UMASK_SET) {
             if (msg->i.pid != 0 && !proc_isaccess(prp, &ctp->info)) {

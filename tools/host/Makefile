@@ -190,6 +190,7 @@ pgrp-table-test_FLAGS = $(HOST_CPPFLAGS) -I../../servers/roottask/include $(HOST
 
 HOST_TESTS += process-slot-test
 process-slot-test_DEPS = ../../servers/roottask/sys/root-process.c \
+                         ../../servers/roottask/include/root-table.h \
                          ../../servers/roottask/include/root-mutex.h
 process-slot-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS) -pthread
 

@@ -49,9 +49,8 @@ enum root_cleanup {
 /* The most default-size thread stacks one process keeps cached: two cover a
  * create+join loop and a pair of workers, and bound the memory a process holds
  * for them to two stacks (2 x (512 KiB + guard page)). The cache is a pool of
- * ROOT_STACK_CACHE_PROCS records, not a field of every slot below: roottask's
- * image is carved from the kernel heap, and 4096 slots of cache would cost it
- * 192 KiB.
+ * ROOT_STACK_CACHE_PROCS records, not a field of every slot below, as few
+ * processes keep any.
  */
 #define ROOT_STACK_CACHE_MAX 2
 #define ROOT_STACK_CACHE_PROCS 64
@@ -67,10 +66,10 @@ enum root_cleanup {
  * kernel-allocated process_t at all. Moving these fields into a roottask-owned,
  * roottask-VA struct removes one whole class of cross-boundary deref.
  *
- * Storage: a fixed-size array "root_process[]" of ROOT_PROCESS_MAX entries in
- * roottask's BSS, indexed by PINDEX(pid) = (pid & 0xfff). This matches the
- * kernel's PID_MASK in macros.h: every live process has a unique slot index,
- * and slots are reused across pid generations.
+ * Storage: a table of ROOT_PROCESS_MAX slots, in chunks (root-table.h), indexed
+ * by PINDEX(pid) = (pid & 0xfff). This matches the kernel's PID_MASK in
+ * macros.h: every live process has a unique slot index, and slots are reused
+ * across pid generations.
  *
  * The "pid" field of each slot is a sanity tag — it stores the full pid (gen |
  * index) of whichever process currently occupies the slot, or 0 when the slot
@@ -281,45 +280,7 @@ typedef struct root_process_entry {
     char *debug_name;
 } root_process_t;
 
-/* 4096 = PID_MASK+1, matching kernel/include/core/macros.h's PINDEX(). Bumping
- * this requires a coordinated bump of PID_MASK on the kernel side.
- */
-#define ROOT_PROCESS_MAX 4096
-#define ROOT_PINDEX(pid) ((unsigned) (pid) & 0xfff)
-
-extern root_process_t root_process[ROOT_PROCESS_MAX];
-
-/* Resolve a pid to its root_process_t slot.
- *
- * Returns the slot pointer unconditionally; the slot may belong to a different
- * generation if the caller is racing process death.
- */
-static inline root_process_t *root_proc(pid_t pid)
-{
-    return &root_process[ROOT_PINDEX(pid)];
-}
-
-/* One past the highest slot a process has ever claimed: a walk of the table
- * ends there. It only grows, and it grows before the slot is tagged, so a walk
- * that asks again at each step meets every process a walk of all slots would.
- * The kernel gives a new process the lowest free index, so this is about the
- * most processes there have been at once.
- */
-extern unsigned root_slot_top;
-
-static inline unsigned root_slot_limit(void)
-{
-    return __atomic_load_n(&root_slot_top, __ATOMIC_ACQUIRE);
-}
-
-/* The pid that slot i of root_process[] is tagged with, or 0, read without a
- * lock, for a walk of the table: only a hint, which root_proc_lock(pid)
- * confirms.
- */
-static inline pid_t root_slot_pid(unsigned i)
-{
-    return __atomic_load_n(&root_process[i].pid, __ATOMIC_RELAXED);
-}
+#include "root-table.h"
 
 /* cleanup of pid's slot (enum root_cleanup) read without root_proc_lock(pid),
  * as a hint.
@@ -358,7 +319,10 @@ bool root_proc_record_take(pid_t pid, int code, siginfo_t *out);
  */
 pid_t root_process_pgrp(const root_process_t *p);
 
-void root_process_init(pid_t pid, pid_t parent_pid); /* claim slot at create */
+int root_process_init(pid_t pid, pid_t parent_pid); /* claim slot at create */
+#ifdef CONFIG_DEBUG_INJECT
+int root_process_chunk_fail_arm(int arg); /* PGRP_DEBUG_SLOT_CHUNK_FAIL */
+#endif
 void root_process_boot_session(pid_t pid); /* give pid a session it leads */
 
 /* Release the slot at destroy; the caller drops the session returned. */

@@ -5967,7 +5967,8 @@ The rows below are the segments gated so far:
   to be bound at link time, which saves the three instructions of a PLT entry
   per call, and to 9274 with the timer-disarm-earliest rows (902 and 920), again
   by where the system's own timers fall, when the kernel's memory copy came to
-  move whole words;
+  move whole words. All six moved back, to 9281, 909 and 921, when roottask
+  came to keep its process slots in chunks;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -6024,7 +6025,9 @@ The rows below are the segments gated so far:
   wrapper (`__libc_untracked_lock`), as the create allocates. It rose by 15
   when `pthread_exit` came to tell the signal code it is leaving, before its
   cleanups and after its destructors (two calls that return at once when no
-  signal mask scope is open and no thread is leaving).
+  signal mask scope is open and no thread is leaving). It rose by
+  31, to 31673, when roottask came to keep its process slots in chunks, as each
+  lookup of a slot now loads the address of its chunk first.
   Each sample allocates three kernel objects, the thread and its timeout timer
   among them, and frees them again. A freed object stays in its type's pool
   unless the pool holds more than the most in use over the type's last 100
@@ -6131,7 +6134,8 @@ The rows below are the segments gated so far:
   `kext_signal_deliver` checks whether the notification was queued.
   It rose by 2 when roottask's walks of its process slots came
   to end at the highest slot used: the walk for a group is in the function that
-  also serves one pid, which now saves one more register.
+  also serves one pid, which now saves one more register. It rose by 9
+  more when roottask came to keep those slots in chunks.
 - semaphore round trip on a shared chain (`sync-roundtrip-shared-chain`): the
   semaphore round trip with a third thread waiting on a semaphore 2048 bytes
   away in the same page. The chain index takes key bits 4 to 10 exclusive-or'd
@@ -6211,6 +6215,10 @@ The rows below are the segments gated so far:
   by 1670 and `pte-unmap-256k` by 3340: 1670 for each record of a process that
   roottask asks the kernel for (`kext_proc_query`). `signal-self` fell by 4106
   and the donating round trip by 44 in the same change.
+  When roottask came to keep its process slots in chunks, each lookup of a slot
+  came to load the address of its chunk first: `pte-map-256k` rose by 25, to
+  82535, `pte-unmap-256k` by 67, to 32364, and both rows here by 155, to 56395
+  and 58685.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6246,7 +6254,7 @@ The rows below are the segments gated so far:
   and 1024 other timers armed far behind it. Disarming the earliest timer
   rebuilds the cached earliest deadline by a walk that stops at the first
   hardware timer of each of the wheel's sorted slots, so its count does not
-  grow with the armed count (902 with 1 other armed, 920 with 16, 128 and
+  grow with the armed count (909 with 1 other armed, 921 with 16, 128 and
   1024); disarming a timer behind the others walks nothing and costs 832 at
   any load. The arm rows put a timer in the middle of the others, which the
   sorted insert reaches by a walk from the slot's ends, so they grow (1027,
@@ -6546,9 +6554,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9274
-p99-count: 9274
-budget-count: 9274
+max-count: 9281
+p99-count: 9281
+budget-count: 9281
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6565,9 +6573,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9274
-p99-count: 9274
-budget-count: 9274
+max-count: 9281
+p99-count: 9281
+budget-count: 9281
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6679,9 +6687,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31642
-p99-count: 31642
-budget-count: 31642
+max-count: 31673
+p99-count: 31673
+budget-count: 31673
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6831,9 +6839,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 15554
-p99-count: 15554
-budget-count: 15554
+max-count: 15563
+p99-count: 15563
+budget-count: 15563
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6869,9 +6877,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 82510
-p99-count: 82510
-budget-count: 82510
+max-count: 82535
+p99-count: 82535
+budget-count: 82535
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6888,9 +6896,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32297
-p99-count: 32297
-budget-count: 32297
+max-count: 32364
+p99-count: 32364
+budget-count: 32364
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6926,9 +6934,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 56240
-p99-count: 56240
-budget-count: 56240
+max-count: 56395
+p99-count: 56395
+budget-count: 56395
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6945,9 +6953,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 58530
-p99-count: 58530
-budget-count: 58530
+max-count: 58685
+p99-count: 58685
+budget-count: 58685
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6983,9 +6991,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 902
-p99-count: 902
-budget-count: 902
+max-count: 909
+p99-count: 909
+budget-count: 909
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7002,9 +7010,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 920
-p99-count: 920
-budget-count: 920
+max-count: 921
+p99-count: 921
+budget-count: 921
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7021,9 +7029,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 920
-p99-count: 920
-budget-count: 920
+max-count: 921
+p99-count: 921
+budget-count: 921
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7040,9 +7048,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 920
-p99-count: 920
-budget-count: 920
+max-count: 921
+p99-count: 921
+budget-count: 921
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7358,7 +7366,7 @@ slots, whatever the armed count:
 
 | Armed timers besides the one disarmed | 1 | 16 | 128 | 1024 |
 | --- | --- | --- | --- | --- |
-| Disarm of the earliest timer | 902 | 920 | 920 | 920 |
+| Disarm of the earliest timer | 909 | 921 | 921 | 921 |
 | The walk alone | 84 | 90 | 90 | 90 |
 | Arm into the middle | 1027 | 1063 | 1315 | 3277 |
 | Clock interrupt that fires a timer (lowest of 40, not gated) | 1929 | 1983 | 1961 | 1983 |

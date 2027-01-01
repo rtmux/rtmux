@@ -6,9 +6,9 @@
  */
 
 /*
- * Backing storage for root_process[] — the roottask-side per-process state
- * array that holds fields previously parked in the kernel-half process_t (root,
- * cwd, events, wap).
+ * Backing storage for the process slots — the roottask-side per-process state
+ * that holds fields previously parked in the kernel-half process_t (root, cwd,
+ * events, wap).
  *
  * See servers/roottask/include/root-process.h for the rationale.
  */
@@ -16,16 +16,18 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
-#include <stdlib.h> /* free() — for tmp->debug_name */
+#include <stdlib.h>   /* free() — for tmp->debug_name */
+#include <sys/mman.h> /* PROT_* for roottask_mmap_anon_user */
 #include "externs.h"
 #include "root-process.h"
 #include "root-mutex.h"
 
-/* BSS-resident: 4096 * sizeof(root_process_t) ≈ 192 KiB of zeros at the end of
- * roottask's data segment. Cheap and avoids any allocator dependency for the
- * per-pid slot path.
+/* The first chunk, for roottask's own slot and the system's first processes:
+ * boot has no allocator yet when it claims that slot.
  */
-root_process_t root_process[ROOT_PROCESS_MAX];
+static root_process_t root_process_first[ROOT_CHUNK_SLOTS];
+root_process_t *root_process_chunk[ROOT_CHUNKS];
+root_process_t root_process_absent;
 
 unsigned root_slot_top;
 
@@ -38,7 +40,7 @@ unsigned root_slot_top;
  */
 static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Guards every root_process[].session pointer, and so the life of a session
+/* Guards every root_process_t.session pointer, and so the life of a session
  * reached through a slot: a leaf lock, so that a reader may hold any other
  * lock, and nothing is taken under it. Each store goes through
  * root_session_swap, or root_process_clear for a released slot, and the link a
@@ -53,7 +55,7 @@ static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
  */
 static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Guards every root_process[].siginfo, the status a wait reports: a leaf lock,
+/* Guards every root_process_t.siginfo, the status a wait reports: a leaf lock,
  * taken for each write of it and for a wait's check-and-take of a stop or
  * continue, which holds only the parent's lock while the writers hold the
  * child's. It inherits priority as session_lock does.
@@ -90,7 +92,7 @@ bool root_proc_record_take(pid_t pid, int code, siginfo_t *out)
     return same;
 }
 
-/* Guards every root_process[].debug_name pointer; a leaf lock (nothing else is
+/* Guards every root_process_t.debug_name pointer; a leaf lock (nothing else is
  * taken while it is held).
  */
 static pthread_mutex_t name_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -218,16 +220,75 @@ static session_t *root_process_release(root_process_t *tmp)
     return root_process_clear(tmp, pid);
 }
 
-/* Claim and initialize the root_process[] slot for a pid.
+#ifdef CONFIG_DEBUG_INJECT
+/* Whether a new chunk is refused its memory, and whether one was since the last
+ * arm (_PROC_JOBCTL_DEBUG, PGRP_DEBUG_SLOT_CHUNK_FAIL).
+ */
+static _Atomic bool chunk_fail, chunk_failed;
+
+/* Refuse memory to every new chunk (1) until disarmed (0), or with -1 ask
+ * whether one was refused since: EOK if so, EBUSY if not.
+ */
+int root_process_chunk_fail_arm(int arg)
+{
+    if (arg == -1)
+        return atomic_load(&chunk_failed) ? EOK : EBUSY;
+    if (arg != 0 && arg != 1)
+        return EINVAL;
+    if (arg)
+        atomic_store(&chunk_failed, false);
+    atomic_store(&chunk_fail, arg != 0);
+    return EOK;
+}
+
+static bool chunk_refused(void)
+{
+    if (!atomic_load(&chunk_fail))
+        return false;
+    atomic_store(&chunk_failed, true);
+    return true;
+}
+#else
+#define chunk_refused() false
+#endif
+
+/* Add the chunk of slot i if it is missing. The memory comes straight from the
+ * kernel, not from roottask's fixed heap, which 4096 processes would fill, and
+ * takes no lock of roottask: process creation calls this with roottask's
+ * address space locked for writing, which also makes it the only caller at a
+ * time.
+ * Return value: EOK, or ENOMEM with the chunk still missing.
+ */
+static int root_process_chunk_get(unsigned i)
+{
+    root_process_t **entry = &root_process_chunk[i / ROOT_CHUNK_SLOTS];
+    size_t size = sizeof root_process_first;
+    uintptr_t va = (uintptr_t) root_process_first;
+
+    if (*entry)
+        return EOK;
+    if (i >= ROOT_CHUNK_SLOTS) {
+        if (chunk_refused() ||
+            roottask_mmap_anon_user(size, PROT_READ | PROT_WRITE, &va) != EOK)
+            return ENOMEM;
+        memset((void *) va, 0, size);
+    }
+    __atomic_store_n(entry, (root_process_t *) va, __ATOMIC_RELEASE);
+    return EOK;
+}
+
+/* Claim and initialize the process slot for a pid.
  *
  * Clears any stale state left by a previous generation and records the pid and
  * its parent. Parameters:
  *   pid        : the process id whose slot to initialize
  *   parent_pid : the parent's pid (0 for roottask itself)
+ * Return value: EOK, or ENOMEM when the slot has no memory and is not claimed
+ * (never for roottask itself).
  */
-void root_process_init(pid_t pid, pid_t parent_pid)
+int root_process_init(pid_t pid, pid_t parent_pid)
 {
-    root_process_t *tmp = root_proc(pid);
+    root_process_t *tmp;
 
     /* Boot claims roottask's slot first, before anything has taken
      * session_lock: make it inherit priority then, not over a lock in use.
@@ -239,6 +300,11 @@ void root_process_init(pid_t pid, pid_t parent_pid)
     }
 
     session_t *sep = NULL;
+    int status = root_process_chunk_get(ROOT_PINDEX(pid));
+
+    if (status != EOK)
+        return status;
+    tmp = root_proc(pid);
 
     /* Wipe stale process state; the proc-mux lock belongs to the slot. A
      * previous generation whose fini has not run yet leaves its group first, or
@@ -256,6 +322,7 @@ void root_process_init(pid_t pid, pid_t parent_pid)
     pthread_mutex_unlock(&slot_lock);
     if (sep)
         proc_session_unref(sep);
+    return EOK;
 }
 
 /* The process group of p. A slot starts in its own group (root_process_init),
@@ -557,7 +624,7 @@ void root_process_boot_session(pid_t pid)
         crash();
 }
 
-/* Release the root_process[] slot for a pid.
+/* Release the process slot for a pid.
  *
  * Idempotent: only clears the slot if it still claims this pid, so a double
  * destroy (or a slot already reused) is harmless. Parameters:

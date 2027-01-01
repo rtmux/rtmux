@@ -691,6 +691,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_gate_stage(&procfs_waitstop_gate, arg2);
         if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
             return proc_spawn_no_loader_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_SLOT_CHUNK_FAIL)
+            return root_process_chunk_fail_arm(arg2);
         if ((unsigned) arg == PGRP_DEBUG_QUERY_STALL)
             return root_process_query_stall_arm(arg2, caller);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
