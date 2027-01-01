@@ -439,7 +439,7 @@ void ksys_manipulate(void *data)
     }
     shootdown_hold_note(sent, held);
     if (joined)
-        load_leave(adp, sent ? 1 : 0, 0);
+        load_leave(adp, sent && defer, sent && !defer, 0);
     manip->data.tlb_flush_pending = defer ? TLB_FLUSH_LOAD_DEFERRED : 0;
     SETKSTATUS(get_active_thread(get_cpunum()), r);
 }
@@ -456,7 +456,7 @@ void kext_icache_sync_all(void *data)
     bool sent = cpu_icache_sync_all();
 
     if (joined)
-        load_leave(adp, 0, sent ? 1 : 0);
+        load_leave(adp, 0, 0, sent ? 1 : 0);
     SETKSTATUS(get_active_thread(get_cpunum()), EOK);
 }
 
@@ -484,5 +484,5 @@ void mm_load_settle(process_t *prp)
         shootdowns = 1;
     if (icache_owed && cpu_icache_sync_all())
         icache = 1;
-    load_leave(adp, shootdowns, icache);
+    load_leave(adp, 0, shootdowns, icache);
 }
