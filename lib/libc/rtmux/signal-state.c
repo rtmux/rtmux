@@ -1290,6 +1290,34 @@ static int deliver_one(int signo)
     return deliver_one_as(signo, 0);
 }
 
+/* The lowest signal above after (0 to LIBC_NSIG) that is pending and not
+ * blocked, or 0. Caller holds state.lock.
+ */
+static int next_deliverable(int after)
+{
+    uint64_t set = (uint64_t) (state.pending.bits[1] & ~state.mask.bits[1])
+                       << 32 |
+                   (state.pending.bits[0] & ~state.mask.bits[0]);
+    int signo = 1;
+
+    if (after)
+        set &= ~1ULL << (after - 1);
+    if (!set)
+        return 0;
+
+    /* Halve down to the lowest bit: rv64g has no instruction that counts
+     * trailing zeros, and libc.so does not link libgcc, whose __ctzdi2 the
+     * compiler's builtin would call.
+     */
+    for (int half = 32; half; half >>= 1) {
+        if (!(set & ((1ULL << half) - 1))) {
+            set >>= half;
+            signo += half;
+        }
+    }
+    return signo;
+}
+
 /* drain — run any pending signals that aren't blocked. Caller holds the lock.
  * Loops because each delivery might unblock additional signals (mask is
  * restored after handler returns).
@@ -1335,16 +1363,21 @@ static void drain_sync(int sync, int own)
 
     do {
         progress = 0;
-        for (signo = 1; signo <= LIBC_NSIG; signo++) {
+        signo = 0;
+        for (;;) {
             /* An exec is being asked for: what is pending goes to the new
              * image, or is delivered when the exec fails.
              */
             if (state.exec_hold)
                 return;
-            if (!sigset_test(&state.pending, signo))
-                continue;
-            if (sigset_test(&state.mask, signo))
-                continue;
+
+            /* Read again each time, as a handler can change both sets, but only
+             * upwards: a lower signal waits for the next pass, and one left
+             * pending below is not found again in this one.
+             */
+            signo = next_deliverable(signo);
+            if (!signo)
+                break;
 
             /* The system thread staged a stop: it takes it once this returns,
              * and what is still pending is delivered after SIGCONT. A handler

@@ -10,6 +10,7 @@
  * - raise() runs the handler synchronously before returning
  * - sigprocmask(SIG_BLOCK) holds a raised signal until unblock
  * - kill(getpid(), sig) uses the in-process self-signal path
+ * - signals deliverable at once run in order, lowest first in each pass
  * - pthread_sigmask shares that one process-wide mask, returning errno direct
  * - pthread_kill collapses to process-wide delivery (no per-thread target)
  * - cross-process kill(): credential checks, pgrp targets, signal 0, killpg
@@ -206,6 +207,81 @@ static void test_kill_self(void)
 
     act.sa_handler = SIG_DFL;
     sigaction(SIGUSR2, &act, NULL);
+}
+
+/* The order handlers run in: each pass over what is pending goes upwards from
+ * the signal delivered last, and a lower one that became deliverable meanwhile
+ * waits for the next pass.
+ */
+static volatile sig_atomic_t order_ran[8], order_count;
+
+static void order_handler(int sig)
+{
+    if (order_count < (int) (sizeof order_ran / sizeof order_ran[0]))
+        order_ran[order_count] = sig;
+    order_count++;
+
+    /* Held back by this handler's mask, deliverable once it returns. */
+    if (sig == SIGUSR1)
+        (void) raise(SIGHUP);
+}
+
+static void order_check(const int *want, int n, const char *name)
+{
+    char got[96] = "ran:";
+    int same = order_count == n;
+
+    for (int i = 0; i < order_count && i < (int) (sizeof order_ran / sizeof order_ran[0]);
+         i++) {
+        size_t len = strlen(got);
+
+        same = same && order_ran[i] == want[i];
+        snprintf(got + len, sizeof got - len, " %d", (int) order_ran[i]);
+    }
+    check(same, name, got);
+}
+
+static void test_delivery_order(void)
+{
+    static const int sigs[] = {SIGHUP, SIGUSR1, SIGUSR2, 32, 33, MAXSIG};
+    static const int lower[] = {SIGUSR1, SIGUSR2, SIGHUP};
+    enum { NSIGS = sizeof sigs / sizeof sigs[0] };
+    struct sigaction act, old[NSIGS];
+    sigset_t mask, oldmask;
+
+    memset(&act, 0, sizeof act);
+    sigemptyset(&mask);
+    for (int i = 0; i < NSIGS; i++)
+        sigaddset(&mask, sigs[i]);
+    act.sa_mask = mask;
+    act.sa_handler = order_handler;
+    for (int i = 0; i < NSIGS; i++)
+        (void) sigaction(sigs[i], &act, &old[i]);
+    (void) sigprocmask(SIG_BLOCK, &mask, &oldmask);
+
+    order_count = 0;
+    (void) raise(SIGUSR2);
+    (void) raise(SIGUSR1);
+    (void) sigprocmask(SIG_UNBLOCK, &mask, NULL);
+    order_check(lower, 3, "order: a lower signal a handler raised waits for the next pass");
+
+    /* Without SIGUSR1, whose handler raises another. */
+    {
+        static const int rest[] = {SIGHUP, SIGUSR2, 32, 33, MAXSIG};
+        enum { NREST = sizeof rest / sizeof rest[0] };
+
+        (void) sigprocmask(SIG_BLOCK, &mask, NULL);
+        order_count = 0;
+        for (int i = NREST; i-- > 0;)
+            (void) raise(rest[i]);
+        check(order_count == 0, "order: blocked signals stay pending", "one ran");
+        (void) sigprocmask(SIG_UNBLOCK, &mask, NULL);
+        order_check(rest, NREST, "order: signals unblocked at once run lowest first");
+    }
+
+    (void) sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    for (int i = 0; i < NSIGS; i++)
+        (void) sigaction(sigs[i], &old[i], NULL);
 }
 
 /* pthread_sigmask operates on RTMux's single process-wide mask — the same state
@@ -4835,6 +4911,7 @@ void test_signals(void)
     test_signal_returns_prev();
     test_sigprocmask_block();
     test_kill_self();
+    test_delivery_order();
     test_pthread_sigmask();
     test_pthread_kill();
     test_signal_set_helpers();

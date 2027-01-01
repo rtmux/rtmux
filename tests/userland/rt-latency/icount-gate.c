@@ -23,7 +23,8 @@
  * client, a timed semaphore wait satisfied before its timeout with 1 and with
  * 256 far-future timers armed (which must cost the same), a thread created and
  * joined, from its creation to its reap, the first FP instruction of a new
- * thread, a signal the probe sends itself through roottask, the semaphore round
+ * thread, a signal the probe sends itself through roottask, one the calling
+ * thread sends itself within libc, the semaphore round
  * trip on a sync chain another waiter shares, the map and the unmap of 256 KiB
  * of anonymous memory, the map and unmap of a page by a process that keeps 32
  * others, a round trip to a server in another process, the timer
@@ -2034,6 +2035,41 @@ static int row_signal(uint64_t *out)
     return rc;
 }
 
+/* A signal the calling thread sends itself: pthread_kill runs the handler before
+ * it returns, without roottask or the system thread, so the bracket holds
+ * libc's whole delivery.
+ */
+static volatile sig_atomic_t thread_signal_runs;
+
+static void thread_signal_handler(int signo)
+{
+    (void) signo;
+    thread_signal_runs++;
+}
+
+static int row_signal_thread(uint64_t *out)
+{
+    struct sigaction sa, old;
+    pthread_t self = pthread_self();
+    int failed = 0, rc;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = thread_signal_handler;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR2, &sa, &old) == -1)
+        return -2;
+    rc = MEASURE_ROW("signal sent to the calling thread",
+                     (void) (failed |= pthread_kill(self, SIGUSR2) != 0), out);
+    (void) sigaction(SIGUSR2, &old, NULL);
+    if (failed || thread_signal_runs != WARMUP + ATTEMPTS) {
+        printf("icount-gate: FAIL signal-thread-self: %d of %d handlers ran\n",
+               (int) thread_signal_runs, WARMUP + ATTEMPTS);
+        return -3;
+    }
+    return rc;
+}
+
 /* A sync chain shared with a waiter on another semaphore. The chain is picked
  * by key bits 4 to 10 exclusive-or'd with bits 13 to 19 (sync_chain_idx), so
  * two semaphores 2048 bytes apart in one page share a chain wherever the page
@@ -2766,6 +2802,8 @@ int main(int argc, char *argv[])
     fails += row_print(rc, "map-unmap-kept-32", n);
     rc = row_map_kept(200, &n, "map and unmap beside 200 kept mappings");
     fails += row_print(rc, "map-unmap-kept-200", n);
+    rc = row_signal_thread(&n);
+    fails += row_print(rc, "signal-thread-self", n);
 
     {
         static const struct {
