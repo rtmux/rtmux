@@ -2009,14 +2009,26 @@ static int signal_send_self(void)
     return 0;
 }
 
-/* Before each sample, outside the bracket: wait for the handler of the signal
- * sent before, then let every thread below this one run until it blocks, the
- * system thread back in its receive among them, and take this thread's priority
- * back. Each sample then finds the system thread in its receive.
+/* Let roottask workers return to receive after a reply. Restore the probe's
+ * priority before counting any instructions.
  */
+static int settle_receivers(void)
+{
+    struct sched_param low = {.sched_priority = 1},
+                       sp = {.sched_priority = PROBE_PRIO};
+    int rc;
+
+    if (__sched_set(0, 0, SCHED_FIFO, &low) == -1)
+        return -1;
+    rc = sched_yield();
+    if (__sched_set(0, 0, SCHED_FIFO, &sp) == -1)
+        return -1;
+    return rc;
+}
+
+/* Wait for the previous signal's handler outside the bracket. */
 static int signal_settle(void)
 {
-    struct sched_param low = {.sched_priority = 1}, sp = {.sched_priority = PROBE_PRIO};
     int rc = 0;
 
     if (watchdog.fired)
@@ -2031,9 +2043,8 @@ static int signal_settle(void)
         if (k >= 0 && k < ATTEMPTS)
             signal_wait_v[k] = net_count(t0, t1);
     }
-    (void) __sched_set(0, 0, SCHED_FIFO, &low);
-    sched_yield();
-    (void) __sched_set(0, 0, SCHED_FIFO, &sp);
+    if (settle_receivers() != 0)
+        return -1;
     return rc;
 }
 
@@ -2210,20 +2221,29 @@ static int row_pte(int unmap, uint64_t *out, const char *name)
     void *p = NULL;
     int failed = 0, rc;
 
+    /* Removing the last receiver takes two fewer instructions than removing
+     * one with a successor. Let workers rejoin the queue before each sample.
+     */
     if (unmap) {
-        rc = MEASURE_ROW_PRE(name, failed |= (p = pte_row_map()) == NULL,
-                             failed |= munmap(p, PTE_ROW_LEN) != 0, 0, out);
+        rc = MEASURE_ROW_PRE(
+            name,
+            failed |= (p = pte_row_map()) == NULL || settle_receivers() != 0,
+            failed |= munmap(p, PTE_ROW_LEN) != 0, 0, out);
     } else {
         rc = MEASURE_ROW_PRE(name,
-                             failed |= p != NULL && munmap(p, PTE_ROW_LEN) != 0,
+                             failed |= (p && munmap(p, PTE_ROW_LEN) != 0) ||
+                                       settle_receivers() != 0,
                              failed |= (p = pte_row_map()) == NULL, 0, out);
         if (p)
             failed |= munmap(p, PTE_ROW_LEN) != 0;
     }
     if (failed) {
-        printf("icount-gate: FAIL %s: a map at the hint or an unmap failed "
-               "(%s, mapped at %#lx)\n",
-               name, strerror(pte_row_err), (unsigned long) pte_row_got);
+        if (pte_row_err)
+            printf("icount-gate: FAIL %s: map failed (%s, mapped at %#lx)\n",
+                   name, strerror(pte_row_err), (unsigned long) pte_row_got);
+        else
+            printf("icount-gate: FAIL %s: unmap or receiver setup failed\n",
+                   name);
         return -3;
     }
     return rc;
@@ -2263,8 +2283,9 @@ static int row_map_kept(int maps, uint64_t *out, const char *name)
            kept_map(KEPT_AT + (uintptr_t) kept * KEPT_PAGE,
                     PROT_READ | (kept & 1 ? PROT_WRITE : 0)) == 0)
         kept++;
+    /* As in row_pte, start each sample with the workers back in receive. */
     if (kept == maps)
-        rc = MEASURE_ROW_PRE(name, (void) 0,
+        rc = MEASURE_ROW_PRE(name, failed |= settle_receivers() != 0,
                              failed |= kept_map(PTE_ROW_AT, PROT_READ | PROT_WRITE) != 0 ||
                                        munmap((void *) PTE_ROW_AT, KEPT_PAGE) != 0,
                              0, out);
@@ -2273,7 +2294,7 @@ static int row_map_kept(int maps, uint64_t *out, const char *name)
     for (int i = 0; i < kept; i++)
         failed |= munmap((void *) (KEPT_AT + (uintptr_t) i * KEPT_PAGE), KEPT_PAGE) != 0;
     if (failed) {
-        printf("icount-gate: FAIL %s: a map at the hint or an unmap failed "
+        printf("icount-gate: FAIL %s: map, unmap or receiver setup failed "
                "(%s, mapped at %#lx)\n",
                name, strerror(pte_row_err), (unsigned long) pte_row_got);
         return -3;

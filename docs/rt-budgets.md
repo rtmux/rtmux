@@ -6212,6 +6212,11 @@ The rows below are the segments gated so far:
   by 1670 and `pte-unmap-256k` by 3340: 1670 for each record of a process that
   roottask asks the kernel for (`kext_proc_query`). `signal-self` fell by 4106
   and the donating round trip by 44 in the same change.
+  With roottask workers based at 10, let them return to receive before each
+  sample, outside the bracket. Taking the last receiver costs two instructions
+  less than taking one with a successor. Both the map and unmap of each pair
+  stay inside the bracket. The pairs now take 54632 and 56922 instructions,
+  and the 256 KiB map and unmap take 81701 and 31487.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6870,9 +6875,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 82510
-p99-count: 82510
-budget-count: 82510
+max-count: 81701
+p99-count: 81701
+budget-count: 81701
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6889,9 +6894,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32297
-p99-count: 32297
-budget-count: 32297
+max-count: 31487
+p99-count: 31487
+budget-count: 31487
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6927,9 +6932,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 56240
-p99-count: 56240
-budget-count: 56240
+max-count: 54632
+p99-count: 54632
+budget-count: 54632
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6946,9 +6951,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 58530
-p99-count: 58530
-budget-count: 58530
+max-count: 56922
+p99-count: 56922
+budget-count: 56922
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
