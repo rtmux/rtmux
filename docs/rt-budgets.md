@@ -52,6 +52,7 @@ the exact configuration of that run.
 | Anonymous mmap of 256 KiB instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Anonymous mmap of 256 KiB instruction count |
 | Anonymous munmap of 256 KiB instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Anonymous munmap of 256 KiB instruction count |
 | Message round trip to another process instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Message round trip to another process instruction count |
+| Signal sent to the calling thread within libc instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Signal sent to the calling thread within libc instruction count |
 | Timer disarm of the earliest timer, 1 other armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 1 other armed, instruction count |
 | Timer disarm of the earliest timer, 16 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 16 others armed, instruction count |
 | Timer disarm of the earliest timer, 128 others armed, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Timer disarm of the earliest timer, 128 others armed, instruction count |
@@ -6188,6 +6189,14 @@ The rows below are the segments gated so far:
   `roottask.heap_used` and the fall of `pa.free_bytes` (835584 and 8351744
   bytes) are the same with the index and without: its blocks came from heap
   roottask had taken already.
+- signal to the calling thread (`signal-thread-self`): `pthread_kill` of the
+  calling thread, which runs the handler, here one that counts its runs, before
+  it returns. The bracket therefore holds the whole delivery, which
+  `signal-self` leaves out, and the system thread has no part in it: the count
+  settles where that row's wait does not. It fell from 2670 to 1727 when
+  `drain_sync` came to find the next deliverable signal from the pending set and
+  the mask as one word. Before that it tested each signal number in turn, here
+  in the pass over what is left that follows the delivery.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6893,6 +6902,25 @@ samples: 10
 max-count: 71687
 p99-count: 71687
 budget-count: 71687
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Signal sent to the calling thread within libc instruction count
+unit: count
+gate-row: signal-thread-self
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:3f27a1f264f0710a3a6f6f41513c6e68850a1043e6031e4478f3b7495229e89c
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 1727
+p99-count: 1727
+budget-count: 1727
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
