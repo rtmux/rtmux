@@ -1380,6 +1380,7 @@ static int row_timer_arm_same_slot(int load, uint64_t *out, const char *name)
 struct expiry_rec {
     uint64_t seq, walk, recompute, drain;
     unsigned torn, slots, timers, fires, capped, others;
+    unsigned rb_slots, rb_entries, rb_lowers;
 };
 
 static int kstats_fd = -1;
@@ -1424,6 +1425,11 @@ static int expiry_read(struct expiry_rec *e)
     e->fires = (unsigned) kstats_key("timer.expiry.fires", &missing);
     e->capped = (unsigned) kstats_key("timer.expiry.capped", &missing);
     e->others = (unsigned) kstats_key("timer.expiry.others", &missing);
+    e->rb_slots = (unsigned) kstats_key("timer.expiry.rebuild_slots", &missing);
+    e->rb_entries =
+        (unsigned) kstats_key("timer.expiry.rebuild_entries", &missing);
+    e->rb_lowers =
+        (unsigned) kstats_key("timer.expiry.rebuild_lowers", &missing);
     e->walk = kstats_key("timer.expiry.walk_instret", &missing);
     e->recompute = kstats_key("timer.expiry.recompute_instret", &missing);
     e->drain = kstats_key("timer.expiry.drain_instret", &missing);
@@ -1440,6 +1446,19 @@ static int expiry_read(struct expiry_rec *e)
 }
 
 enum { SEG_WALK, SEG_RECOMPUTE, SEG_DRAIN, SEGS };
+
+/* Whether the rebuild read the shape the rows arrange: every slot of the
+ * monotonic queue occupied, the first timer of each read, and the minimum
+ * fallen once, in the first slot read. Which timer gave it, the probe's anchor
+ * or a system timer at that slot's head, does not matter: the rebuild's count
+ * moves with the three alone (docs/rt-budgets.md), so with them fixed where the
+ * system's own timers fall does not change it.
+ */
+static int rebuild_arranged(const struct expiry_rec *e)
+{
+    return e->rb_slots == WHEEL_SLOTS && e->rb_entries == WHEEL_SLOTS &&
+           e->rb_lowers == 1;
+}
 static const char *const seg_names[SEGS] = {"walk", "recompute", "drain"};
 
 /* Judge the three segments of the samples kept, print a row for each that
@@ -1480,16 +1499,21 @@ static int expiry_rows(const char *row, uint64_t v[SEGS][ATTEMPTS],
 /* A burst: EXPIRY_BURST timers due at one deadline, the most one interrupt
  * fires (timer_expiry stops at its fire cap after them). A pacing timer due
  * shortly before them, in the same slot, is fired by an expiry of its own, so
- * the burst's expiry starts its walk at that slot and visits only it.
+ * the burst's expiry starts its walk at that slot and visits only it. For the
+ * rebuild after it, a far timer stands in each other slot for the whole row
+ * and an anchor timer is due near the end of the burst's slot, so every slot is
+ * occupied and the earliest timer is found in the first slot the rebuild reads
+ * (rebuild_arranged); the probe disarms the anchor once it has read the record.
  */
 #define EXPIRY_BURST 51
 #define EXPIRY_PACE_AFTER_NS ((uint64_t) 600000)
 #define EXPIRY_BURST_GAP_NS ((uint64_t) 100000)
 #define EXPIRY_SETTLE_NS ((uint64_t) 300000)
+#define EXPIRY_BURST_ANCHOR_NS ((uint64_t) 50000) /* before the slot's end */
 
 /* The periodic burst's interval: each fire puts its timer back on the wheel
  * (timer_rearm) inside the walk, a second on, so all 51 land in one slot that
- * holds no other timer of the probe's.
+ * holds no other timer of the probe's but that slot's far timer.
  */
 #define EXPIRY_PERIOD_NS ((uint64_t) 1000000000)
 
@@ -1506,25 +1530,44 @@ static int spin_until(uint64_t at)
 
 static int row_expiry_burst(uint64_t interval, const char *row)
 {
-    static int ids[EXPIRY_BURST + 1];
+    /* ids[0] paces, ids[1..EXPIRY_BURST] burst, then the anchor and the far
+     * timers of the other slots.
+     */
+    enum { ANCHOR = EXPIRY_BURST + 1, FAR = ANCHOR + 1, IDS = FAR + 3 };
+    static int ids[IDS];
     static uint64_t v[SEGS][ATTEMPTS];
     static struct expiry_rec recs[ATTEMPTS];
+    struct _itimer off = {.nsec = 0, .interval_nsec = 0};
     struct sigevent ev;
+    uint64_t far = 0;
     int made = 0, failed = 0, fails;
 
     SIGEV_NONE_INIT(&ev);
-    for (; made < EXPIRY_BURST + 1; made++)
+    for (; made < IDS; made++)
         if ((ids[made] = __timer_create(CLOCK_MONOTONIC, &ev)) == -1)
             break;
-    if (made < EXPIRY_BURST + 1) {
+    if (made < IDS) {
         printf("icount-gate: FAIL %s: timer_create: %s\n", row,
                strerror(errno));
         failed = 1;
     }
+    /* Slot k of a period's slots 1 to 3, ten minutes out. */
+    if (!failed && __clock_time(CLOCK_MONOTONIC, NULL, &far) == -1)
+        failed = 1;
+    if (!failed)
+        far = wheel_period_up(far + 600 * TIMER_NS) + wheel_slot_ns / 2;
+    for (int k = 1; !failed && k < WHEEL_SLOTS; k++) {
+        struct _itimer at = {.nsec = far + (uint64_t) k * wheel_slot_ns,
+                             .interval_nsec = 0};
+
+        failed |= __timer_settime((timer_t) ids[FAR + k - 1], TIMER_ABSTIME,
+                                  &at, NULL) != 0;
+    }
     wheel_warming = 1;
     for (int s = -WARMUP; !failed && s < ATTEMPTS; s++) {
         struct _itimer pace = {.interval_nsec = 0},
-                       burst = {.interval_nsec = interval};
+                       burst = {.interval_nsec = interval},
+                       anchor = {.interval_nsec = 0};
         struct expiry_rec e0, e;
         uint64_t now;
 
@@ -1537,12 +1580,29 @@ static int row_expiry_burst(uint64_t interval, const char *row)
         }
         pace.nsec = now + EXPIRY_PACE_AFTER_NS;
         burst.nsec = pace.nsec + EXPIRY_BURST_GAP_NS;
+        /* As late in the burst's slot as the margin allows, so that the record
+         * is read and the anchor disarmed before it is due; an anchor that
+         * fires first replaces the record, and its sample is dropped.
+         */
+        anchor.nsec = (burst.nsec / wheel_slot_ns + 1) * wheel_slot_ns -
+                      EXPIRY_BURST_ANCHOR_NS;
+        /* A warmup sample, which keeps nothing, is not put in place. */
+        if (!wheel_warming && anchor.nsec <= burst.nsec + EXPIRY_SETTLE_NS) {
+            printf("icount-gate: FAIL %s: the anchor falls past the burst's "
+                   "slot (%llu ns slots)\n",
+                   row, (unsigned long long) wheel_slot_ns);
+            failed = 1;
+            break;
+        }
         for (int i = 1; i <= EXPIRY_BURST; i++)
             failed |= __timer_settime((timer_t) ids[i], TIMER_ABSTIME, &burst,
                                       NULL) != 0;
+        failed |= __timer_settime((timer_t) ids[ANCHOR], TIMER_ABSTIME, &anchor,
+                                  NULL) != 0;
         failed |= __timer_settime((timer_t) ids[0], TIMER_ABSTIME, &pace, NULL) != 0;
         failed |= spin_until(burst.nsec + EXPIRY_SETTLE_NS) != 0;
         failed |= expiry_read(&e) != 0;
+        failed |= __timer_settime((timer_t) ids[ANCHOR], 0, &off, NULL) != 0;
         if (failed || s < 0)
             continue;
         recs[s] = e;
@@ -1555,7 +1615,7 @@ static int row_expiry_burst(uint64_t interval, const char *row)
          */
         if (!e.torn && e.seq >= e0.seq + 2 && e.others == 0 &&
             e.fires == EXPIRY_BURST && e.slots == 1 &&
-            e.timers == EXPIRY_BURST) {
+            e.timers == EXPIRY_BURST && rebuild_arranged(&e)) {
             v[SEG_WALK][s] = e.walk;
             v[SEG_RECOMPUTE][s] = e.recompute;
             v[SEG_DRAIN][s] = e.drain;
@@ -1579,10 +1639,11 @@ static int row_expiry_burst(uint64_t interval, const char *row)
  * hart meanwhile, so the expiry that ends the sleep finds every slot of the
  * queue due and visits each, examining the timer at its head. It fires the
  * sleep's own timeout, the one timer due. An anchor timer due a little after
- * the sleep, in its slot, is then the earliest: the rebuild finds it in the
- * first slot it reads, so where the system's own timers fall does not change
- * its count. The probe disarms the anchor as soon as it wakes, before it can
- * fire and replace the record.
+ * the sleep, in its slot, keeps that slot occupied ahead of the far timers, so
+ * the earliest timer, the anchor or a system timer at that slot's head, is
+ * found in the first slot the rebuild reads (rebuild_arranged). The probe
+ * disarms the anchor as soon as it wakes, before it can fire and replace the
+ * record.
  */
 #define EXPIRY_ROTATION_SLEEP_NS ((uint64_t) 20000000)
 #define EXPIRY_ANCHOR_AFTER_NS ((uint64_t) 400000)
@@ -1633,7 +1694,8 @@ static int row_expiry_rotation(int load, const char *row)
          * examined, and the sleep's timeout the one timer fired.
          */
         if (!e.torn && e.seq > e0.seq && e.others == 0 && e.fires == 1 &&
-            e.slots == WHEEL_SLOTS && e.timers == WHEEL_SLOTS + 1) {
+            e.slots == WHEEL_SLOTS && e.timers == WHEEL_SLOTS + 1 &&
+            rebuild_arranged(&e)) {
             v[SEG_WALK][s] = e.walk;
             v[SEG_RECOMPUTE][s] = e.recompute;
             v[SEG_DRAIN][s] = e.drain;

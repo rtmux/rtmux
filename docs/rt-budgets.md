@@ -6200,47 +6200,69 @@ The rows below are the segments gated so far:
   record after each sample and prints the visits as an `info` line. `walk` runs
   from just after the wheel lock is taken to the rebuild, `recompute` is the
   rebuild of the cached earliest deadline and the backlog flag, still under the
-  lock, and `drain` the delivery of the recorded fires after the unlock,
-  through the end of the batch, which retakes the lock briefly
-  (`timer_batch_done`); the walk's own lock entry and exit are in none of
-  them. The burst rows arm 51 timers at one
-  deadline, the most one interrupt fires (the walk stops at its fire cap after
-  the 51st), with a pacing timer due 100 us before them in the same slot, so the
-  burst's expiry starts at that slot and visits only it: 1 slot, 51 timers, 51
-  fires. The rotation rows sleep 20 ms with the 1024 timers of the arm rows in
-  all four slots, so the expiry that ends the sleep finds every slot due: 4
-  slots, 5 timers (the sleep's timeout and the far timer at each slot's head), 1
-  fire; an anchor timer 400 us after the sleep's deadline, disarmed as soon as
-  the probe wakes, is then the earliest timer and is found in the first slot the
-  rebuild reads, so the system's own timers do not move its count. The periodic
-  rows are the burst with a one-second interval on each of the 51 timers, so
-  each fire also puts its timer back on the wheel inside the walk
-  (`timer_rearm`, a sorted insert into the slot a second on, which holds the
-  timers that fire put back before it): 1 slot, 51 timers, 51 fires, and a walk
-  of 10591 against 6525, about 80 more a fire. The periodic rebuild rose from
-  83 to 84 with no change to the kernel when roottask came to keep a static
-  reserve for listing a parent's children: the rebuild reads every slot of
-  every queue the system's own timers occupy, and where they fall moves with
-  the boot's timing, so these recompute rows can move by a few instructions
-  with a change that adds no work on the path. The probe reads the record before
-  and after each sample, and a sample is dropped unless a newer expiry was
-  published (two for a burst: its pacing timer's and its own), no timer was
-  armed on a queue other than the current monotonic one as the expiry began
-  (`timer.expiry.others`, counted before the walk's segment starts), so every
-  slot visited is of that queue, the walk had exactly the shape the row
-  arranged (1 slot and 51 timers for a burst, 4 slots and 5 timers for a
-  rotation) with its fire count, and the record did not change while it was
-  read. The record costs the clock interrupt that fires a timer 95 more
-  instructions on this boot (the `info` line with one other armed rose from
-  1730 to 1825, the others from 1742 to 1837): the counter reads and the stores
-  of the record, and the count of the timers on the other queues, which runs
-  before every walk, outside the segments. On any other boot the counter reads
-  are skipped. The delivery segment ends with the end of the batch
-  (`timer_batch_done`): the call, a wheel-lock round trip with interrupts
-  already off, and the loads and stores of the batch count and the
-  reservations owed. The counter reads are compiler barriers, so no load or
-  store of the expiry moves across one into another segment or out of all of
-  them.
+  lock, and `drain` the delivery of the recorded fires after the unlock, through
+  the end of the batch, which retakes the lock briefly (`timer_batch_done`); the
+  walk's own lock entry and exit are in none of them. The burst rows arm 51
+  timers at one deadline, the most one interrupt fires (the walk stops at its
+  fire cap after the 51st), with a pacing timer due 100 us before them in the
+  same slot, so the burst's expiry starts at that slot and visits only it: 1
+  slot, 51 timers, 51 fires. The rotation rows sleep 20 ms with the 1024 timers
+  of the arm rows in all four slots, so the expiry that ends the sleep finds
+  every slot due: 4 slots, 5 timers (the sleep's timeout and the far timer at
+  each slot's head), 1 fire; an anchor timer 400 us after the sleep's deadline,
+  disarmed as soon as the probe wakes, keeps that slot occupied, so the earliest
+  timer is found in the first slot the rebuild reads. The periodic rows are the
+  burst with a one-second interval on each of the 51 timers, so each fire also
+  puts its timer back on the wheel inside the walk (`timer_rearm`, a sorted
+  insert into the slot a second on, which holds the timers that fire put back
+  before it and the row's far timer of that slot): 1 slot, 51 timers, 51 fires,
+  and a walk of 11512 against 6526, about 98 more a fire. The rebuild reads
+  every slot of every queue with timers, and its count moves with the slots
+  occupied, the `CLOCK_SOFTTIME` timers at their heads it reads past and how
+  often its running minimum falls; left to the system's own timers, those moved
+  with the boot (the periodic rebuild rose from 83 to 84 with no change to the
+  kernel when roottask came to keep a static reserve for listing a parent's
+  children). So the burst rows arrange them as the rotation rows do: a far timer
+  stands in each of the three slots other than the burst's for the whole row,
+  and an anchor timer due 50 us before the end of the burst's slot keeps that
+  slot occupied, so the earliest timer can sit in the first slot the rebuild
+  reads; the probe disarms it once the record is read, and an anchor that fires
+  first replaces the record, whose sample the fire count then drops. The record
+  keeps what the rebuild read, counted by a second walk after the rebuild's
+  segment with the lock still held, on the instruction-count boot alone
+  (`timer.expiry.rebuild_slots`, `rebuild_entries`, `rebuild_lowers`), and a
+  sample is dropped unless it is that shape: 4 slots, 4 timers, one fall, the
+  minimum taken in the first slot read. The shape does not say which timer gave
+  the minimum, the anchor or a system timer at that slot's head, but the
+  rebuild's count depends on the shape alone. With them, a roottask that arms a
+  3.7 ms periodic timer of its own at start reads the burst, periodic and
+  rotation rebuilds unchanged at 95, 95 and 93, where without them it moved the
+  burst rebuild from 77 to 84 and took the periodic rebuild through three shapes
+  within one run. That timer still moves rows the arrangement does not cover:
+  the rotation walk read 294 against 292 with the same visits, the
+  earliest-timer disarm rows did not settle and the early timed waits read 9060
+  against 9280. Adding the second walk moved the walk rows by 1 (2 for the
+  rotation) and the rotation rebuild by 1 down, with no work added inside the
+  segments: it changes how `timer_expiry` is compiled around them. The probe
+  reads the record before and after each sample, and a sample is dropped unless
+  a newer expiry was published (two for a burst: its pacing timer's and its
+  own), no timer was armed on a queue other than the current monotonic one as
+  the expiry began (`timer.expiry.others`, counted before the walk's segment
+  starts), so every slot visited is of that queue, the walk had exactly the
+  shape the row arranged (1 slot and 51 timers for a burst, 4 slots and 5 timers
+  for a rotation) with its fire count, and the record did not change while it
+  was read. The record costs the clock interrupt that fires a timer 95 more
+  instructions on this boot (the `info` line with one other armed rose from 1730
+  to 1825, the others from 1742 to 1837): the counter reads and the stores of
+  the record, and the count of the timers on the other queues, which runs before
+  every walk, outside the segments. The second walk adds its own cost to that
+  interrupt, which depends on what the rebuild read, so those lines now read
+  1905, 1980, 1958 and 1980. On any other boot the counter reads are skipped.
+  The delivery segment ends with the end of the batch (`timer_batch_done`): the
+  call, a wheel-lock round trip with interrupts already off, and the loads and
+  stores of the batch count and the reservations owed. The counter reads are
+  compiler barriers, so no load or store of the expiry moves across one into
+  another segment or out of all of them.
 
 Paths with no row of their own:
 
@@ -6993,9 +7015,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6525
-p99-count: 6525
-budget-count: 6525
+max-count: 6526
+p99-count: 6526
+budget-count: 6526
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7012,9 +7034,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 77
-p99-count: 77
-budget-count: 77
+max-count: 95
+p99-count: 95
+budget-count: 95
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7050,9 +7072,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10591
-p99-count: 10591
-budget-count: 10591
+max-count: 11512
+p99-count: 11512
+budget-count: 11512
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7069,9 +7091,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 84
-p99-count: 84
-budget-count: 84
+max-count: 95
+p99-count: 95
+budget-count: 95
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7107,9 +7129,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 290
-p99-count: 290
-budget-count: 290
+max-count: 292
+p99-count: 292
+budget-count: 292
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7126,9 +7148,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 94
-p99-count: 94
-budget-count: 94
+max-count: 93
+p99-count: 93
+budget-count: 93
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7181,11 +7203,12 @@ slots, whatever the armed count:
 | Disarm of the earliest timer | 902 | 920 | 920 | 920 |
 | The walk alone | 77 | 89 | 89 | 89 |
 | Arm into the middle | 1027 | 1063 | 1315 | 3277 |
-| Clock interrupt that fires a timer (lowest of 40, not gated) | 1825 | 1837 | 1837 | 1837 |
+| Clock interrupt that fires a timer (lowest of 40, not gated) | 1905 | 1980 | 1958 | 1980 |
 
 The walk no longer grows with the armed count: 77 instructions with 1 other
-armed and 89 from 16 to 1024, the difference being the slots that hold a timer,
-and the clock interrupt that fires a timer runs the same walk and is flat too.
+armed and 89 from 16 to 1024, the difference being the slots that hold a timer.
+The clock interrupt that fires a timer runs the same walk, and on this boot also
+counts what the rebuild read, whose cost moves with the slots it reads.
 It still reads past the `CLOCK_SOFTTIME` timers at the head of a slot, which the
 probe arms none of. The sorted insert grows by about 2 instructions per armed
 timer (2.2 from 1 to 1024), since it searches one slot of four from both ends.
@@ -7199,7 +7222,8 @@ The clock interrupt that fires a timer ends its fire batch under the wheel
 lock (`timer_batch_done`, a lock round trip with interrupts already off, for
 the reservations of timers freed while the batch was pending), which took that
 row from 1671 and 1683 to 1730 and 1742, and keeps the expiry record below,
-which took it on to 1825 and 1837.
+which took it on to 1825 and 1837, and the count of what the rebuild read
+(instruction-count boots only, varying with what it read) to 1905 to 1980.
 
 The lock hold of the walk is its instruction count plus the few dozen of the
 disarm that surround it, all with interrupts off. QEMU's instruction clock does
@@ -7233,22 +7257,22 @@ sends the fires the walk recorded, at most 51.
 
 | Segment | Lock | Burst of 51 fires | Full rotation, 1024 armed |
 | --- | --- | --- | --- |
-| Walk (slots, timers, fires) | wheel lock held | 6525 (1, 51, 51) | 290 (4, 5, 1) |
-| Earliest-deadline rebuild | wheel lock held | 77 | 94 |
+| Walk (slots, timers, fires) | wheel lock held | 6526 (1, 51, 51) | 292 (4, 5, 1) |
+| Earliest-deadline rebuild (slots, timers, lowers) | wheel lock held | 95 (4, 4, 1) | 93 (4, 4, 1) |
 | Delivery of the recorded fires | released, then retaken briefly at the end of the batch | 3998 | 589 |
 
 The burst's walk is about 128 instructions a fire: each fire unlinks the timer,
 records its event and retires it, and the deliveries cost about 77 more each
 (`SIGEV_NONE`, which readies nothing; a fire that readies a thread costs the
 ready path, which the rotation's one fire, the sleep's own timeout, shows at
-589). The rotation's walk is 290 for four slots and five timers, about 16 for
+589). The rotation's walk is 292 for four slots and five timers, about 16 for
 each slot passed without a fire. An extrapolation, not a measured row: the
 cap's 51 one-shot fires in the last slot of a full rotation of both the
 monotonic and the time-of-day queue would be about 6.6 thousand instructions,
 then the rebuild, then 51 deliveries. No row walks both queues, so the
 time-of-day transition and the second queue's traversal are not measured, and
 the rows do not bound that walk. For periodic fires the measured burst alone
-is 10591 (`timer-expiry-periodic-51`). Two kinds of work are outside the
+is 11512 (`timer-expiry-periodic-51`). Two kinds of work are outside the
 measured shapes and add to a walk:
 
 - Retained queues. A clock-period change made while a queue holds timers
@@ -7260,8 +7284,9 @@ measured shapes and add to a walk:
 - Interval reinsertion. A periodic fire puts its timer back on the wheel inside
   the walk (`timer_rearm`, the sorted `timer_insert` into the slot of its next
   deadline), so each fire also pays an insert that grows with the timers in
-  that slot. The periodic burst pays about 80 more a fire, into a slot holding
-  only the burst's own timers (10591 against 6525); into a slot shared with
+  that slot. The periodic burst pays about 98 more a fire, into a slot holding
+  the burst's own timers and one far timer (11512 against 6526); into a slot
+  shared with
   1024 others an insert is up to 10238 (`timer-arm-same-slot-1024`), so 51
   periodic fires there could add about half a million instructions with
   interrupts off.
