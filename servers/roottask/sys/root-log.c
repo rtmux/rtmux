@@ -192,7 +192,7 @@ static void root_emit(int level, const char *fmt, va_list ap)
     }
     buf[total] = '\0';
 
-    /* Write to ring buffer (always, regardless of level) */
+    /* Write to ring buffer, whether the level is echoed or not */
     pthread_mutex_lock(&log_lock);
     ring_write(buf, total);
     pthread_mutex_unlock(&log_lock);
@@ -215,7 +215,7 @@ static void root_emit(int level, const char *fmt, va_list ap)
             echo = (roottask_loglevel >= 1);
             break;
         case LVL_TRACE:
-            echo = (roottask_loglevel >= 2);
+            echo = 1; /* made at -vv only (root_trace) */
             break;
         }
         if (echo)
@@ -227,8 +227,8 @@ static void root_emit(int level, const char *fmt, va_list ap)
 
 /* root_err / root_warn / root_log / root_dbg / root_trace — the leveled logging
  * API. Each formats a printf-style message at its level and hands it to
- * root_emit (ring buffer plus console echo gated by roottask_loglevel).
- * Parameters:
+ * root_emit (ring buffer plus console echo gated by roottask_loglevel), but for
+ * root_trace, which does nothing below -vv. Parameters:
  *   fmt, ... : printf-style format string and arguments
  */
 void root_err(const char *fmt, ...)
@@ -263,9 +263,15 @@ void root_dbg(const char *fmt, ...)
     va_end(ap);
 }
 
+/* A trace message is made only at -vv: roottask traces every request, and a
+ * spawn alone would format over a hundred messages for a ring nobody reads.
+ */
 void root_trace(const char *fmt, ...)
 {
     va_list ap;
+
+    if (roottask_loglevel < 2)
+        return;
     va_start(ap, fmt);
     root_emit(LVL_TRACE, fmt, ap);
     va_end(ap);
