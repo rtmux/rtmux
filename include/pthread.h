@@ -105,6 +105,10 @@ static inline unsigned long rtmux_sync_depth_mask(long count)
     (PTHREAD_DETACHSTATE_MASK | PTHREAD_INHERITSCHED_MASK | \
      PTHREAD_CONTENTIONSCOPE_MASK | PTHREAD_CSTATE_MASK | PTHREAD_CTYPE_MASK)
 #define PTHREAD_CANCEL_PENDING 0x40
+
+/* The TLS flags word also carries libc-private bits from 0x80000000 down; none
+ * of the values above may move there.
+ */
 #define PTHREAD_CANCELED ((void *) -1)
 
 #define PTHREAD_PRIO_INHERIT 0

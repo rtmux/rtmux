@@ -4590,6 +4590,8 @@ static void test_signalled_exit(void)
  */
 static _Atomic int scope_entered, scope_release, scope_returned, scope_runs;
 static _Atomic int scope_hits, scope_queued, scope_cleanup_saw;
+static _Atomic int scope_cleanups, scope_idle_hold, scope_idle_held;
+static _Atomic int scope_nudged, scope_on_worker, scope_saw, scope_leave;
 static _Atomic pid_t scope_queued_pid;
 static pthread_t scope_main, scope_thread;
 static int scope_pipe[2] = {-1, -1};
@@ -4677,7 +4679,79 @@ static void scope_take_here(void)
 static void scope_cleanup_wait(void *arg)
 {
     (void) arg;
+    scope_cleanups++;
     scope_cleanup_saw = test_wait_flag(&scope_queued, 1, 3000);
+}
+
+/* libc calls this on the system thread between marking itself idle and its
+ * receive (syschan-init.c). Armed by the "cancel-idle" child, it holds the
+ * system thread there once, on its way back from the nudge the child sent it,
+ * until the cancelled thread's outer cleanup runs: the wake that thread sent
+ * for the signal it left on its way out came while the system thread was not
+ * yet blocked, and must still reach it.
+ */
+void __rtmux_test_systhrd_idle(void)
+{
+    int expected = 1;
+
+    if (!scope_nudged ||
+        !atomic_compare_exchange_strong(&scope_idle_hold, &expected, 0))
+        return;
+    scope_idle_held = 1;
+
+    /* 2: released by the cleanup, as the case needs; a hold ended by the
+     * bound instead would let an interrupt find the receive blocked, and
+     * fails the case.
+     */
+    if (test_wait_flag(&scope_cleanups, 1, 5000))
+        scope_idle_held = 2;
+}
+
+static void scope_nudge_handler(int signo)
+{
+    (void) signo;
+    scope_nudged++;
+}
+
+/* Workers of the "cancel-many" child, and whether SIGUSR2 ran on one. */
+#define SCOPE_WORKERS 10
+static pthread_t scope_workers[SCOPE_WORKERS];
+
+static void scope_worker_handler(int signo, siginfo_t *si, void *uc)
+{
+    (void) signo;
+    (void) si;
+    (void) uc;
+    for (int i = 0; i < SCOPE_WORKERS; i++)
+        if (pthread_equal(pthread_self(), scope_workers[i]))
+            scope_on_worker = 1;
+    scope_queued++;
+}
+
+/* A worker's outer cleanup: no worker leaves before every one is on its way
+ * out, and SIGUSR2 is delivered while they all run.
+ */
+static void scope_worker_cleanup(void *arg)
+{
+    (void) arg;
+    scope_cleanups++;
+
+    /* Unbounded here, so that no worker judges before the release, whenever
+     * it was cancelled; the parent's watchdog bounds the fixture.
+     */
+    while (!scope_leave)
+        sleep_ms(5);
+    if (scope_queued)
+        scope_saw++;
+}
+
+static void *scope_worker_thread(void *arg)
+{
+    (void) arg;
+    pthread_cleanup_push(scope_worker_cleanup, NULL);
+    (void) raise(SIGUSR1); /* runs scope_cancel_handler here */
+    pthread_cleanup_pop(0);
+    return NULL;
 }
 
 static void *scope_cancel_thread(void *arg)
@@ -4798,8 +4872,27 @@ static int mask_scope_child(const char *mode)
             return 5;
         return scope_mask_clear();
     }
-    if (!strcmp(mode, "cancel")) {
+    if (!strcmp(mode, "cancel") || !strcmp(mode, "cancel-idle")) {
         struct sigaction qa;
+
+        /* cancel-idle: hold the system thread between marking itself idle
+         * and its receive, made to go round by a signal to this process's own
+         * group (a kill of the process itself is taken by the sender).
+         */
+        if (!strcmp(mode, "cancel-idle")) {
+            struct sigaction na;
+
+            memset(&na, 0, sizeof na);
+            sigemptyset(&na.sa_mask);
+            na.sa_handler = scope_nudge_handler;
+            scope_idle_hold = 1;
+            if (setpgid(0, 0) != 0 || sigaction(SIGURG, &na, NULL) != 0 ||
+                kill(0, SIGURG) != 0)
+                return 10;
+            if (!test_wait_flag(&scope_nudged, 1, 3000) ||
+                !test_wait_flag(&scope_idle_held, 1, 3000))
+                return 11;
+        }
 
         /* The handler's mask holds SIGUSR2 back; once the handler's thread is
          * cancelled it is delivered, with its sender, and no call of this
@@ -4824,12 +4917,62 @@ static int mask_scope_child(const char *mode)
             return 6; /* not held back by the handler's mask */
         if (pthread_cancel(t) != 0 || pthread_join(t, NULL) != 0)
             return 5;
+        if (!strcmp(mode, "cancel-idle") && scope_idle_held != 2)
+            return 12; /* the hold ended before the wake was sent */
         if (!test_wait_flag(&scope_queued, 1, 3000))
             return 7;
         if (scope_queued_pid != getpid())
             return 8;
         if (!scope_cleanup_saw)
             return 9; /* left to the thread, after its cleanups */
+        return scope_mask_clear();
+    }
+    if (!strcmp(mode, "cancel-many")) {
+        struct sigaction qa;
+
+        /* Each worker runs a handler that blocks SIGUSR2 and is cancelled in
+         * it, the next only once the one before is in its outer cleanup: the
+         * last to leave its handler lets SIGUSR2 through, on its way out, and
+         * must leave it to another thread, however many are leaving.
+         */
+        memset(&qa, 0, sizeof qa);
+        sigemptyset(&qa.sa_mask);
+        qa.sa_sigaction = scope_worker_handler;
+        qa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sa.sa_handler = scope_cancel_handler;
+        sa.sa_flags = SA_NODEFER; /* each worker runs its own */
+        sigaddset(&sa.sa_mask, SIGUSR2);
+        if (sigaction(SIGUSR2, &qa, NULL) != 0 ||
+            sigaction(SIGUSR1, &sa, NULL) != 0)
+            return 2;
+        for (int i = 0; i < SCOPE_WORKERS; i++) {
+            scope_entered = 0;
+            if (pthread_create(&scope_workers[i], NULL, scope_worker_thread,
+                               NULL) != 0)
+                return 2;
+            if (!test_wait_flag(&scope_entered, 1, 3000))
+                return 3;
+        }
+        (void) raise(SIGUSR2);
+        if (scope_queued)
+            return 6; /* not held back by the handlers' mask */
+        for (int i = 0; i < SCOPE_WORKERS; i++) {
+            if (pthread_cancel(scope_workers[i]) != 0)
+                return 5;
+            if (!test_wait_flag(&scope_cleanups, i + 1, 3000))
+                return 4;
+        }
+        (void) test_wait_flag(&scope_queued, 1, 3000);
+        scope_leave = 1;
+        for (int i = 0; i < SCOPE_WORKERS; i++)
+            if (pthread_join(scope_workers[i], NULL) != 0)
+                return 5;
+        if (scope_queued != 1)
+            return 7;
+        if (scope_on_worker)
+            return 8; /* run on a thread on its way out */
+        if (scope_saw != SCOPE_WORKERS)
+            return 9;
         return scope_mask_clear();
     }
     if (!strcmp(mode, "jump")) {
@@ -4892,6 +5035,10 @@ static void test_signal_mask_scopes(void)
         {"pselect",
          "sigmask: a handler ending after a pselect restores the base mask"},
         {"cancel", "sigmask: a handler cancelled in its run leaves no block"},
+        {"cancel-idle",
+         "sigmask: a wake left on the way out reaches an idle system thread"},
+        {"cancel-many",
+         "sigmask: any number of threads on their way out leave signals"},
         {"jump", "sigmask: a handler left by siglongjmp leaves no block"},
         {"pselect-exit",
          "sigmask: a thread ended in a pselect's setup leaves no wait"},

@@ -38,6 +38,7 @@
  */
 
 #include "signal-state.h"
+#include "cpucfg.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -87,10 +88,12 @@ static inline int sigset_empty(const sigset_t *s)
     return s->bits[0] == 0 && s->bits[1] == 0;
 }
 
-/* Threads on their way out at once that defer delivery (thread_exit_mark); one
- * past that many delivers as before.
+/* The bit of a thread's TLS flags word that marks it on its way out
+ * (thread_exit_mark). The word is zeroed when the thread is made, so no thread
+ * starts with it, and libc keeps it above the PTHREAD_* bits the kernel reads
+ * and sets there.
  */
-#define LIBC_LEAVERS 8
+#define LIBC_TLS_LEAVING 0x80000000U
 
 /* The table. Static-initialized so that any sigaction() call before
  * pthread_mutex_init runs (impossible in practice — but principled) finds a
@@ -162,8 +165,9 @@ static struct {
     int sys_parked;
     int sys_gone;   /* the system thread ended, or the image has none */
     int sys_wanted; /* a thread on its way out left it to deliver */
-    int nleavers;
-    pthread_t leavers[LIBC_LEAVERS]; /* threads on their way out */
+    int sys_chid;   /* the system channel */
+    int sys_coid;   /* this image's connection to it, once one is needed */
+    int sys_posted; /* a wake is posted on it and not received yet */
     int sys_handling;
     pthread_cond_t exec_wait;
 } state = {
@@ -171,6 +175,8 @@ static struct {
     .wait = PTHREAD_COND_INITIALIZER,
     .exec_wait = PTHREAD_COND_INITIALIZER,
     .pselect_coid = -1,
+    .sys_chid = -1,
+    .sys_coid = -1,
 };
 
 /* Take SIGKILL and SIGSTOP out of s: no mask blocks them. */
@@ -241,7 +247,7 @@ static void scope_open(libc_mask_scope_t *scope)
     while (*pp)
         pp = &(*pp)->next;
 
-    /* Atomic: thread_exit_mark reads the head unlocked. */
+    /* Atomic: __libc_signal_thread_exit_begin reads the head unlocked. */
     __atomic_store_n(pp, scope, __ATOMIC_RELAXED);
     mask_compute();
 }
@@ -704,6 +710,7 @@ void __libc_signal_init(void)
 }
 
 static void drain(void);
+static void leaver_drain(void);
 
 /* Exec and signals
  *
@@ -761,6 +768,21 @@ static int take_stop_req_locked(void)
         drain();
     }
     return 0;
+}
+
+/* Detach the connection a wake is posted on (leaver_drain), if one was made:
+ * before an exec, which would leave it behind counted against the process's
+ * descriptors (__libc_signal_exec_begin; a SPAWN_EXEC asked of rtmux_spawn
+ * directly, outside libc's exec, leaves it behind), and when the system thread
+ * is gone. A wake posted on it stays queued (sys_posted), and the next one
+ * needed is posted on a connection made then. Caller holds state.lock.
+ */
+static void sys_coid_drop_locked(void)
+{
+    if (state.sys_coid != -1) {
+        (void) connect_detach_r((uint64_t) state.sys_coid);
+        state.sys_coid = -1;
+    }
 }
 
 /* The system thread calls this before every receive on the system channel. */
@@ -823,9 +845,10 @@ void __libc_signal_recv_gone(void)
         state.sys_wanted = 1;
     }
 
-    /* From here a thread on its way out defers nothing (drain_sync); what one
-     * left for this thread before, it runs on its way.
+    /* From here a thread on its way out defers nothing (drain_sync), and posts
+     * no wake; what one left for this thread before, it runs on its way.
      */
+    sys_coid_drop_locked();
     if (state.sys_wanted) {
         state.sys_wanted = 0;
         drain();
@@ -834,13 +857,20 @@ void __libc_signal_recv_gone(void)
 }
 
 /* The system thread calls this when its receive returns, whatever it returned:
- * past this point it is not interrupted.
+ * past this point it is not interrupted. code is that of the notification it
+ * received, or 0: a wake (leaver_drain) taken lets the next request post
+ * another, which this thread, on its way to __libc_signal_recv_enter, cannot
+ * miss either.
  */
-void __libc_signal_recv_exit(void)
+void __libc_signal_recv_exit(int code)
 {
+    /* Stopped, this thread holds the lock already. */
+    if (!state.stopped)
+        pthread_mutex_lock(&state.lock);
+    if (code == __LIBC_SYS_WAKE_CODE)
+        state.sys_posted = 0;
     if (state.stopped)
         return;
-    pthread_mutex_lock(&state.lock);
     state.sys_idle = 0;
     pthread_mutex_unlock(&state.lock);
 }
@@ -862,7 +892,8 @@ void __libc_signal_exec_begin(sigset_t *ignored,
 
     sigemptyset(ignored);
     pthread_mutex_lock(&state.lock);
-    state.exec_hold++;
+    if (state.exec_hold++ == 0)
+        sys_coid_drop_locked();
 
     /* No system thread has run (sys_tid is 0): it parks at its first receive.
      * The caller is the system thread, in a handler: it is receiving nothing.
@@ -924,6 +955,10 @@ void __libc_signal_exec_end(void)
     pthread_mutex_lock(&state.lock);
     if (--state.exec_hold == 0) {
         (void) pthread_cond_broadcast(&state.exec_wait);
+
+        /* A wake left to the interrupt while the exec was asked for. */
+        if (state.sys_wanted)
+            leaver_drain();
         drain();
     }
     pthread_mutex_unlock(&state.lock);
@@ -994,83 +1029,105 @@ static void handler_end_locked(struct handler_run *run)
         interrupt_one_waiter(!!(sa->sa_flags & SA_RESTART));
 }
 
-/* Whether the calling thread is on its way out (thread_exit_mark). Caller holds
- * state.lock.
- */
+/* Whether the calling thread is on its way out (thread_exit_mark). */
 static int leaving_self(void)
 {
-    pthread_t self = pthread_self();
-
-    for (int i = 0; i < state.nleavers; i++)
-        if (pthread_equal(state.leavers[i], self))
-            return 1;
-    return 0;
+    return (__atomic_load_n(&LIBC_TLS()->__flags, __ATOMIC_RELAXED) &
+            LIBC_TLS_LEAVING) != 0;
 }
 
-/* pthread_exit, before the thread's cleanups run (begin set) and after its
- * thread-specific data destructors (begin clear). A thread that leaves with a
+/* pthread_exit, before the thread's cleanups run (the begin) and after its
+ * thread-specific data destructors (the end). A thread that leaves with a
  * handler or a pselect of its own still open (a cancel, or pthread_exit in a
  * handler) is on its way out with code still to run that a handler run on it
  * might wait for, or that might wait for the handler: from begin to end it
  * delivers nothing (drain, leaver_drain), and the other threads take what is
  * pending, as for a signal it blocks, the system thread woken for what only
  * this thread let through (at its next receive; one not started yet: its
- * first). With no system thread, when it is the system thread, or with
- * LIBC_LEAVERS threads on their way out already, the thread delivers as before.
- * The end also frees the entry before the thread's id can be reused.
+ * first). With no system thread, or when it is the system thread, the thread
+ * delivers as before. The mark is a bit of the thread's own TLS flags word
+ * (LIBC_TLS_LEAVING), so any number of threads can be on their way out at once,
+ * and the mark ends with the thread whatever ends it.
  */
-static void thread_exit_mark(int begin)
+static __attribute__((noinline)) void thread_exit_mark(void)
 {
-    pthread_t self;
+    pthread_t self = pthread_self();
     int own = 0;
 
-    /* Read unlocked, atomically: a scope or an entry of this thread's is only
-     * ever made by this thread, so none of them is missed; any other thread's
-     * sends it the locked way.
-     */
-    if (begin ? !__atomic_load_n(&state.scopes, __ATOMIC_RELAXED)
-              : !__atomic_load_n(&state.nleavers, __ATOMIC_RELAXED))
-        return;
-    self = pthread_self();
     pthread_mutex_lock(&state.lock);
-    for (int i = 0; i < state.nleavers; i++) {
-        if (pthread_equal(state.leavers[i], self)) {
-            state.leavers[i] = state.leavers[state.nleavers - 1];
-            __atomic_store_n(&state.nleavers, state.nleavers - 1,
-                             __ATOMIC_RELAXED);
-            break;
-        }
-    }
-    for (const libc_mask_scope_t *sc = state.scopes; sc && begin; sc = sc->next)
+    for (const libc_mask_scope_t *sc = state.scopes; sc; sc = sc->next)
         own |= pthread_equal(sc->owner, self);
-    if (own && !state.sys_gone && !pthread_equal(state.sys_tid, self) &&
-        state.nleavers < LIBC_LEAVERS) {
-        state.leavers[state.nleavers] = self;
-        __atomic_store_n(&state.nleavers, state.nleavers + 1, __ATOMIC_RELAXED);
-    }
+    if (own && !state.sys_gone && !pthread_equal(state.sys_tid, self))
+        atomic_or(&LIBC_TLS()->__flags, LIBC_TLS_LEAVING);
     pthread_mutex_unlock(&state.lock);
 }
 
 void __libc_signal_thread_exit_begin(void)
 {
-    thread_exit_mark(1);
+    /* Read unlocked, atomically: a scope of this thread's is only ever made by
+     * this thread, so none of them is missed; any other thread's sends it the
+     * locked way.
+     */
+    if (__atomic_load_n(&state.scopes, __ATOMIC_RELAXED))
+        thread_exit_mark();
 }
 
 void __libc_signal_thread_exit(void)
 {
-    thread_exit_mark(0);
+    /* Only this thread reads its mark, so it ends without the lock. */
+    if (leaving_self())
+        atomic_clr(&LIBC_TLS()->__flags, LIBC_TLS_LEAVING);
+}
+
+void __libc_signal_recv_chan(int chid)
+{
+    state.sys_chid = chid;
 }
 
 /* drain() on a thread on its way out left a signal it would run a handler for
- * to the system thread: wake it if idle. sys_idle is set under the lock before
- * the receive blocks: an interrupt in between finds no wait (EAGAIN), and is
- * offered again, with the lock dropped, as often as interrupt_one_waiter does;
- * past that the request waits for the next receive to end. Caller holds
- * state.lock.
+ * to the system thread: wake it. sys_wanted is set under the lock, which
+ * __libc_signal_recv_enter tests it under, and then a notification is posted on
+ * the system channel: a system thread that tested it before finds the
+ * notification queued at its receive, however long it was held on the way
+ * there, and one that tests it after sees the request. One post serves until
+ * the system thread receives it (sys_posted, __libc_signal_recv_exit), so one
+ * is queued at a time, and one the system thread no longer needs only takes it
+ * round its loop once more. The connection is made at the first wake the image
+ * needs, not while an exec is asked for (exec_hold), so a process that never
+ * needs one is not charged a descriptor for it. Only if it or the post fails
+ * (no descriptor or memory left), or while an exec is asked for (posted once
+ * the exec failed, __libc_signal_exec_end), is the system thread interrupted
+ * instead, as often as interrupt_one_waiter does: sys_idle is set under the
+ * lock before the receive blocks, so an interrupt in between finds no wait
+ * (EAGAIN), and past the retries the request waits for the next receive to end.
+ * Caller holds state.lock.
  */
 static void leaver_drain(void)
 {
     state.sys_wanted = 1;
+
+    /* Not for a system thread gone while the caller had the lock dropped:
+     * drain_sync runs what was left itself.
+     */
+    if (state.sys_posted || state.sys_gone)
+        return;
+    if (state.sys_coid == -1 && state.sys_chid != -1 && !state.exec_hold) {
+        int coid =
+            connect_attach_r(0, 0, state.sys_chid, RTMUX_SIDE_CHANNEL, 0);
+
+        if (coid >= 0)
+            state.sys_coid = coid;
+    }
+
+    /* At the lowest priority, so that it is received after every signal queued
+     * before it, a stop among them, as those would be without it.
+     */
+    if (state.sys_coid != -1 &&
+        msg_send_notification_r(state.sys_coid, 1, __LIBC_SYS_WAKE_CODE, 0) ==
+            EOK) {
+        state.sys_posted = 1;
+        return;
+    }
     for (int n = 0;
          state.sys_wanted && state.sys_idle && n < LIBC_INTR_RETRY_MAX; n++) {
         int r = thread_ctl_r(RTMUX_TCTL_INTERRUPT,
@@ -1359,7 +1416,7 @@ static void drain_sync(int sync, int own)
         if (!sigset_test(&m, sync))
             (void) deliver_one_as(sync, own);
     }
-    leaver = state.nleavers && !state.sys_gone && leaving_self();
+    leaver = !state.sys_gone && leaving_self();
 
     do {
         progress = 0;
