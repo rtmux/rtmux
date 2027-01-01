@@ -128,6 +128,15 @@ build/initramfs.cpio                   Initramfs mounted at /
 build/images/nvme.img                  NVMe backing image
 ```
 
+The ELFs above keep their debug data. The copies in `build/initramfs/`, which
+are packed into `initramfs.cpio`, do not: the archive stays in RAM for good.
+Give gdb and `addr2line` the file listed above, not the staged copy; the
+addresses are the same:
+
+```bash
+riscv-none-elf-addr2line -f -e build/servers/roottask/roottask 0x<pc>
+```
+
 ## Build system
 
 Per-component Makefiles, every output under `$(OUT)`:

@@ -3,6 +3,7 @@
 #
 # config sha256:HEX  (of .config)
 # name  max-growth-percent  text  data  bss   (bytes, from `riscv-none-elf-size`)
+# initramfs.cpio  max-growth-percent  bytes  (of the file)
 #
 # Recorded from the defconfig build with riscv-none-elf-gcc (xPack GNU RISC-V
 # Embedded GCC x86_64) 15.2.0, the toolchain CI pins, and the system lld
@@ -11,3 +12,4 @@ config sha256:3f27a1f264f0710a3a6f6f41513c6e68850a1043e6031e4478f3b7495229e89c
 kernel    2  465704  18784     102184
 roottask  2  458529   5908    4464724
 libc.so   2  260132   6948      19560
+initramfs.cpio  5  4835328
