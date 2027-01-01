@@ -419,6 +419,96 @@ static void user_slice_cases(void *gone)
     }
 }
 
+/* A kernel copy that runs into an unmapped page part way, at every length of
+ * the mapped part and so at every alignment: the call is EFAULT, every byte
+ * before the page is the one that belongs there, and the hart copies as before
+ * afterwards. Both directions, with no handler of a transfer around the copy.
+ */
+static void split_copy_cases(char *gone)
+{
+    struct _server_info ref, got;
+    char pad[sizeof ref + 16], msg[32];
+    unsigned refused = 0, prefix = 0, whole = 0, sends = 0;
+    int chid, coid = -1;
+
+    if (!gone)
+        return;
+    memset(&ref, 0, sizeof ref);
+    memset(msg, 0x5a, sizeof msg);
+    if ((chid = channel_create(0)) == -1 ||
+        (coid = connect_attach(0, 0, chid, RTMUX_SIDE_CHANNEL, 0)) == -1 ||
+        connect_server_info(0, (uint64_t) (unsigned) coid, &ref) != coid) {
+        test_fail("split copy setup", strerror(errno));
+        goto out;
+    }
+
+    for (size_t k = 1; k < sizeof ref; k++) {
+        memset(gone - k, 0xa5, k);
+        errno = 0;
+        if (connect_server_info(0, (uint64_t) (unsigned) coid,
+                                (void *) (gone - k)) != -1 ||
+            errno != EFAULT)
+            refused++;
+        if (memcmp(gone - k, &ref, k))
+            prefix++;
+        if (connect_server_info(0, (uint64_t) (unsigned) coid, &got) != coid ||
+            memcmp(&got, &ref, sizeof ref))
+            whole++;
+    }
+    for (size_t off = 0; off < 16; off++) {
+        memset(pad, 0xa5, sizeof pad);
+        if (connect_server_info(0, (uint64_t) (unsigned) coid,
+                                (void *) (pad + off)) != coid ||
+            memcmp(pad + off, &ref, sizeof ref))
+            whole++;
+        for (size_t i = 0; i < sizeof pad; i++) {
+            if ((i < off || i >= off + sizeof ref) && pad[i] != (char) 0xa5)
+                whole++;
+        }
+    }
+
+    /* A short message is copied in before the send blocks, and nothing receives
+     * on this channel: a send that is not refused would hang here.
+     */
+    for (size_t k = 0; k < sizeof msg; k++) {
+        iov_t iov[2];
+
+        memset(gone - k, 0x5a, k);
+        errno = 0;
+        if (msg_send(coid, gone - k, sizeof msg, NULL, 0) != -1 ||
+            errno != EFAULT)
+            sends++;
+        SETIOV(&iov[0], msg, 5);
+        SETIOV(&iov[1], gone - k, sizeof msg);
+        errno = 0;
+        if (msg_sendv(coid, iov, 2, NULL, 0) != -1 || errno != EFAULT)
+            sends++;
+    }
+
+    if (!refused)
+        test_ok("copy-out into an unmapped page refused");
+    else
+        test_fail("copy-out into an unmapped page refused", "not EFAULT");
+    if (!prefix)
+        test_ok("copy-out stops at the page with every byte before it");
+    else
+        test_fail("copy-out stops at the page with every byte before it",
+                  "wrong bytes before the page");
+    if (!whole)
+        test_ok("copy-out whole at every alignment");
+    else
+        test_fail("copy-out whole at every alignment", "wrong bytes");
+    if (!sends)
+        test_ok("copy-in from an unmapped page refused");
+    else
+        test_fail("copy-in from an unmapped page refused", "not EFAULT");
+out:
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) (unsigned) coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+}
+
 /* The thread calls converted to user_slice (thread_create attr, thread_join
  * status, thread_ctl runmask / data words / name / destroy stats). Each is
  * refused on range alone (wrap, boundary straddle, supervisor half) or on an
@@ -1071,6 +1161,7 @@ void test_user_ptr_negative(void)
     other_user_ptr_cases(gone);
     probe_opt_cases(gone);
     user_slice_cases(gone);
+    split_copy_cases(gone);
     thread_slice_cases(gone);
     sync_unmapped_cases();
     sync_unmap_race_case();

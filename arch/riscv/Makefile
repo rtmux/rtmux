@@ -57,7 +57,7 @@ STARTUP_COMMON_OBJECTS = $(addprefix $(STARTUP_COMMON_OBJDIR)/, \
 
 ARCH_SRC = cpu-misc cpu-elf-reloc trap-handler exit entry \
            cpu-pgtable plic trap \
-           xfer-jmp fpcontext calls as cpu-pte
+           xfer-jmp xfer-memcpy fpcontext calls as cpu-pte
 ARCH_OBJECTS = $(addprefix $(STARTUP_OBJDIR)/arch/, $(addsuffix .o, $(ARCH_SRC)))
 
 # --- Kernel objects (compiled by kernel/Makefile) ---

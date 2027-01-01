@@ -77,6 +77,17 @@ static int user_fault_past_end(uintptr_t va)
     return va < MAXVA && sv39_past_end(pgdir, va);
 }
 
+/* Whether an S-mode page fault is xfer_memcpy's own, with no handler armed to
+ * take it: a leaf that leaves ra, sp and the callee-saved registers alone, so
+ * the fault is recovered by returning from it.
+ */
+static inline bool xfer_copy_fault(const CPU_REGISTERS *regs)
+{
+    return (regs->sstatus & SSTATUS_SPP) &&
+           regs->pc - (uintptr_t) xfer_memcpy <
+               (uintptr_t) xfer_memcpy_end - (uintptr_t) xfer_memcpy;
+}
+
 /* user_fault_stale — whether a page fault at user va found an entry that now
  * allows the access, so a local fence is all it needs and the access is
  * retried. A MAP that only filled empty slots fences just the hart that made
@@ -1034,7 +1045,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
             regs->pc += 4;
             return;
         }
-        if (fh && fh->fault) {
+        if ((fh && fh->fault) || xfer_copy_fault(regs)) {
             uint64_t fault_addr = r_stval();
             if (fault_addr < KERNEL_VIRT_BASE) {
                 /* Rate-limited: any process can reach this on demand. */
@@ -1048,6 +1059,12 @@ void strap_handler_c(CPU_REGISTERS *regs)
                     scause, scause_name(scause), flags,
                     (act && act->process) ? act->process->pid : -1,
                     act ? act->tid : 0U);
+                if (!fh || !fh->fault) {
+                    regs->gpr[RISCV_REG_A0] =
+                        flags ? XFER_DST_FAULT : XFER_SRC_FAULT;
+                    regs->pc = regs->gpr[RISCV_REG_RA];
+                    return;
+                }
                 fh->fault(act, &act->reg, flags); /* longjmps */
             }
             kprintf(

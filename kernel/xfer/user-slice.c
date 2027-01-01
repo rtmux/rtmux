@@ -60,8 +60,12 @@ int user_slice_get(thread_t *act, void *dst, const void *p, size_t len)
 
 int user_slice_put(thread_t *act, void *p, const void *src, size_t len)
 {
-    struct user_slice s;
+    int err =
+        user_slice_check((uintptr_t) p, len, len, act->process->boundary_addr);
 
-    return user_slice_init(act, p, len, len, USER_SLICE_WR, &s)
-               ?: user_slice_copyout(&s, src);
+    /* No probe: the copy is the next thing done and reports the fault itself.
+     */
+    if (err || !len)
+        return err;
+    return xfer_memcpy(p, src, len) ? EFAULT : EOK;
 }

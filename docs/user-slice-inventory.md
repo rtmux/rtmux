@@ -10,8 +10,10 @@ through the typed boundary in `kernel/include/user-slice.h`
 The rule set is `user_slice_check()`: a zero length is accepted and copies
 nothing; otherwise NULL, wraparound, any byte at or above `boundary_addr`, and
 `len > max` are refused (`EFAULT`, `EMSGSIZE` for the length). The copy reads
-the slice only and runs under the xfer fault handler, so a page unmapped by a
-sibling hart returns `EFAULT`. `make check-user-slice` proves the rules and the
+the slice only and, with no fault handler armed, recovers a fault on a user
+address (`xfer_memcpy`), so a page unmapped by a sibling hart returns `EFAULT`.
+Under an armed handler the fault unwinds the caller's whole transfer, and a
+fault on a kernel address is a kernel crash. `make check-user-slice` proves the rules and the
 "copy length equals validated length" property (`tests/cbmc/user-slice.c`);
 `tests/userland/user-ptr-negative.c` exercises them on QEMU.
 

@@ -77,7 +77,14 @@ int user_slice_init(thread_t *act,
 int user_slice_copyin(void *dst, const struct user_slice *s);
 int user_slice_copyout(const struct user_slice *s, const void *src);
 
-/* One-shot forms for a fixed-size object: validate [p, p+len) and copy it. */
+/* One-shot forms for a fixed-size object: validate [p, p+len) and copy it.
+ * user_slice_put probes nothing first, so an object that crosses into an
+ * unwritable page is EFAULT with its first part stored. A caller that must
+ * refuse the pointer before a side effect uses user_slice_init, which probes
+ * the first and the last byte: that covers every page of an object of up to a
+ * page, and so also a caller that must have stored nothing, unless another
+ * thread unmaps one meanwhile.
+ */
 int user_slice_get(thread_t *act, void *dst, const void *p, size_t len);
 int user_slice_put(thread_t *act, void *p, const void *src, size_t len);
 #endif

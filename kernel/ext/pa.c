@@ -1376,6 +1376,7 @@ static void pa_pq_range_op(struct kcall_args_pa_pq_op *kap,
     uint16_t set = (uint16_t) kap->set, clr = (uint16_t) kap->clr;
     uint16_t tmask = (uint16_t) kap->tmask, tval = (uint16_t) kap->tval;
     uint16_t tmp[PA_PQ_RANGE_MAX];
+    struct user_slice out;
     size_t i;
 
     kap->result = 0;
@@ -1389,7 +1390,13 @@ static void pa_pq_range_op(struct kcall_args_pa_pq_op *kap,
     if (op == PA_PQ_GET_FLAGS_RANGE || buf) {
         for (i = 0; i < n; i++)
             tmp[i] = pq[i].flags;
-        if (user_slice_put(act, buf, tmp, n * sizeof(tmp[0])) != EOK) {
+
+        /* Probed, not user_slice_put: EFAULT must have stored nothing. The
+         * array is under a page, so the two bytes probed cover its pages.
+         */
+        if (user_slice_init(act, buf, n * sizeof(tmp[0]), sizeof(tmp),
+                            USER_SLICE_WR, &out) ||
+            user_slice_copyout(&out, tmp)) {
             SETKSTATUS(act, EFAULT);
             return;
         }
