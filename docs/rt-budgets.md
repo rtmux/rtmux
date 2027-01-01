@@ -6048,7 +6048,10 @@ The rows below are the segments gated so far:
   when each create came to reserve the notification of the thread's unblock,
   given back at its reap (`object_reserve`, `RTMUX_ITF_UNBLOCK_RESERVED`): a
   destroy, signal or timeout that ends a reply wait can then always tell the
-  server.
+  server. With roottask workers based at 10 and the signal exit hook looking
+  up the thread only for a waiter, the row takes 31503. The RISC-V register
+  image is cleared once by `thread_recycle_reset`. Both boot callers already
+  clear the entire thread before `cpu_thread_init`.
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6685,9 +6688,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31642
-p99-count: 31642
-budget-count: 31642
+max-count: 31503
+p99-count: 31503
+budget-count: 31507
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

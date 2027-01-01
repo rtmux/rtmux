@@ -19,8 +19,7 @@ void cpu_syspage_init(void)
 {
 }
 
-/* Must be called before SETKIP/SETKSP: the memset clears pc and sp too.
- * object_alloc does not zero thread structs. Threads start in S-mode (SPP=1);
+/* Call before SETKIP/SETKSP. Threads start in S-mode (SPP=1).
  * cpu_thread_enter_umode() clears SPP for user threads.
  */
 void cpu_thread_init(thread_t *act, thread_t *thp, int align)
@@ -28,7 +27,6 @@ void cpu_thread_init(thread_t *act, thread_t *thp, int align)
     (void) act;
     (void) align;
 
-    memset(&thp->reg, 0, sizeof(thp->reg));
     thp->reg.gpr[RISCV_REG_TP] = (uintptr_t) thp->un.lcl.tls;
     thp->reg.sstatus = SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SUM;
 }
