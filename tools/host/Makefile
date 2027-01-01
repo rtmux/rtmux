@@ -374,6 +374,13 @@ load-stats-test_DEPS = ../../kernel/ext/load-stats.c
 load-stats-test_FLAGS = $(HOST_CFLAGS) -std=c11
 load-stats-test_LIBS = -pthread
 
+# romfs's block reads from a driver that returns less than it was asked for. The
+# test defines pread itself, which a fortified call would go past.
+HOST_TESTS += romfs-bio-test
+romfs-bio-test_SRCS = $(ROMFS_DIR)/bio.c
+romfs-bio-test_DEPS = $(ROMFS_DIR)/bio.h $(ROMFS_DIR)/fs.h
+romfs-bio-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -U_FORTIFY_SOURCE
+
 # dev-nvme's queue code against a software controller, which runs when the
 # driver sleeps.
 NVME_DIR = ../../userland/dev-nvme

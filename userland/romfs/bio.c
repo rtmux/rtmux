@@ -7,8 +7,8 @@
  * Reads blocks from the block device fd. Simple LRU buffer cache (static array,
  * no malloc).
  *
- * Block drivers may complete partial sector reads, so we loop to fill a 4K
- * block.
+ * A block driver may return less than it was asked for, so a read loops to fill
+ * the 4K block.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -42,26 +42,22 @@ int bio_init(const char *devpath)
     return 0;
 }
 
-/* Read a full block from the device. Uses lseek+read since pread may not be in
- * libc yet.
+/* Read a full block from the device: one request, and so one device command,
+ * unless the driver returns less. The rest is then asked for from the last
+ * whole sector on, so that every request starts and ends on a sector.
  */
 static int dev_read(uint64_t blockno, uint8_t *buf)
 {
     off_t off = (off_t) (blockno * ROMFS_BSIZE);
-    if (lseek(blkfd, off, SEEK_SET) < 0)
-        return -1;
+    size_t done = 0;
 
-    size_t remain = ROMFS_BSIZE;
-    uint8_t *p = buf;
-    while (remain > 0) {
-        /* Never ask for more than is left of the block: after a partial sector
-         * the remainder is no longer a multiple of SECTOR_SIZE.
-         */
-        ssize_t n = read(blkfd, p, remain < SECTOR_SIZE ? remain : SECTOR_SIZE);
-        if (n <= 0)
+    while (done < ROMFS_BSIZE) {
+        ssize_t n =
+            pread(blkfd, buf + done, ROMFS_BSIZE - done, off + (off_t) done);
+
+        if (n < SECTOR_SIZE)
             return -1;
-        p += n;
-        remain -= (size_t) n;
+        done += (size_t) n / SECTOR_SIZE * SECTOR_SIZE;
     }
     return 0;
 }

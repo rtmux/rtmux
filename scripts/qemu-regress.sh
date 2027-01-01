@@ -913,7 +913,8 @@ Options:
                     cases.
                     pci-nvme-smoke asserts the PCI/NVMe bring-up diagnostics
                     (ECAM, BAR0 map, vendor id, GPT, IRQ/MSI vector, mainfs mount),
-                    and that one fsync of the disk sends one NVMe FLUSH.
+                    that one fsync of the disk sends one NVMe FLUSH, and that
+                    romfs reads /usr 4 KiB a command.
   --timeout SEC     Per-boot timeout in seconds (default: 180; LKL
                     single-server modes: 60; lkl-multi/lkl-multi-crash: 180;
                     lkl-multi --stress: 360). RTMUX_TIMEOUT_SCALE (an integer
@@ -3641,6 +3642,27 @@ check_hang_inject_dump()
     return 1
 }
 
+# check_usr_reads TRACE: romfs reads a 4 KiB block of /usr with one command.
+# Nothing else reads the disk past its partition table, LBAs 0 to 33.
+check_usr_reads()
+{
+    local trace="$1"
+    local nlb lba reads=0
+
+    while read -r nlb lba; do
+        [ "$((lba))" -ge 34 ] || continue
+        if [ "$nlb" -ne 8 ]; then
+            echo "  FAIL     ${MODE} read ${nlb} sector(s) of /usr at LBA ${lba}, want 8"
+            return 1
+        fi
+        reads=$((reads + 1))
+    done < <(sed -nE 's/^.*pci_nvme_read .* nlb ([0-9]+) .* lba (0x[0-9a-f]+)$/\1 \2/p' "$trace")
+    if [ "$reads" -eq 0 ]; then
+        echo "  FAIL     ${MODE} QEMU saw no read of /usr"
+        return 1
+    fi
+}
+
 # check_nvme_flushes LOG TRACE: dev-nvme sends one FLUSH for each cache it is
 # asked to make durable, which its counter (nvmestat) and QEMU's trace of the
 # controller both show.
@@ -3851,12 +3873,16 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         reset_sock="$(mktemp -u /tmp/rtmux-reset.XXXXXX)"
         steal_opts="${steal_opts:+$steal_opts }-qmp unix:${reset_sock},server=on,wait=off"
     fi
-    # The FLUSH commands QEMU's controller saw, one trace line each.
+    # The FLUSH commands, and for the smoke the reads, QEMU's controller saw, one
+    # trace line each.
     local flush_trace=
     if [ "$MODE" = pci-nvme-smoke ] || [ "$MODE" = lkl-fsd-flush ]; then
         flush_trace="${log%.log}.nvme-trace"
         : >"$flush_trace"
         steal_opts="${steal_opts:+$steal_opts }-trace pci_nvme_flush_ns -D ${flush_trace}"
+        if [ "$MODE" = pci-nvme-smoke ]; then
+            steal_opts="$steal_opts -trace pci_nvme_read"
+        fi
     fi
     local blkdebug=
     if [ "$MODE" = lkl-fsd-flush-fail ]; then
@@ -4294,6 +4320,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ -n "$flush_trace" ]; then
         check_nvme_flushes "$log" "$flush_trace" || return 1
+    fi
+    if [ "$NVME_SMOKE" -eq 1 ]; then
+        check_usr_reads "$flush_trace" || return 1
     fi
 
     if [ "$MODE" = "lkl-fsd-flush-fail" ]; then
