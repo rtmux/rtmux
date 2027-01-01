@@ -166,7 +166,9 @@ typedef struct credential_entry {
      * unlocked bump at roottask install is single-threaded early boot.)
      */
     uint32_t links;
-    struct _cred_info info;
+
+    /* Aligned as root_proc_info_t has it, so memcpy moves it by words. */
+    struct _cred_info info __attribute__((aligned(8)));
 } credential_t;
 
 typedef struct process_entry {

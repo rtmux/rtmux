@@ -293,6 +293,10 @@ bounded	kernel/startup/lib/cpio.c	cpio_iterate	while (cpio_next(data, size, &off
 bounded	kernel/startup/lib/cpio.c	cpio_normalize_name	for (;;) {	bound: boot-time prefix strip of a cpio filename; consumes one or two bytes per iteration and breaks at the first non-prefix byte, filename capped by cpio_file_info_t.filename size
 bounded	kernel/startup/lib/getopt.c	getopt	for (; *opts; ++opts) {	bound: boot-time scan of the getopt option string, ends at its NUL terminator; the string is the compile-time COMMON_OPTIONS_STRING plus "d" (a few characters)
 bounded	kernel/startup/lib/mem.c	memccpy	do {	bound: do-while decremented by --n over a size_t count, at most n iterations; exits early at byte c; boot-time libc helper
+bounded	kernel/startup/lib/mem.c	memmove	for (end = d + (n & ~(COPY_WORD - 1)); d != end; d += COPY_WORD, s += COPY_WORD)	bound: forward word copy; n/8 iterations, length chosen by kernel callers
+bounded	kernel/startup/lib/mem.c	memmove	for (end = d + n; d != end;)	bound: forward byte copy; at most 7 iterations after the words, n when the ends do not share alignment; length chosen by kernel callers
+bounded	kernel/startup/lib/mem.c	memmove	for (end = d - (n & ~(COPY_WORD - 1)); d != end;) {	bound: backward word copy; n/8 iterations, length chosen by kernel callers
+bounded	kernel/startup/lib/mem.c	memmove	for (end = d - n; d != end;)	bound: backward byte copy; at most 7 iterations after the words, n when the ends do not share alignment; length chosen by kernel callers
 bounded	kernel/startup/lib/mem.c	memset	while (n > 0 && ((uintptr_t) d & 7)) {	bound: head alignment loop in memset, at most 7 iterations (until d is 8-byte aligned) and n counts down
 bounded	kernel/startup/lib/mem.c	memset	while (n >= 8) {	bound: memset word fill; n -= 8 each iteration so at most n/8 iterations; boot-time helper, length chosen by kernel callers
 bounded	kernel/startup/lib/mem.c	strcmp	while (*p && *p == *q)	bound: boot-time string compare; ends at NUL of the shorter operand, operands are kernel-owned strings (cpio names capped by cpio_file_info_t.filename, asinfo names)
