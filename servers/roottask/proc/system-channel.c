@@ -27,7 +27,11 @@
  * __KSYS_PRIV_PROC_REGISTER_SYSCHAN) so the kernel can deliver termination and
  * shutdown notifications to it directly, then replies success with the signals
  * that were sent to the process before it had one (signal_take_early_locked),
- * which its libc acts on before main.
+ * which its libc acts on before main. A process registers the same channel
+ * again when it gets the kept-signal notice, to take the signals kept because
+ * the channel had no room for them (signal_post_locked); its system thread acts
+ * on those. No SIGKILL is among them: one is kept only while the process loads,
+ * before it has a channel.
  *
  * Parameters:
  *   ctp : I/O service context (ctp->info.pid = calling process)
@@ -58,8 +62,8 @@ int proc_syschan(ioserv_context_t *ctp, proc_syschan_t *msg)
     if (killed)
         proc_exit_finish(ctp->info.pid);
     if (r != EOK) {
-        root_log("proc_syschan: pid %d chid %d not found (r=%d)\n",
-                 ctp->info.pid, msg->i.chid, r);
+        root_log("proc_syschan: pid %d chid %d refused (r=%d)\n", ctp->info.pid,
+                 msg->i.chid, r);
         return r;
     }
 

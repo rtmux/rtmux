@@ -259,6 +259,8 @@ bool proc_zombie_within(pid_t pid, int ms);
 int exit_reap_race(void);
 int syschan_start_failure(void);
 int syschan_exec_child(void);
+int signal_kept_when_full(void);
+int signal_full_child(void);
 int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);

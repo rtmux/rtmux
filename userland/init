@@ -575,6 +575,9 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --exit-reap-race
     # An image whose system thread cannot start must exit 127 before main.
     stage suite --syschan-start-failure
+    # A signal the target's system channel has no room for must be kept and
+    # delivered once the target takes signals again, not dropped.
+    stage suite --signal-queue-full
     # A SIGKILL while a thread create is held between publishing the thread and
     # its first run must reap the victim.
     stage suite --create-kill

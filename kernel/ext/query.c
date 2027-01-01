@@ -442,7 +442,11 @@ void kext_channel_has_receivers(void *data)
 }
 
 /* Record channel chid as the process's system notification channel, where the
- * kernel delivers process-control notifications.
+ * kernel delivers process-control notifications. Registering the same channel
+ * again changes nothing (libc does so to take its kept signals); another is
+ * refused (EBUSY) while one is registered, so the kept-signal notice
+ * (kext_signal_deliver) is only ever on the one channel, and goes with its
+ * detach or destroy.
  */
 void kext_proc_register_syschan(void *data)
 {
@@ -463,6 +467,13 @@ void kext_proc_register_syschan(void *data)
         kcall_err(act, EBADF);
         return;
     }
+    if (prp->sys_chp && prp->sys_chp != chp) {
+        kspinlock_unlock(&prp->vec_slock);
+        rcu_read_unlock(&connobj_rcu);
+        rcu_read_unlock(&process_rcu);
+        kcall_err(act, EBUSY);
+        return;
+    }
     prp->sys_chp = chp;
     kspinlock_unlock(&prp->vec_slock);
     rcu_read_unlock(&connobj_rcu);
@@ -474,7 +485,8 @@ void kext_proc_register_syschan(void *data)
  * received from it: on exec, a signal queued for the old image belongs to the
  * new one. With sys_chp cleared, later deliveries get ENXIO and roottask keeps
  * the signal. The channel is left for the caller to destroy. One instance per
- * signal survives, with the sender of the last one queued.
+ * signal survives, with the sender of the last one queued. A kept-signal notice
+ * is freed with them: roottask moves what it kept to the new image itself.
  */
 void kext_proc_syschan_detach(void *data)
 {

@@ -97,6 +97,48 @@ static int __systhrd_held;
  */
 extern void __rtmux_test_systhrd_idle(void) __attribute__((weak));
 
+/* Register chid as this process's system channel with roottask, over the
+ * connection every process has to it (an attach of its own would only share
+ * that one). The reply carries the signals roottask kept for the process.
+ *
+ * Returns 0, or -1 with errno set.
+ */
+static int syschan_register(int chid, struct _proc_syschan_reply *reply)
+{
+    struct _proc_syschan msg;
+    iov_t siov, riov;
+
+    msg.type = _PROC_SYSCHAN;
+    msg.subtype = 0;
+    msg.chid = chid;
+    SETIOV(&siov, &msg, sizeof(msg));
+    SETIOV(&riov, reply, sizeof(*reply));
+    memset(reply, 0, sizeof *reply);
+    return msg_sendv(ROOTTASK_COID, &siov, 1, &riov, 1) == -1 ? -1 : 0;
+}
+
+/* The kept-signal notice: roottask holds signals the channel had no room for
+ * (see signal_post_locked), and every one sent since, until this image takes
+ * them by registering its channel again.
+ */
+static void systhrd_take_kept(void)
+{
+    struct _proc_syschan_reply reply;
+    int rc;
+
+    /* The notice is gone once received: the kept signals, and every later one,
+     * wait in roottask until this succeeds, so an interrupted send is retried.
+     * Any other failure means the channel (EBADF) or the process (ESRCH) is
+     * gone, when roottask hands the set to the next channel registered or the
+     * image an exec starts, as for a process with no channel.
+     */
+    while ((rc = syschan_register(__rtmux_syschan_chid, &reply)) != 0 &&
+           errno == EINTR)
+        ;
+    if (rc == 0)
+        __libc_signal_kept(reply.sigs, (pid_t) reply.sender);
+}
+
 /* System thread entry point. Receives notifications only
  * (msg_receive_notification). Does NOT use msg_receive — that would trigger
  * pool thread growth.
@@ -146,7 +188,10 @@ static void systhrd_loop(void)
              * unblocked, or marks it pending otherwise. See
              * lib/libc/rtmux/signal-state.c.
              */
-            __libc_signal_notification_recv(signo, sender);
+            if (signo == _NOTIFICATION_SIGNAL_KEPT)
+                systhrd_take_kept();
+            else
+                __libc_signal_notification_recv(signo, sender);
         }
     }
 }
@@ -182,9 +227,7 @@ int cpuid(void)
 void __rtmux_syschan_init(void)
 {
     int chid, rc, stop;
-    struct _proc_syschan msg;
     struct _proc_syschan_reply reply;
-    iov_t siov, riov;
     static struct _thread_attr attr;
 
     /* Reset the signal table to defaults. Safe to call before the system
@@ -231,18 +274,8 @@ void __rtmux_syschan_init(void)
 
     __libc_signal_recv_chan(chid);
 
-    /* Tell roottask about our system channel, over the connection every process
-     * has to it (an attach of its own would only share that one).
-     */
-    msg.type = _PROC_SYSCHAN;
-    msg.subtype = 0;
-    msg.chid = chid;
-
-    SETIOV(&siov, &msg, sizeof(msg));
-    SETIOV(&riov, &reply, sizeof(reply));
-
-    memset(&reply, 0, sizeof reply);
-    if (msg_sendv(ROOTTASK_COID, &siov, 1, &riov, 1) == -1)
+    /* Tell roottask about our system channel. */
+    if (syschan_register(chid, &reply) != 0)
         syschan_fail("registration failed");
 
     /* The signals kept for this image until now, before the system thread can

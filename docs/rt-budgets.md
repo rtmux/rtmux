@@ -6121,6 +6121,11 @@ The rows below are the segments gated so far:
   neither count. The probe prints the waits' counts, after the warmup, as an
   info line (`info signal handler wait, not gated, samples:`), so the cost of
   `specialret`, the handler's dispatch and the wake stays visible.
+  The row fell by 3, from 19644 to 19641, when libc's own calls came to be
+  bound at link time, and rose by 17, from 19641 to 19658, when roottask
+  began to keep a signal the channel has no room for: `signal_post_locked` now
+  looks at the target's kept set before it asks the kernel, and
+  `kext_signal_deliver` checks whether the notification was queued.
 - semaphore round trip on a shared chain (`sync-roundtrip-shared-chain`): the
   semaphore round trip with a third thread waiting on a semaphore 2048 bytes
   away in the same page. The chain index takes key bits 4 to 10 exclusive-or'd
@@ -6802,9 +6807,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 19641
-p99-count: 19641
-budget-count: 19641
+max-count: 19658
+p99-count: 19658
+budget-count: 19658
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
