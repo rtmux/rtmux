@@ -93,6 +93,7 @@ typedef struct rtmux_cap_table {
     uint64_t revoke_stale_count;
     uint64_t lookup_denied_count;
     int last_denied;
+    uint32_t scan_end; /* one past the highest slot ever filled; only rises */
 } rtmux_cap_table_t;
 
 typedef struct rtmux_cap_transfer {

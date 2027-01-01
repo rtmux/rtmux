@@ -38,6 +38,7 @@ the exact configuration of that run.
 | Message queue send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Message queue send and receive instruction count |
 | Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
 | Connection attach and detach on one channel instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach and detach on one channel instruction count |
+| Connection attach, capability mint and detach instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, capability mint and detach instruction count |
 | Thread create and join instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Thread create and join instruction count |
 | Contended mutex wait and wake instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Contended mutex wait and wake instruction count |
 | Stepped message transfer instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Stepped message transfer instruction count |
@@ -5969,7 +5970,9 @@ The rows below are the segments gated so far:
   test for a reschedule posted on the thread as well (`RESCHED_POSTED`), and by
   a further 25 when the detach's wakes came to read each thread's send mark,
   fence, and read its wake count before its state (`send_coid`,
-  `force_ready_wait`);
+  `force_ready_wait`). It fell from 10857 to 7487 when a capability scan came to
+  stop at the highest slot the table ever filled (`scan_end`), as the detach and
+  the destroy of the channel look for capabilities to revoke;
 - connection reuse: one connection attached and detached on a channel kept across the
   samples. A last client detach from a channel made without the disconnect notice used
   to leave the server's side of the connection published until the channel was
@@ -5981,7 +5984,13 @@ The rows below are the segments gated so far:
   checkpoint of the detach came to test for a reschedule posted on the thread as
   well (`RESCHED_POSTED`), and by a further 25 when the detach's wakes came to
   read each thread's send mark, fence, and read its wake count before its state
-  (`send_coid`, `force_ready_wait`).
+  (`send_coid`, `force_ready_wait`). It fell from 4401 to 3560 with the shorter
+  capability scan, though this connection has no capability to find.
+- connection with a capability: the reuse row with a `connect_server_info` between
+  the attach and the detach, which mints the connection's capability, so the detach
+  has one to revoke, as the close of a file has. It read 7471 when the detach read
+  all 128 slots of the table to find the capability and again to retire its group,
+  and 5074 with both scans stopping at the highest slot the table ever filled.
 - thread create and join: `pthread_create` with default attributes and
   `pthread_join`, so the create, the new thread's first run and return, its
   exit and reap (`thread_destroy`, with its grace period, which finds no other
@@ -6556,9 +6565,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10857
-p99-count: 10857
-budget-count: 10857
+max-count: 7487
+p99-count: 7487
+budget-count: 7487
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6575,9 +6584,28 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 4401
-p99-count: 4401
-budget-count: 4401
+max-count: 3560
+p99-count: 3560
+budget-count: 3560
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Connection attach, capability mint and detach instruction count
+unit: count
+gate-row: connection-cap
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:3f27a1f264f0710a3a6f6f41513c6e68850a1043e6031e4478f3b7495229e89c
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 5074
+p99-count: 5074
+budget-count: 5074
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6852,7 +6880,7 @@ class: Anonymous mmap and munmap beside 200 kept mappings instruction count
 unit: count
 gate-row: map-unmap-kept-200
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+config-hash: sha256:3f27a1f264f0710a3a6f6f41513c6e68850a1043e6031e4478f3b7495229e89c
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
