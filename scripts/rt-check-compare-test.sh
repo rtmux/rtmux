@@ -30,6 +30,9 @@ grep -q '^probe,period_ns,base_runs,instr_runs,base_max_ns,instr_max_ns,max_rati
 grep -q '^rt-latency,1000000,2,2,120,1000,8.333,880,90,800,710,8.889$' "$tmp/out"
 grep -q '^timer-jitter,100000,2,2,200,110,0.550,-90,160,95,-65,0.594$' "$tmp/out"
 
+# The kept log of a run that did not count moves neither side's figures.
+sed 's/max_ns=[0-9]*/max_ns=90000/' "$tmp/base-1.log" >"$tmp/base-1-invalid1.log"
+sed 's/max_ns=[0-9]*/max_ns=90000/' "$tmp/base-1.log" >"$tmp/instr-2-invalid12.log"
 "${PYTHON:-python3}" "$root/scripts/rt-check-compare.py" \
     --base "$tmp/base-*.log" --instr "$tmp/instr-*.log" \
     --aggregate median >"$tmp/median"
@@ -89,6 +92,18 @@ if grep -q 'max_delta_ns' "$tmp/abs-p99-err"; then
     echo "rt-check-compare-test: --abs failed the max within its bound" >&2
     exit 1
 fi
+
+# Such a log is not enough on its own.
+mkdir "$tmp/invalid"
+cp "$tmp/abuse-base.log" "$tmp/invalid/rt-abuse-instr-1-invalid1.log"
+if "${PYTHON:-python3}" "$root/scripts/rt-check-compare.py" \
+    --base "$tmp/abuse-base.log" \
+    --instr "$tmp/invalid/rt-abuse-instr-[0-9]*.log" \
+    >"$tmp/invalid-only" 2>&1; then
+    echo "rt-check-compare-test: an invalid run alone passed unexpectedly" >&2
+    exit 1
+fi
+grep -q 'no logs matched$' "$tmp/invalid-only"
 
 cat >"$tmp/other.log" <<'LOG'
 rt-latency: policy=SCHED_FIFO priority=60 iterations=100 period_ns=2000000 min_ns=10 avg_ns=20 max_ns=100 p99_ns=80

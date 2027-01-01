@@ -802,8 +802,11 @@ TRACE_OVERHEAD_REPEAT ?= 5
 TRACE_OVERHEAD_TIMEOUT ?= 180
 TRACE_OVERHEAD_DELTA_NS ?= 2000000
 
+# Where qemu-regress.sh --keep-logs writes the boots' logs.
+RT_LOG_DIR = $(or $(QEMU_REGRESS_LOG_DIR),build/lkl-logs)
 check-trace-overhead: $(GUEST_DEPS)
 	@echo "  CHECK    trace instrumentation overhead"
+	$(Q)rm -f '$(RT_LOG_DIR)'/rt-check-[0-9]*.log '$(RT_LOG_DIR)'/rt-check-instr-[0-9]*.log
 	$(Q)scripts/qemu-regress.sh --mode rt-check --repeat $(TRACE_OVERHEAD_REPEAT) \
 	    --timeout $(TRACE_OVERHEAD_TIMEOUT) --keep-logs
 	$(Q)scripts/qemu-regress.sh --mode rt-check-instr --repeat $(TRACE_OVERHEAD_REPEAT) \
@@ -811,13 +814,13 @@ check-trace-overhead: $(GUEST_DEPS)
 	$(Q)python3 scripts/rt-check-compare.py \
 	    --max-max-delta-ns $(TRACE_OVERHEAD_DELTA_NS) \
 	    --max-p99-delta-ns $(TRACE_OVERHEAD_DELTA_NS) \
-	    --base 'build/lkl-logs/rt-check-[0-9]*.log' \
-	    --instr 'build/lkl-logs/rt-check-instr-[0-9]*.log'
+	    --base '$(RT_LOG_DIR)/rt-check-[0-9]*.log' \
+	    --instr '$(RT_LOG_DIR)/rt-check-instr-[0-9]*.log'
 	$(Q)python3 scripts/rt-check-compare.py --aggregate median \
 	    --max-max-delta-ns $(TRACE_OVERHEAD_DELTA_NS) \
 	    --max-p99-delta-ns $(TRACE_OVERHEAD_DELTA_NS) \
-	    --base 'build/lkl-logs/rt-check-[0-9]*.log' \
-	    --instr 'build/lkl-logs/rt-check-instr-[0-9]*.log'
+	    --base '$(RT_LOG_DIR)/rt-check-[0-9]*.log' \
+	    --instr '$(RT_LOG_DIR)/rt-check-instr-[0-9]*.log'
 
 check-lkl-trace: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup
 	@echo "  CHECK    LKL traced latency windows"
@@ -1005,24 +1008,22 @@ check-crash-storm: $(GUEST_DEPS)
 # kernel: only that one prints irqoff reports.
 RT_ABUSE_TIMEOUT ?= 900
 RT_ABUSE_BUDGET_NS = $(shell sed -n 's/^BUDGET_NS = \([0-9][0-9]*\)$$/\1/p' scripts/rt-abuse-check.py)
-# Where qemu-regress.sh --keep-logs writes the boots' logs.
-RT_ABUSE_LOG_DIR = $(or $(QEMU_REGRESS_LOG_DIR),build/lkl-logs)
 check-rt-abuse: $(GUEST_DEPS)
 	$(msg) CHECK "realtime lateness under abuse"
 	$(Q)scripts/rt-abuse-check-test.sh
-	$(Q)rm -f '$(RT_ABUSE_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-instr-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-hog-[0-9]*.log
+	$(Q)rm -f '$(RT_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_LOG_DIR)'/rt-abuse-instr-[0-9]*.log '$(RT_LOG_DIR)'/rt-abuse-hog-[0-9]*.log
 	$(Q)scripts/qemu-regress.sh --mode rt-abuse --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
 	$(Q)scripts/qemu-regress.sh --mode rt-abuse-instr --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
 	$(Q)scripts/qemu-regress.sh --mode rt-abuse-hog --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
 	$(Q)test -n "$(RT_ABUSE_BUDGET_NS)" || { echo "no BUDGET_NS in scripts/rt-abuse-check.py" >&2; exit 1; }
-	$(Q)! grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-1.log' || \
+	$(Q)! grep -aq 'irqoff: ' '$(RT_LOG_DIR)/rt-abuse-1.log' || \
 	    { echo "check-rt-abuse: the baseline kernel is instrumented" >&2; exit 1; }
-	$(Q)grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-1.log' || \
+	$(Q)grep -aq 'irqoff: ' '$(RT_LOG_DIR)/rt-abuse-instr-1.log' || \
 	    { echo "check-rt-abuse: rt-abuse-instr ran an uninstrumented kernel" >&2; exit 1; }
 	$(Q)$(PYTHON) scripts/rt-check-compare.py --abs \
 	    --max-max-delta-ns $$(($(RT_ABUSE_BUDGET_NS) - 1)) \
-	    --base '$(RT_ABUSE_LOG_DIR)/rt-abuse-[0-9]*.log' \
-	    --instr '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-[0-9]*.log'
+	    --base '$(RT_LOG_DIR)/rt-abuse-[0-9]*.log' \
+	    --instr '$(RT_LOG_DIR)/rt-abuse-instr-[0-9]*.log'
 
 check-spawn-storm: $(GUEST_DEPS)
 	$(msg) CHECK "concurrent spawn storm ($(SPAWN_STORM_REPEAT) boots on 4 harts, 2 on 2)"
