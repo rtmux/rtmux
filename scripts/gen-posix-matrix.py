@@ -1092,7 +1092,10 @@ def scan_tests():
         text = strip_c_comments(path.read_text(encoding="utf-8", errors="ignore"))
         names = set()
         for name in POSIX_NAMES:
-            if re.search(r"\b" + re.escape(name) + r"\s*\(", text):
+            call = r"\b" + re.escape(name) + r"\s*\("
+            # A test that defines the function itself does not reach libc's.
+            own = r"^[A-Za-z_][\w\s*]*" + call + r"[^;{}]*\)\s*\{"
+            if re.search(call, text) and not re.search(own, text, re.M):
                 names.add(name)
         for name in names:
             out.setdefault(name, []).append(path.relative_to(ROOT).as_posix())

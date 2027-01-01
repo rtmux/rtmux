@@ -9,7 +9,9 @@
  * RTMux libc — malloc/free/calloc/realloc wrappers
  *
  * Thin wrappers around the FreeBSD-derived __crt_* allocator. This keeps the
- * POSIX namespace separate from the allocator internals.
+ * POSIX namespace separate from the allocator internals. They are weak so that
+ * a program's own set serves libc's calls too: memory that libc allocates for
+ * its caller, as strdup does, is the program's to free.
  */
 
 #include <stddef.h>
@@ -26,17 +28,17 @@ static void *nomem(void *p, int failed_request)
     return p;
 }
 
-void *malloc(size_t size)
+__attribute__((weak)) void *malloc(size_t size)
 {
     return nomem(__crt_malloc(size), size != 0);
 }
 
-void free(void *ptr)
+__attribute__((weak)) void free(void *ptr)
 {
     __crt_free(ptr);
 }
 
-void *calloc(size_t nmemb, size_t size)
+__attribute__((weak)) void *calloc(size_t nmemb, size_t size)
 {
     return nomem(__crt_calloc(nmemb, size), nmemb != 0 && size != 0);
 }
@@ -46,7 +48,7 @@ void *calloc(size_t nmemb, size_t size)
  * the diagnosis is best effort: POSIX leaves such a pointer undefined, and one
  * that is unmapped, or whose header happens to look valid, is not caught.
  */
-void *realloc(void *ptr, size_t size)
+__attribute__((weak)) void *realloc(void *ptr, size_t size)
 {
     int bad;
     void *p = __crt_realloc(ptr, size, &bad);
@@ -73,7 +75,9 @@ unsigned long long __rtmux_mallocstats_morecore(void)
     return __crt_mallocstats_morecore();
 }
 
-int posix_memalign(void **memptr, size_t alignment, size_t size)
+__attribute__((weak)) int posix_memalign(void **memptr,
+                                         size_t alignment,
+                                         size_t size)
 {
     void *p;
 

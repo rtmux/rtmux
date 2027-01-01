@@ -56,6 +56,22 @@ by device and inode only when the filesystem reports a non-zero inode (the
 initramfs reports 0 for every file). `dlsym` is provided by the loader library, not libc, and shared
 objects must carry a hash table the loader understands.
 
+A program, or an `LD_PRELOAD` object, that defines a function libc also exports
+replaces it for the program and its other libraries, but not for libc itself:
+libc's calls to its own functions are bound when `libc.so` is linked. The
+exceptions are the functions `docs/abi/libc.exports` lists as `WEAK`, mostly the
+system call wrappers and the allocator, whose replacement serves libc's calls
+too. This holds for a `libc.so` linked by lld, the default. GNU ld lacks the
+option that binds those calls, so there every replacement serves libc too
+(`docs/building.md`).
+
+A program that brings its own allocator must define all of `malloc`, `calloc`,
+`realloc`, `free` and `posix_memalign`. libc then allocates from it as well, so
+memory from `strdup` or `getcwd(NULL, 0)` can be given to the program's `free`.
+Defining only some of them does not work: memory from one allocator reaches the
+other's `free`. To change only where libc's allocator gets its memory, define
+`__crt_morecore` and `__crt_lesscore`, which are weak too.
+
 ## Filesystem differences
 
 Names resolve through roottask's namespace and servers, not a single kernel

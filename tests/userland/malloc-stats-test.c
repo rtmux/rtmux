@@ -15,11 +15,14 @@
  */
 
 #include <errno.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include "test.h"
+#include "test-util.h"
 
 static struct __rtmux_mallocstats snap(void)
 {
@@ -37,6 +40,25 @@ static unsigned long long bucket(size_t n)
     while (n > amt - 8)
         amt <<= 1;
     return amt - 8;
+}
+
+/* A program with its own allocator (own-malloc.c gives the exit codes). */
+static void test_own_malloc(void)
+{
+    static const char name[] = "a program's allocator serves libc too";
+    char *argv[] = {"own-malloc", NULL};
+    char detail[64];
+    int status = -1, rc;
+    pid_t pid;
+
+    rc = posix_spawn(&pid, "/bin/own-malloc", NULL, NULL, argv, test_initial_envp);
+    if (rc != 0) {
+        test_fail(name, strerror(rc));
+        return;
+    }
+    (void) test_waitpid(pid, &status);
+    snprintf(detail, sizeof detail, "probe status %#x", status);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, name, detail);
 }
 
 void test_malloc_stats(void)
@@ -155,4 +177,6 @@ void test_malloc_stats(void)
     free(NULL);
     b = snap();
     check(!memcmp(&a, &b, sizeof a), "free(NULL) counts nothing", "counters moved");
+
+    test_own_malloc();
 }
