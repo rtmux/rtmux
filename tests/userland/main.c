@@ -81,6 +81,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE_NAMED("kill-busy", kill_busy),
     TEST_SUITE_NAMED("yield-steal", yield_steal),
     TEST_SUITE_NAMED("stack-cache", stack_cache),
+    TEST_SUITE_NAMED("map-churn", map_churn),
     TEST_SUITE_NAMED("tty-owner", tty_owner),
 #undef TEST_SUITE_NAMED
 #undef TEST_SUITE

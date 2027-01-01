@@ -85,6 +85,7 @@ struct mm_object {
     struct vm_stuff {
         struct proc_mux_lock *mux;
         struct pa_quantum *pmem;
+        struct pmem_index *index; /* of pmem, by offset: mm-memobj.c */
         struct mm_object_ref *refs;
 
         /* RUSH2: Another restriction list for where to allocate COR memory

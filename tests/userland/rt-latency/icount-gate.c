@@ -2155,14 +2155,12 @@ static int row_pte(int unmap, uint64_t *out, const char *name)
     return rc;
 }
 
-/* An anonymous mmap of one page and its munmap, by a process that keeps
- * KEPT_MAPS others below it. roottask lists a process's anonymous memory in
- * address order and walks the list up to the page on each request, so this row
- * is the cost of the walk, which the rows above, with few mappings, do not
- * show. Every other mapping is read-only, so that no two become one. As many as
- * leave a sample well under the 1 ms clock period.
+/* An anonymous mmap of one page and its munmap, by a process that keeps maps
+ * others below it. roottask lists a process's anonymous memory in address order
+ * and finds the page's place on the list through an index, so the two rows, a
+ * few mappings and many, differ by what each kept mapping adds. Every other
+ * mapping is read-only, so that no two become one.
  */
-#define KEPT_MAPS 32
 #define KEPT_AT (PTE_ROW_AT - 0x200000)
 #define KEPT_PAGE ((size_t) 4096)
 
@@ -2183,15 +2181,15 @@ static int kept_map(uintptr_t at, int prot)
     return 0;
 }
 
-static int row_map_kept(uint64_t *out, const char *name)
+static int row_map_kept(int maps, uint64_t *out, const char *name)
 {
     int kept = 0, failed = 0, rc = -1;
 
-    while (kept < KEPT_MAPS &&
+    while (kept < maps &&
            kept_map(KEPT_AT + (uintptr_t) kept * KEPT_PAGE,
                     PROT_READ | (kept & 1 ? PROT_WRITE : 0)) == 0)
         kept++;
-    if (kept == KEPT_MAPS)
+    if (kept == maps)
         rc = MEASURE_ROW_PRE(name, (void) 0,
                              failed |= kept_map(PTE_ROW_AT, PROT_READ | PROT_WRITE) != 0 ||
                                        munmap((void *) PTE_ROW_AT, KEPT_PAGE) != 0,
@@ -2764,8 +2762,10 @@ int main(int argc, char *argv[])
     fails += row_print(rc, "pte-unmap-256k", n);
     rc = row_switch(&n);
     fails += row_print(rc, "process-switch-roundtrip", n);
-    rc = row_map_kept(&n, "map and unmap beside kept mappings");
+    rc = row_map_kept(32, &n, "map and unmap beside 32 kept mappings");
     fails += row_print(rc, "map-unmap-kept-32", n);
+    rc = row_map_kept(200, &n, "map and unmap beside 200 kept mappings");
+    fails += row_print(rc, "map-unmap-kept-200", n);
 
     {
         static const struct {
