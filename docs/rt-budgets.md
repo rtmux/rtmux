@@ -6852,7 +6852,7 @@ class: Anonymous mmap and munmap beside 200 kept mappings instruction count
 unit: count
 gate-row: map-unmap-kept-200
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+config-hash: sha256:3f27a1f264f0710a3a6f6f41513c6e68850a1043e6031e4478f3b7495229e89c
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
