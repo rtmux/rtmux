@@ -329,8 +329,14 @@ int ms_unmap(pid_t pid,
                                     (size_t) (data.end - data.start) + 1);
             }
 
-            if (!haslock)
+            if (!haslock) {
+#ifdef CONFIG_DEBUG_INJECT
+                proc_mux_unlock(&obp->mem.mm.mux);
+                path_object_unmapped(obp);
+#else
                 memobj_unlock(obp);
+#endif
+            }
         }
     }
     if (has_unmapped) {

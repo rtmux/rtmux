@@ -37,18 +37,6 @@ static int timerid = -1;
 
 /* the mutex is used to protect condvar, fd_vector and fdmem_holds */
 static pthread_mutex_t fdmem_mutex = PTHREAD_MUTEX_INITIALIZER;
-#ifdef CONFIG_DEBUG_INJECT
-/* One observed setname at a time. Contending calls simply skip observation. */
-static int fdmem_debug_setname_tid;
-static path_object_t *fdmem_debug_setname_object;
-static unsigned fdmem_debug_setname_done;
-
-unsigned vm_fd_debug_setname_done(void)
-{
-    return __atomic_load_n(&fdmem_debug_setname_done, __ATOMIC_RELAXED);
-}
-#endif
-
 static pthread_cond_t fdmem_condvar = PTHREAD_COND_INITIALIZER;
 static struct vm_fd_holds fdmem_holds;
 static path_object_t *fdmem_zombies = ZOMBIE_END;
@@ -386,87 +374,88 @@ int fdmem_create(path_object_t *obp, void *extra)
 }
 
 
-/* Finalize a file-descriptor-backed memory object.
- *
- * When called from the cleaner for the object currently being reaped, resizes
- * it to zero, removes it from the fd vector, and closes the fd. Otherwise, if
- * the object has no remaining references, stamps its stale time and places it
- * on the zombie list for later cleanup. Parameters:
+/* Finalize a file-descriptor-backed memory object: resize it to zero, take it
+ * out of the fd vector and the server index, and free its name. Only the
+ * cleaner gets here, with fdmem_mutex held, for the zombie it is freeing; it
+ * closes the fd afterwards. Parameters:
  *   obp : object to finalize
- * Return value: 1 if the object was fully torn down, 0 if it was
- *               deferred to the zombie list or still in use.
+ * Return value: 1, the object is torn down.
  */
 int fdmem_done(path_object_t *obp)
 {
-    if (obp == fdmem_cleaner_object) {
-        mm_fd_log_discard(obp);
-        if (root_vm_ops.resize(obp, 0) != EOK)
-            crash();
-        if (obp->fdmem.share.ino) {
-            int removed = 0;
-
-            fdmem_server_index =
-                fdmem_index_remove(fdmem_server_index, &obp->fdmem.server_index,
-                                   fdmem_node_compare, &removed);
-            if (!removed || !fdmem_server_nodes)
-                crash();
-            fdmem_server_nodes--;
-        }
-        vector_rem(&vm_fd_vector, (unsigned) obp->fdmem.fd);
-        free(obp->fdmem.name);
-        __atomic_sub_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
-        return 1;
-    }
-
-    fdmem_lock();
-#ifdef CONFIG_DEBUG_INJECT
-    /* Only the slot owner can match its tid and read its own object. */
-    if (__atomic_load_n(&fdmem_debug_setname_tid, __ATOMIC_ACQUIRE) ==
-            (int) pthread_self() &&
-        fdmem_debug_setname_object == obp)
-        __atomic_add_fetch(&fdmem_debug_setname_done, 1, __ATOMIC_RELAXED);
-#endif
-
-    /* RUSH3: Should we crash if obp is ever a zombie in this function, RUSH3:
-     * rather just if refs is?
-     */
-
-    /* We have to check for hdr.refs != 0 as well since object_done() could have
-     * checked for hdr.refs == 0 after mem_map_fd() has incremented it but
-     * before it did the memobj_lock().
-     */
-
-    if ((!obp->mem.mm.refs) && ((obp->hdr.refs & ~0x80000000) == 0)) {
-        obp->mem.pm.mtime = time(0);
-        if (mm_fd_write_due(obp)) {
-            /* Pages its write-back left: the cleaner tries again then, at least
-             * MM_FD_RETRY_S on, as time() counts whole seconds.
-             */
-            obp->mem.pm.mtime += MM_FD_RETRY_S + 1;
-        } else if (obp->mem.mm.flags & MM_FDMEM_STICKY) {
-            obp->mem.pm.mtime += STICKY_TIMEOUT;
-        }
-        if (!obp->hdr.next) {
-            /* Put it on the zombie list */
-            obp->hdr.next = fdmem_zombies;
-            fdmem_zombies = obp;
-            ++fdmem_zombie_gen;
-            unsigned count =
-                __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
-            fdmem_record_peak(&fdmem_zombie_peak, count);
-            /* Wake a cleaner waiting on opens once, as it turns forced. */
-            if (fdmem_zombie_count == MMAPFD_STALES_HIGHWATER + 1)
-                pthread_cond_broadcast(&fdmem_condvar);
-            (void) vm_fd_compact();
-        }
-    } else if (obp->hdr.next) {
-        /* Somebody was using an object on the zombie list. Not good. */
+    if (obp != fdmem_cleaner_object)
         crash();
+    mm_fd_log_discard(obp);
+    if (root_vm_ops.resize(obp, 0) != EOK)
+        crash();
+    if (obp->fdmem.share.ino) {
+        int removed = 0;
+
+        fdmem_server_index =
+            fdmem_index_remove(fdmem_server_index, &obp->fdmem.server_index,
+                               fdmem_node_compare, &removed);
+        if (!removed || !fdmem_server_nodes)
+            crash();
+        fdmem_server_nodes--;
     }
+    vector_rem(&vm_fd_vector, (unsigned) obp->fdmem.fd);
+    free(obp->fdmem.name);
+    __atomic_sub_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
+    return 1;
+}
 
+/* Put an object nothing references on the zombie list, for the cleaner to free
+ * once it is stale. The caller holds fdmem_mutex.
+ */
+static void fdmem_retire(path_object_t *obp)
+{
+    /* A mapping holds a reference (memref_add), and mem_map_fd takes a zombie
+     * off the list before it uses it.
+     */
+    CRASHCHECK(obp->mem.mm.refs || obp->hdr.next);
+    obp->mem.pm.mtime = time(0);
+    if (mm_fd_write_due(obp)) {
+        /* Pages its write-back left: the cleaner tries again then, at least
+         * MM_FD_RETRY_S on, as time() counts whole seconds.
+         */
+        obp->mem.pm.mtime += MM_FD_RETRY_S + 1;
+    } else if (obp->mem.mm.flags & MM_FDMEM_STICKY) {
+        obp->mem.pm.mtime += STICKY_TIMEOUT;
+    }
+    obp->hdr.next = fdmem_zombies;
+    fdmem_zombies = obp;
+    ++fdmem_zombie_gen;
+    unsigned count =
+        __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+    fdmem_record_peak(&fdmem_zombie_peak, count);
+    /* Wake a cleaner waiting on opens once, as it turns forced. */
+    if (fdmem_zombie_count == MMAPFD_STALES_HIGHWATER + 1)
+        pthread_cond_broadcast(&fdmem_condvar);
+    (void) vm_fd_compact();
+}
+
+/* Drop a reference to a mapped-file object. mem_map_fd finds one by its file
+ * and takes it back even with no reference left, under fdmem_mutex, so the last
+ * reference is dropped and the object retired in one hold of that mutex.
+ * Dropped before it, the object could be taken back, let go and freed by the
+ * cleaner while this thread still had to retire it.
+ * Return value: whether it was the last reference.
+ */
+bool fdmem_release(path_object_t *obp)
+{
+    unsigned refs = __atomic_load_n(&obp->hdr.refs, __ATOMIC_RELAXED);
+    bool last;
+
+    while (refs > 1)
+        if (__atomic_compare_exchange_n(&obp->hdr.refs, &refs, refs - 1, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return false;
+    fdmem_lock();
+    last = atomic_sub_value(&obp->hdr.refs, 1) == 1;
+    if (last)
+        fdmem_retire(obp);
     fdmem_unlock();
-
-    return 0;
+    return last;
 }
 
 
@@ -510,27 +499,12 @@ int vm_fd_setname(path_object_t *obp, char *name)
     obp->fdmem.name = copy;
     free(old);
 
-#ifdef CONFIG_DEBUG_INJECT
-    int expected = 0;
-    int tracked = __atomic_compare_exchange_n(
-        &fdmem_debug_setname_tid, &expected, (int) pthread_self(), 0,
-        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-    if (tracked)
-        fdmem_debug_setname_object = obp;
-#endif
-
-    /* Dropping the object reference can call fdmem_done(), which takes
-     * fdmem_mutex. Release it first to avoid an unsuccessful recursive lock
-     * followed by an unlock of this outer acquisition.
+    /* Dropping the last object reference takes fdmem_mutex (fdmem_release). The
+     * mapping being named holds one, so this is not the last, but let the mutex
+     * go first all the same: it is not recursive.
      */
     fdmem_unlock();
     memobj_unlock(obp);
-#ifdef CONFIG_DEBUG_INJECT
-    if (tracked) {
-        fdmem_debug_setname_object = NULL;
-        __atomic_store_n(&fdmem_debug_setname_tid, 0, __ATOMIC_RELEASE);
-    }
-#endif
 
     return 0;
 }

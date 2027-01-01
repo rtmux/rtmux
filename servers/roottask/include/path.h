@@ -176,6 +176,11 @@ size_t path_object_pathname(path_object_t *obp, size_t max, char *dest);
 path_object_t *path_object_clone(path_object_t *);
 void path_object_unclone(path_object_t *);
 void path_object_done(path_object_t *);
+#ifdef CONFIG_DEBUG_INJECT
+void path_object_unmapped(path_object_t *);
+#endif
+/* path_object_done of a mapped file (mem/vm-fd.c). */
+bool fdmem_release(path_object_t *);
 
 path_object_t *object_create(int type, void *extra, pid_t creator_pid);
 int object_done(path_object_t *);

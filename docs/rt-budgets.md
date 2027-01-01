@@ -6118,7 +6118,8 @@ The rows below are the segments gated so far:
   roottask's start does not move them, and which of that change's effects on
   roottask's own run does was not found. They fell to 114690 and 51016 when the
   walks of a process's anonymous memory came to read each run once. The map fell
-  to 109331 when roottask stopped formatting trace messages below `-vv`. Every
+  to 109331 when roottask stopped formatting trace messages below `-vv`. They
+  rose by 2 and 4 when an object's mappings came to hold a reference on it. Every
   sample maps the range the
   sample before it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
@@ -6726,9 +6727,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 109331
-p99-count: 109331
-budget-count: 109331
+max-count: 109333
+p99-count: 109333
+budget-count: 109333
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6745,9 +6746,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 51016
-p99-count: 51016
-budget-count: 51016
+max-count: 51020
+p99-count: 51020
+budget-count: 51020
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6783,9 +6784,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 217153
-p99-count: 217153
-budget-count: 217153
+max-count: 217159
+p99-count: 217159
+budget-count: 217159
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

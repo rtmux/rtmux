@@ -27,8 +27,8 @@ static void *compete(void *unused)
     return NULL;
 }
 
-/* Model the last-reference path: memobj_unlock -> object_done -> fdmem_done.
- * The competitor must be excluded during the nested fdmem_done hold.
+/* Model the last-reference path: memobj_unlock -> path_object_done ->
+ * fdmem_release. The competitor must be excluded during the nested hold.
  */
 static void memobj_unlock(path_object_t *obp)
 {

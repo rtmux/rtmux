@@ -2071,24 +2071,9 @@ static void test_sys_kstats(void)
               kstats_get(snap, "timer.expiry.drain_instret") >= 0 &&
               lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 63 +
                               (size_t) rt_heap + (size_t) precheck_fields +
-                              (size_t) harts + (size_t) inject_image),
+                              (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
-
-    if (inject_image) {
-        static const char *const keys[] = {"mmapfd.debug_setname_done"};
-        char *argv[] = {"true", NULL};
-        long before[1], after[1];
-        pid_t pid;
-        int status;
-        bool observed = kstats_sample(-1, keys, before, 1) == 0 &&
-                        posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) == 0 &&
-                        test_waitpid(pid, &status) == pid && WIFEXITED(status) &&
-                        WEXITSTATUS(status) == 0 &&
-                        kstats_sample(-1, keys, after, 1) == 0 && after[0] > before[0];
-        check(observed, "fdmem setname reaches last-reference callback",
-              "spawn did not reach the last-reference callback");
-    }
 
     /* A warm-up read, then +1 thread while one waits on a barrier. The counts are
      * of the whole system, so a thread that leaves meanwhile (roottask's pool
