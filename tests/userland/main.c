@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <elf/notes.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -410,10 +411,10 @@ enum loader_mutation {
 
 enum { LOADER_EXPECTED_ENOEXEC = 42 };
 
-/* Copy /bin/true to dst, followed by extra zero bytes. */
-static int copy_loader_fixture_extra(const char *dst, size_t extra)
+/* Copy src to dst, followed by extra zero bytes. */
+static int copy_loader_image(const char *src, const char *dst, size_t extra)
 {
-    int in = open("/bin/true", O_RDONLY);
+    int in = open(src, O_RDONLY);
 
     if (in == -1)
         return errno;
@@ -479,6 +480,11 @@ static int copy_loader_fixture_extra(const char *dst, size_t extra)
     if (close(out) != 0)
         return errno;
     return EOK;
+}
+
+static int copy_loader_fixture_extra(const char *dst, size_t extra)
+{
+    return copy_loader_image("/bin/true", dst, extra);
 }
 
 static int copy_loader_fixture(const char *dst)
@@ -1330,6 +1336,92 @@ static void check_ldso_zero_memsz_load(void)
     (void) unlink(path);
 }
 
+/* Write bytes into the stack size note of the image at path. */
+static int set_stack_note(const char *path, uint32_t bytes)
+{
+    struct rtmux_stack_note note;
+    int fd = open(path, O_RDWR);
+    int status = ENOEXEC;
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph;
+
+    if (fd == -1)
+        return errno;
+    if (pread(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr)
+        ehdr.e_phnum = 0;
+    for (Elf64_Half i = 0; i < ehdr.e_phnum; i++) {
+        if (pread(fd, &ph, sizeof ph, (off_t) (ehdr.e_phoff + i * sizeof ph)) !=
+                (ssize_t) sizeof ph ||
+            ph.p_type != PT_NOTE || ph.p_filesz != sizeof note ||
+            pread(fd, &note, sizeof note, (off_t) ph.p_offset) != (ssize_t) sizeof note ||
+            note.type != RTMUX_NT_STACK)
+            continue;
+        note.size = bytes;
+        if (pwrite(fd, &note, sizeof note, (off_t) ph.p_offset) == (ssize_t) sizeof note)
+            status = EOK;
+        break;
+    }
+    if (close(fd) != 0 && status == EOK)
+        status = errno;
+    return status;
+}
+
+/* A program's stack size note: stack-note as built runs on 64 KiB and its
+ * overflow ends on the guard below them; copies of it that ask for other sizes
+ * get whole pages, at least 64 KiB, or are refused above the cap.
+ */
+static void check_loader_stack_note(void)
+{
+    static const char path[] = "/dev/shmem/stack-note";
+    static const struct {
+        const char *name;
+        uint32_t ask;
+        const char *get; /* NULL: refused */
+    } cases[] = {
+        {"loader-negative stack-note-floor", 1, "65536"},
+        {"loader-negative stack-note-pages", 65537, "69632"},
+        {"loader-negative stack-note-default", 524288, "524288"},
+        {"loader-negative stack-note-over-cap", RTMUX_STACK_MAX + 1, NULL},
+        {"loader-negative stack-note-absurd", UINT32_MAX, NULL},
+    };
+    char *argv[] = {"stack-note", "65536", NULL};
+    char detail[64];
+    int st = -1;
+    pid_t pid;
+    int rc;
+
+    rc = posix_spawn(&pid, "/bin/stack-note", NULL, NULL, argv, NULL);
+    check(rc == EOK && test_waitpid(pid, &st) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "loader-negative stack-note-size", "the stack is not the 64 KiB asked for");
+    argv[1] = NULL;
+    st = -1;
+    rc = posix_spawn(&pid, "/bin/stack-note", NULL, NULL, argv, NULL);
+    if (rc == EOK)
+        (void) test_waitpid(pid, &st);
+    snprintf(detail, sizeof detail, "spawn %d, status 0x%x, want SIGSEGV", rc, (unsigned) st);
+    check(rc == EOK && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV,
+          "loader-negative stack-note-overflow", detail);
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        rc = copy_loader_image("/bin/stack-note", path, 0);
+        if (rc == EOK)
+            rc = set_stack_note(path, cases[i].ask);
+        if (rc != EOK) {
+            test_fail(cases[i].name, strerror(rc));
+            continue;
+        }
+        argv[1] = (char *) (cases[i].get ? cases[i].get : "0");
+        st = -1;
+        rc = posix_spawn(&pid, path, NULL, NULL, argv, NULL);
+        if (rc == EOK)
+            (void) test_waitpid(pid, &st);
+        snprintf(detail, sizeof detail, "spawn %d, status 0x%x", rc, (unsigned) st);
+        check(cases[i].get ? rc == EOK && WIFEXITED(st) && WEXITSTATUS(st) == 0 : rc == ENOEXEC,
+              cases[i].name, detail);
+    }
+    (void) unlink(path);
+}
+
 static void test_loader_negative_subset(void)
 {
     check_ldso_overlapping_loads();
@@ -1364,6 +1456,7 @@ static void test_loader_negative_subset(void)
     check_loader_runs("loader-negative longest-interp", LOADER_LONG_INTERP_EXTRA,
                       mutate_loader_long_interp,
                       "an image whose interpreter path fills PATH_MAX must load and run");
+    check_loader_stack_note();
     test_setid_loader();
 }
 

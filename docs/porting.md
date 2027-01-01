@@ -131,6 +131,20 @@ by mapping 256 KiB chunks and maps directly any request that, with its 8-byte
 header, does not fit a 128 KiB block (131,065 bytes or more).
 malloc is not async-signal-safe.
 
+Stacks are populated the same way. A program starts with 512 KiB, all of it
+backed, unless it states another size in an ELF note: put
+`RTMUX_STACK_SIZE(bytes);` from `<elf/notes.h>` (an internal header) at file
+scope in one of its sources. The loader rounds the size up to whole pages,
+raises a smaller one to 64 KiB (`RTMUX_STACK_MIN`) and refuses an image that
+asks for more than 64 MiB (`RTMUX_STACK_MAX`) with `ENOEXEC` and a line in
+`/sys/log`. The guard page below the stack and the room for the arguments come
+on top. The auxiliary vector, the thread-local storage and the dynamic linker,
+which needs about 7 KiB before `main`, use the stack itself. A stack does not
+grow, and an overflow ends the process with `SIGSEGV`, so measure the deepest
+use first. The note does not change thread stacks: `pthread_attr_setstacksize`
+sets those. The servers that use it, with what they were measured to need, are
+listed under `RTMUX_STACK_SIZE` in `docs/assumptions.md`.
+
 A private `MAP_ELF | MAP_FIXED` mapping whose file-backed part ends inside a
 page is copied, every page of it, when it is mapped, so that the bytes past
 that end can be zeroed (a part past the end of the object is anonymous memory).

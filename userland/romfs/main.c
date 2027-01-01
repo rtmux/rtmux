@@ -29,6 +29,7 @@ struct fs_ocb;
 #include <fcntl.h>
 #include <limits.h>
 #include <dirent.h>
+#include <elf/notes.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/iomsg.h>
@@ -39,6 +40,9 @@ struct fs_ocb;
 
 #include "fs.h"
 #include "bio.h"
+
+/* Measured use: docs/assumptions.md, RTMUX_STACK_SIZE. */
+RTMUX_STACK_SIZE(64 * 1024);
 
 /* Open control block (per-open state) */
 

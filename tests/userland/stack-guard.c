@@ -98,6 +98,26 @@ static int stack_guard_find(uintptr_t sp, uintptr_t *lo, uintptr_t *hi)
     }
 }
 
+/* The bytes of the calling thread's stack mapping, above its guard, or 0. */
+size_t stack_mapped_size(void)
+{
+    uintptr_t lo, hi, end;
+    int more = 1;
+
+    if (stack_guard_find((uintptr_t) __builtin_frame_address(0), &lo, &hi) != 0)
+        return 0;
+    for (end = hi; more;) {
+        more = 0;
+        for (int i = 0; i < GUARD_MAX_MAPS && guard_maps[i].size != 0; i++) {
+            if (guard_maps[i].vaddr == end && (guard_maps[i].flags & MAP_STACK)) {
+                end += (uintptr_t) guard_maps[i].size;
+                more = 1;
+            }
+        }
+    }
+    return end - hi;
+}
+
 /* Each frame stores at both ends of a buffer smaller than a page, so the
  * descent touches every page and the first store past the stack lands in the
  * guard.

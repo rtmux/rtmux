@@ -9,9 +9,13 @@
 
 #include "args.h"
 #include "globals.h"
+#include <elf/notes.h>
 #include <sys/ioserv-open.h>
 
 #define PCI_MODE (S_IFCHR | 0600)
+
+/* Measured use: docs/assumptions.md, RTMUX_STACK_SIZE. */
+RTMUX_STACK_SIZE(64 * 1024);
 
 static time_t pci_created;
 static ioserv_ops_t io_funcs;

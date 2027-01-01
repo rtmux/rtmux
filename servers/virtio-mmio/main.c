@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <elf/notes.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -28,6 +29,9 @@
 #define VIRTIO_MMIO_DELEGATION_MAX 32U
 #define PCI_ECAM_MMAP_MAX (256UL << 20)
 #define PCI_DBI_MMAP_MAX (4UL << 20)
+
+/* Measured use: docs/assumptions.md, RTMUX_STACK_SIZE. */
+RTMUX_STACK_SIZE(64 * 1024);
 
 static time_t service_created;
 static ioserv_ops_t io_funcs;

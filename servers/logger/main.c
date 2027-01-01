@@ -8,7 +8,11 @@
  */
 
 #include "externs.h"
+#include <elf/notes.h>
 #include <sys/ioserv-open.h>
+
+/* Measured use: docs/assumptions.md, RTMUX_STACK_SIZE. */
+RTMUX_STACK_SIZE(64 * 1024);
 
 static int slog_open(ioserv_context_t *ctp,
                      io_open_t *msg,
