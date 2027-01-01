@@ -5815,18 +5815,18 @@ request to roottask.
 
 | Row | Lowest | Samples at the lowest | Median (rounded down) |
 | --- | --- | --- | --- |
-| `spawn-bss-0` | 3473554 | 1 of 40 | 3477091 |
-| `spawn-bss-8m` | 5621998 | 1 of 40 | 5622819 |
+| `spawn-bss-0` | 2703763 | 1 of 40 | 2707084 |
+| `spawn-bss-8m` | 4828109 | 1 of 40 | 4828170 |
 
-The 8 MiB cost 2145728 instructions at the median (2148444 at the lowest),
-61.7 percent of `spawn-bss-0`. Spread over the 2048 pages that is about 1050
+The 8 MiB cost 2121086 instructions at the median (2124346 at the lowest),
+78.4 percent of `spawn-bss-0`. Spread over the 2048 pages that is about 1040
 instructions a page, an end-to-end difference between the two spawns, not the
 cost of one step: it holds the allocation, the zeroing and the page-table
 entries at load, and, in the samples whose wait was queued first, the unmap and
 the freeing of the same pages at exit, and these rows do not split it between
 them. The median is the mean of the two
 middle samples, rounded down to a whole instruction (the probe divides the sum
-by two in integers). Two runs of the build gave the same four figures. Before
+by two in integers). Before
 roottask cleared a page 64 bytes a pass, the same 8 MiB cost 4002664 at the
 median (6501481 and 10504145). Before the lookups on the boot image went through
 an index, `spawn-bss-0` read 6282032 at the median and `spawn-bss-8m` 8438175.
@@ -5955,7 +5955,10 @@ The rows below are the segments gated so far:
   1 MiB to 128 KiB (both timed-wait rows to 9287, timer-disarm-earliest to 909
   with 1 other timer and to 921 with more): where the system's own timers
   fall still moves these rows (a 1 ms wait added at roottask's start gives the
-  9287 set with the larger ring and the 9280 set with the smaller one);
+  9287 set with the larger ring and the 9280 set with the smaller one).
+  The timed-wait rows fell to 9281 when libc's calls to its own functions came
+  to be bound at link time, which saves the three instructions of a PLT entry
+  per call;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -5964,7 +5967,8 @@ The rows below are the segments gated so far:
   queue's uncontended process-shared mutex, with no server call. It was
   132126 instructions when each call mapped the queue for itself (`fstat`,
   `mmap` and `munmap` to the shm server, and the page-table work); keeping the
-  mapping from `mq_open` to `mq_close` brought it to 985.
+  mapping from `mq_open` to `mq_close` brought it to 985, and binding libc's
+  calls to its own functions at link time to 889.
 - connection lifecycle: a channel created, one connection attached and detached, the
   channel destroyed, one sample each. Its count above the channel row is the
   connection's share. It rose by 11 when each checkpoint of the detach came to
@@ -6119,7 +6123,7 @@ The rows below are the segments gated so far:
   searches past the other waiter for the peer, and the peer, once it has posted
   back, waits on that semaphore again on the same chain before the probe runs:
   14 instructions above the round trip on a chain of its own
-  (5425), and the probe fails the row when it is not above. It runs at four
+  (5419), and the probe fails the row when it is not above. It runs at four
   places in the page and keeps the lowest settled count, as the round trip row
   does.
 - anonymous map and unmap of 256 KiB (`pte-map-256k`, `pte-unmap-256k`): one
@@ -6176,8 +6180,11 @@ The rows below are the segments gated so far:
   request walked the list from the head, and the first row read 217169, about
   3690 for each mapping kept. A sample of either row takes about 0.14 ms, under
   the 1 ms clock period. Both rose by 1, and `pte-map-256k` fell by 38 and
-  `pte-unmap-256k` by 21, when the boot archive lost its debug data: a smaller
-  archive leaves other physical pages free.
+  `pte-unmap-256k` by 21, when the boot archive lost its debug data. Those two
+  rose by 39 and 21 when libc's own calls came to be bound at link time, which
+  made `libc.so` smaller. That is the size of the image and not more work on
+  the path: 4 KiB of unused data in the larger `libc.so` raises them by the
+  same, and 4 KiB of unused constants in the smaller one takes it back.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6196,7 +6203,8 @@ The rows below are the segments gated so far:
   settles where that row's wait does not. It fell from 2670 to 1727 when
   `drain_sync` came to find the next deliverable signal from the pending set and
   the mask as one word. Before that it tested each signal number in turn, here
-  in the pass over what is left that follows the delivery.
+  in the pass over what is left that follows the delivery. Binding libc's own
+  calls at link time brought it to 1676.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6481,9 +6489,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5425
-p99-count: 5425
-budget-count: 5425
+max-count: 5419
+p99-count: 5419
+budget-count: 5419
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6500,9 +6508,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9287
-p99-count: 9287
-budget-count: 9287
+max-count: 9281
+p99-count: 9281
+budget-count: 9281
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6519,9 +6527,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9287
-p99-count: 9287
-budget-count: 9287
+max-count: 9281
+p99-count: 9281
+budget-count: 9281
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6557,9 +6565,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 985
-p99-count: 985
-budget-count: 985
+max-count: 889
+p99-count: 889
+budget-count: 889
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6633,9 +6641,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31657
-p99-count: 31657
-budget-count: 31657
+max-count: 31642
+p99-count: 31642
+budget-count: 31642
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6652,9 +6660,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6607
-p99-count: 6607
-budget-count: 6607
+max-count: 6595
+p99-count: 6595
+budget-count: 6595
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6785,9 +6793,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 19644
-p99-count: 19644
-budget-count: 19644
+max-count: 19641
+p99-count: 19641
+budget-count: 19641
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6804,9 +6812,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5439
-p99-count: 5439
-budget-count: 5439
+max-count: 5433
+p99-count: 5433
+budget-count: 5433
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6823,9 +6831,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 90673
-p99-count: 90673
-budget-count: 90673
+max-count: 90712
+p99-count: 90712
+budget-count: 90712
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6842,9 +6850,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 38872
-p99-count: 38872
-budget-count: 38872
+max-count: 38893
+p99-count: 38893
+budget-count: 38893
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6918,9 +6926,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1727
-p99-count: 1727
-budget-count: 1727
+max-count: 1676
+p99-count: 1676
+budget-count: 1676
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

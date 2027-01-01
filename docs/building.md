@@ -6,6 +6,11 @@
   equivalent); override with `make CROSS_COMPILE=foo-`.
 - `lld` for shared-object links (`libc.so`, `ld-rtmux.so`), because xPack
   binutils ships `--disable-shared`; override `LDSHARED` for another linker.
+  `libc.so` is linked with `-Bsymbolic-non-weak-functions` when the linker lists
+  that option in its `--help` (lld does, GNU ld does not). Without it `libc.so`
+  still works, but the dynamic linker looks up libc's calls to its own functions
+  in every spawn, a program that replaces one replaces it for libc too, and
+  `make check-libc-abi` and the `malloc-stats` suite fail.
 - `qemu-system-riscv64` and OpenSBI firmware (`scripts/emu.sh` uses a system
   copy when present, otherwise QEMU's built-in one).
 - `git` and `python3`. Kconfiglib is cloned on demand into `tools/kconfig/`.

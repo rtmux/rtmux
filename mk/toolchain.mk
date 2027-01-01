@@ -63,7 +63,8 @@ GCC_INC := $(shell $(CROSS_COMPILE)gcc -print-file-name=include 2>/dev/null)
 # Shared-object linker recipe. xPack's bundled riscv-none-elf-ld is built
 # with --disable-shared, so it cannot link .so / .so outputs. Use LLD via
 # gcc's driver; override LDSHARED if your toolchain's bundled ld supports
-# -shared (e.g. riscv64-linux-gnu-gcc on Debian).
+# -shared (e.g. riscv64-linux-gnu-gcc on Debian). lib/libc/Makefile asks it
+# for an option GNU ld lacks, and links without that option when it is missing.
 #
 # The explicit -Wl,-melf64lriscv is needed because the gcc driver doesn't
 # forward an arch implication to lld when call sites omit -march/-mabi

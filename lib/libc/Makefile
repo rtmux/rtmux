@@ -220,11 +220,19 @@ $(LIBC_A): $(ALL_OBJS)
 # off, so growth of the text alone can cost every process another private page.
 # One symbol hash table is enough: ld-rtmux.so looks names up in the GNU one and
 # would only search a SysV one again after a miss.
-$(LIBC_SO): $(ALL_OBJS) libc.map
+# Calls between libc's own functions are bound here, or ld-rtmux.so would look
+# each one up in every spawn. Weak functions are left to it: programs replace
+# them (malloc). GNU ld has no such option and leaves every call to it.
+LIBC_BIND_FLAG = -Wl,-Bsymbolic-non-weak-functions
+LIBC_BIND = $(if $(findstring -Bsymbolic-non-weak-functions,\
+	$(shell $(LDSHARED) -Wl,--help 2>/dev/null)),$(LIBC_BIND_FLAG))
+
+# The link flags are in this file, so a change to it relinks.
+$(LIBC_SO): $(ALL_OBJS) libc.map Makefile
 	@mkdir -p $(@D)
 	$(msg) LD $@
 	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map \
-	    -Wl,-z,separate-loadable-segments -Wl,--hash-style=gnu -o $@ $(ALL_OBJS)
+	    -Wl,-z,separate-loadable-segments -Wl,--hash-style=gnu $(LIBC_BIND) -o $@ $(ALL_OBJS)
 
 # Pattern rules by source directory, tried in this order when a name is in
 # more than one. alloc/ also searches its own directory for headers.

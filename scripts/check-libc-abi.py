@@ -4,6 +4,12 @@
 # lib/libc/libc.map.  Each exported symbol is normalized to
 # "name type bind vis version" (tab separated, sorted by name).
 #
+# Also hold how libc.so refers to the non-weak functions it exports: its calls
+# are bound when it is linked, not looked up by ld-rtmux.so in every spawn, and
+# no object in libc.a takes such a function's address. A program linked at a
+# fixed address uses its own PLT entry as the address of a libc function, which
+# ld-rtmux.so gives to libc too, but only for a reference it still resolves.
+#
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -16,6 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXPORTS = ROOT / "docs/abi/libc.exports"
 MAP = ROOT / "lib/libc/libc.map"
+
+# The checks below read the English headings of readelf.
+_READELF_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
 TESTDATA = ROOT / "scripts/testdata/libc-abi"
 BASE = "ok.exports"
 FIXTURES = ("extra", "missing", "changed")
@@ -56,6 +65,37 @@ def read_so(so, readelf):
     return syms
 
 
+def relocations(path, readelf):
+    return subprocess.run([readelf, "-rW", path], check=True, capture_output=True,
+                          text=True, env=_READELF_ENV).stdout
+
+
+def function_refs(text):
+    """Yield (relocation type, symbol) outside the debug sections of TEXT,
+    the output of `readelf -rW`."""
+    debug = False
+    for line in text.splitlines():
+        if line.startswith("Relocation section"):
+            debug = ".debug" in line
+            continue
+        f = line.split()
+        if not debug and len(f) >= 5 and f[2].startswith("R_RISCV_"):
+            yield f[2], f[4].partition("@")[0]
+
+
+def binding_errors(so_relocs, ar_relocs, syms):
+    """Check references to the non-weak functions among the exports SYMS."""
+    strong = {n for n, s in syms.items() if s[:2] == ("FUNC", "GLOBAL")}
+    late = {n for _, n in function_refs(so_relocs) if n in strong}
+    taken = {n for t, n in function_refs(ar_relocs)
+             if n in strong and t not in ("R_RISCV_CALL_PLT", "R_RISCV_CALL", "R_RISCV_JAL")}
+    errs = [f"libc.so leaves its own {n} to the dynamic linker (see LIBC_BIND in "
+            "lib/libc/Makefile)" for n in sorted(late)]
+    errs += [f"libc takes the address of its exported {n}, which would differ from "
+             "the program's" for n in sorted(taken)]
+    return errs
+
+
 def map_globals(text):
     """Return the global names of an anonymous-node version script and
     whether it ends with a catch-all `local: *;`."""
@@ -90,6 +130,22 @@ def self_test():
         errs = compare(base, parse_exports(path.read_text(), path.name))
         if not errs or not all(e.startswith(kind) for e in errs):
             fail(f"self-test: {path.name} should report only '{kind}', got {errs}")
+
+    def relocs(section, kind, name):
+        return (f"Relocation section '{section}' at offset 0x0 contains 1 entry:\n"
+                f"0000000000001000  0000000100000005 {kind} 0000000000000000 {name} + 0\n")
+
+    call = relocs(".rela.text", "R_RISCV_CALL_PLT", "foo")
+    for so, ar, want in (
+            (relocs(".rela.plt", "R_RISCV_JUMP_SLOT", "bar"), call, 0),
+            (relocs(".rela.plt", "R_RISCV_JUMP_SLOT", "foo"), call, 1),
+            ("", relocs(".rela.text", "R_RISCV_GOT_HI20", "foo"), 1),
+            ("", relocs(".rela.data.rel", "R_RISCV_64", "foo"), 1),
+            ("", relocs(".rela.text", "R_RISCV_GOT_HI20", "bar"), 0),
+            ("", relocs(".rela.debug_info", "R_RISCV_64", "foo"), 0)):
+        errs = binding_errors(so, ar, base)
+        if len(errs) != want:
+            fail(f"self-test: want {want} binding errors, got {errs}")
     print("check-libc-abi: self-test ok")
 
 
@@ -97,6 +153,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--so", help="libc.so to inspect")
+    ap.add_argument("--archive", help="libc.a, the same objects before the link")
     ap.add_argument("--readelf", default=os.environ.get("READELF", "readelf"))
     ap.add_argument("--exports", default=str(EXPORTS))
     ap.add_argument("--map", default=str(MAP))
@@ -118,6 +175,9 @@ def main():
 
     want = parse_exports(Path(args.exports).read_text(), args.exports)
     errs = compare(want, got)
+    if args.archive:
+        errs += binding_errors(relocations(args.so, args.readelf),
+                               relocations(args.archive, args.readelf), got)
 
     names, catch_all = map_globals(Path(args.map).read_text())
     if not catch_all:
