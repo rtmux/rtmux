@@ -19,7 +19,8 @@ OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 # Single-file helper programs built by the rules below, outside the main binary.
 PROBE_OBJS = $(addprefix $(OBJDIR)/, crypttest.o setuid-probe.o preload-probe.o \
                                      sync-ignore.o slow-server.o no-syschan.o \
-                                     auxv-probe.o vi-save-reset.o own-malloc.o)
+                                     auxv-probe.o vi-save-reset.o own-malloc.o \
+                                     stack-note.o)
 PROG = $(BUILD_BASE)/syscall_testing
 CRYPTTEST = $(BUILD_BASE)/crypttest
 
@@ -47,6 +48,7 @@ SLOW_SERVER = $(BUILD_BASE)/slow-server
 NO_SYSCHAN = $(BUILD_BASE)/no-syschan
 VI_SAVE_RESET = $(BUILD_BASE)/vi-save-reset
 OWN_MALLOC = $(BUILD_BASE)/own-malloc
+STACK_NOTE = $(BUILD_BASE)/stack-note
 AUXV_PROBE = $(BUILD_BASE)/auxv-probe
 AUXV_PROBE_STATIC = $(BUILD_BASE)/auxv-probe-static
 
@@ -57,7 +59,7 @@ PRELOAD_PROBE = $(BUILD_BASE)/preload-probe.so
 
 all: $(PROG) $(CRYPTTEST) $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID) $(PRELOAD_PROBE) \
      $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) $(AUXV_PROBE) $(AUXV_PROBE_STATIC) \
-     $(VI_SAVE_RESET) $(OWN_MALLOC) $(RT_LATENCY_TARGETS) \
+     $(VI_SAVE_RESET) $(OWN_MALLOC) $(STACK_NOTE) $(RT_LATENCY_TARGETS) \
      $(LOCK_RANK_STRESS_TARGETS) $(NAMESPACE_ROUNDTRIP_TARGETS)
 
 $(OBJDIR)/%.o: %.c test.h test-util.h inject-reap.h
@@ -115,6 +117,12 @@ $(OWN_MALLOC): $(OBJDIR)/own-malloc.o $(CRT0_O) $(LIBC_SO)
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/own-malloc.o $(LIBC_SO)
 
+# The overflow of stack-guard.c on the stack its own note asks for.
+$(STACK_NOTE): $(OBJDIR)/stack-note.o $(OBJDIR)/stack-guard.o $(CRT0_O) $(LIBC_SO)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/stack-note.o $(OBJDIR)/stack-guard.o $(LIBC_SO)
+
 # No crt0: the program has its own _start and never runs libc's start-up.
 $(NO_SYSCHAN): $(OBJDIR)/no-syschan.o $(LIBC_SO)
 	@mkdir -p $(@D)
@@ -145,6 +153,7 @@ INSTALL_BIN = syscall_testing \
               no-syschan \
               vi-save-reset \
               own-malloc \
+              stack-note \
               auxv-probe \
               auxv-probe-static \
               rt-latency/rt-latency \

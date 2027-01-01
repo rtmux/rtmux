@@ -26,6 +26,9 @@
 
 #include "nvme.h"
 
+/* Backed in full, like the default 512 KiB (docs/assumptions.md). */
+#define NVME_IST_STACK_SIZE ((size_t) 64 * 1024)
+
 #ifdef CONFIG_MEASURE_IST_DRAIN
 #define IST_DRAIN_BUCKETS 32        /* log2-ns histogram width */
 #define IST_DRAIN_REPORT_EVERY 1024 /* snapshot cadence, in samples */
@@ -176,7 +179,13 @@ int nvme_ist_start(nvme_ctrl_t *c)
     }
     c->iid = NVME_IST_ATTACHING;
     {
-        int rc = pthread_create(&c->ist_tid, NULL, ist_thread, c);
+        pthread_attr_t attr;
+        int rc;
+
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, NVME_IST_STACK_SIZE);
+        rc = pthread_create(&c->ist_tid, &attr, ist_thread, c);
+        pthread_attr_destroy(&attr);
         if (rc != 0) {
             fprintf(
                 stderr,

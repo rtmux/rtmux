@@ -34,6 +34,39 @@ enum Elf_rtmux_note_types {
     RTMUX_NT_NUM
 };
 
+/* RTMUX_NT_STACK: the first stack of a program, in bytes, as one word. The
+ * loader raises a smaller request to RTMUX_STACK_MIN, rounds it up to pages and
+ * refuses the image with ENOEXEC above RTMUX_STACK_MAX.
+ */
+#define RTMUX_STACK_MIN (64U * 1024U)
+#define RTMUX_STACK_MAX (64U * 1024U * 1024U)
+
+struct rtmux_stack_note {
+    Elf32_Word namesz;
+    Elf32_Word descsz;
+    Elf32_Word type;
+    char name[(sizeof RTMUX_NOTE_NAME + 3) & ~(size_t) 3];
+    Elf32_Word size;
+};
+
+/* State the program's first stack size, once, at file scope of one of its
+ * sources. The stack is backed in full and its overflow is fatal: measure the
+ * deepest use first. Threads are not affected.
+ */
+#define RTMUX_STACK_SIZE(bytes)                                     \
+    _Static_assert((bytes) >= RTMUX_STACK_MIN &&                    \
+                       (bytes) <= RTMUX_STACK_MAX,                  \
+                   "stack size outside what the loader takes");     \
+    static const struct rtmux_stack_note rtmux_stack_note           \
+        __attribute__((section(".note.rtmux.stack"), used,      \
+                       aligned(sizeof(Elf32_Word)))) = {        \
+            .namesz = sizeof RTMUX_NOTE_NAME,                       \
+            .descsz = sizeof(Elf32_Word),                           \
+            .type = RTMUX_NT_STACK,                                 \
+            .name = RTMUX_NOTE_NAME,                                \
+            .size = (bytes),                                        \
+    }
+
 typedef struct {
     uint8_t major_version;
     uint8_t minor_version;

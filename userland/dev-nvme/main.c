@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <elf/notes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,9 @@
 #define NVME_CCODE_CLASS_SUBCLASS PCI_CCODE(0x01u, 0x08u, 0)
 #define NVME_FIND_RETRIES 50u
 #define NVME_FIND_RETRY_NS 100000000L
+
+/* Measured use: docs/assumptions.md, RTMUX_STACK_SIZE. */
+RTMUX_STACK_SIZE(64 * 1024);
 
 /* Single driver-global controller; /dev/nvme0n1 binds to its first NS. */
 static nvme_ctrl_t ctrl;

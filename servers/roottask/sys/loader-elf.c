@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <stdatomic.h>
 #include <cpu-paging.h> /* RTMUX_ROOTTASK_UADDR_BASE / _END */
+#include <align.h>
 #include <elf-range.h>
 #include "externs.h"
 #include "cpudeps.h"
@@ -368,6 +369,21 @@ static void debug_info(const void *vaddr,
     msg_sendv(VM_COID, iov, 2, 0, 0);
 }
 
+/* Take the bytes of stack an RTMUX_NT_STACK note asks for into *sizep: whole
+ * pages, and no fewer than RTMUX_STACK_MIN.
+ * Return value: EOK, or ENOEXEC (logged) above RTMUX_STACK_MAX.
+ */
+static int stack_request(const char *path, Elf32_Word bytes, uintptr_t *sizep)
+{
+    if (bytes > RTMUX_STACK_MAX) {
+        root_log("elf_load: %s asks for a %u byte stack, more than %u\n", path,
+                 bytes, RTMUX_STACK_MAX);
+        return ENOEXEC;
+    }
+    *sizep = lib_align_up_size(max_size(bytes, RTMUX_STACK_MIN), __PAGESIZE);
+    return EOK;
+}
+
 /* Load an ELF executable (and its interpreter, if any) into the address space
  * being prepared for a new process.
  *
@@ -694,13 +710,16 @@ int elf_load(int fd,
                         case RTMUX_NT_STACK:
                             if (lsp &&
                                 note->nhdr.n_descsz >= sizeof(Elf32_Word)) {
-                                lsp->stackalloc = lsp->stacksize = *p;
+                                if (stack_request(path, *p, &lsp->stacksize))
+                                    return ENOEXEC;
+                                lsp->stackalloc = lsp->stacksize;
                                 if ((note->nhdr.n_descsz >
                                      sizeof(Elf32_Word)) &&
                                     *(++p)) {
                                     lsp->flags |= PROC_LF_LAZYSTACK;
-                                    lsp->stackalloc = (*p + (__PAGESIZE - 1)) &
-                                                      ~(__PAGESIZE - 1);
+                                    if (stack_request(path, *p,
+                                                      &lsp->stackalloc))
+                                        return ENOEXEC;
                                 }
                             }
                             break;

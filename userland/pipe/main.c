@@ -27,6 +27,7 @@ struct pipe;
 #include <time.h>
 #include <unistd.h>
 #include <sys/poll.h>
+#include <elf/notes.h>
 #include <devctl/tty.h>
 #include <devctl/common.h>
 #include <devctl/misc.h>
@@ -61,6 +62,9 @@ struct pipe;
 #define PIPE_PC_NO_TRUNC 0x0002
 #define PIPE_PC_SYNC_IO 0x0004
 #define PIPE_PC_LINK_DIR 19
+
+/* Measured use: docs/assumptions.md, RTMUX_STACK_SIZE. */
+RTMUX_STACK_SIZE(64 * 1024);
 
 static const char *program_name = "pipe";
 

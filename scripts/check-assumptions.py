@@ -18,6 +18,7 @@ SCAN_PATHS = (
     "userland/romfs",
     "userland/pipe",
     "lib/libc/rtmux/signal-state.c",
+    "internal/include/elf/notes.h",
     "internal/include/sys/iomsg.h",
     "internal/include/sys/virtio-mmio-msg.h",
     "internal/include/sys/rtmux-core.h",

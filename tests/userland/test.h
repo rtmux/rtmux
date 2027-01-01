@@ -55,6 +55,7 @@ void test_nanosleep_1ns_storm(void);
 int rlimit_cpu_child(void);
 int rlimit_cpu_gated_child(const char *ready, const char *go);
 int stack_guard_child(int worker, int quiet);
+size_t stack_mapped_size(void);
 void test_stack_cache(void);
 void test_map_churn(void);
 void test_pipe_list_churn(void);
