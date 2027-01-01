@@ -31,7 +31,7 @@ static _Atomic uint64_t load_starts;
 static _Atomic uint64_t load_windows;
 static _Atomic uint64_t load_shootdowns;
 static _Atomic uint64_t load_icache;
-static _Atomic unsigned load_shootdowns_max;
+static _Atomic unsigned load_full_flushes_max;
 static _Atomic unsigned load_icache_max;
 static _Atomic uint64_t load_over_half;
 
@@ -65,19 +65,24 @@ bool load_join(address_t *adp)
     return joined;
 }
 
-void load_leave(address_t *adp, unsigned shootdowns, unsigned icache)
+void load_leave(address_t *adp,
+                unsigned targeted,
+                unsigned full,
+                unsigned icache)
 {
-    unsigned windows = 0;
+    unsigned windows = 0, shootdowns = 0;
     bool fold;
 
     kspinlock_lock(&as_slock);
-    adp->load_shootdowns += shootdowns;
+    adp->load_shootdowns += targeted + full;
+    adp->load_full_flushes += full;
     adp->load_icache_syncs += icache;
     fold = --adp->load_inflight == 0 && adp->load_settling;
     if (fold) {
         adp->load_settling = 0;
         windows = adp->load_windows;
         shootdowns = adp->load_shootdowns;
+        full = adp->load_full_flushes;
         icache = adp->load_icache_syncs;
     }
     kspinlock_unlock(&as_slock);
@@ -91,7 +96,7 @@ void load_leave(address_t *adp, unsigned shootdowns, unsigned icache)
     atomic_fetch_add_explicit(&load_icache, icache, memory_order_relaxed);
     if (2 * (uint64_t) shootdowns > windows)
         atomic_fetch_add_explicit(&load_over_half, 1, memory_order_relaxed);
-    load_max_raise(&load_shootdowns_max, shootdowns);
+    load_max_raise(&load_full_flushes_max, full);
     load_max_raise(&load_icache_max, icache);
 }
 
@@ -131,8 +136,8 @@ void mm_load_stats(struct kstat_tlb *out)
         atomic_load_explicit(&load_over_half, memory_order_relaxed);
     out->icache_remote_syncs =
         atomic_load_explicit(&icache_remote_syncs, memory_order_relaxed);
-    out->load_shootdowns_max =
-        atomic_load_explicit(&load_shootdowns_max, memory_order_relaxed);
+    out->load_full_flushes_max =
+        atomic_load_explicit(&load_full_flushes_max, memory_order_relaxed);
     out->load_icache = atomic_load_explicit(&load_icache, memory_order_relaxed);
     out->load_icache_max =
         atomic_load_explicit(&load_icache_max, memory_order_relaxed);

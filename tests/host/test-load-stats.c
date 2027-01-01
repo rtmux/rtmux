@@ -43,6 +43,7 @@ typedef struct mm_as {
     unsigned load_icache_owed;
     unsigned load_windows;
     unsigned load_shootdowns;
+    unsigned load_full_flushes;
     unsigned load_icache_syncs;
     unsigned load_inflight;
     unsigned load_settling;
@@ -50,7 +51,7 @@ typedef struct mm_as {
 
 bool load_join_locked(address_t *adp);
 bool load_join(address_t *adp);
-void load_leave(address_t *adp, unsigned shootdowns, unsigned icache);
+void load_leave(address_t *adp, unsigned targeted, unsigned full, unsigned icache);
 bool load_settle_begin(address_t *adp, bool *owed, bool *icache_owed);
 
 #include "../../kernel/ext/load-stats.c"
@@ -71,7 +72,7 @@ static void reset(void)
     atomic_store(&load_windows, 0);
     atomic_store(&load_shootdowns, 0);
     atomic_store(&load_icache, 0);
-    atomic_store(&load_shootdowns_max, 0);
+    atomic_store(&load_full_flushes_max, 0);
     atomic_store(&load_icache_max, 0);
     atomic_store(&load_over_half, 0);
 }
@@ -82,7 +83,7 @@ static void settle(void)
     bool owed, icache_owed;
 
     if (load_settle_begin(&as, &owed, &icache_owed))
-        load_leave(&as, owed ? 1 : 0, icache_owed ? 1 : 0);
+        load_leave(&as, 0, owed ? 1 : 0, icache_owed ? 1 : 0);
 }
 
 /* Forced interleaving: a settle between a broadcast's start and count. */
@@ -128,7 +129,7 @@ static void *new_broadcast(void *arg)
     sem_post(&started);
     sem_wait(&settled);
     if (joined)
-        load_leave(&as, 0, 1);
+        load_leave(&as, 0, 0, 1);
     return NULL;
 }
 
@@ -173,7 +174,7 @@ static void test_forced(void)
 
 /* Random rounds: several broadcasters, TLB and fence.i, against a settle. */
 
-static atomic_uint joined_icache, joined_tlb;
+static atomic_uint joined_icache, joined_tlb, joined_full;
 static pthread_barrier_t round_start, round_end;
 
 static void *broadcaster(void *arg)
@@ -185,7 +186,7 @@ static void *broadcaster(void *arg)
         seed = seed * 1103515245U + 12345U;
         if (seed & 0x100) {
             /* ksys_manipulate: join under as_slock with the window counted. */
-            bool joined;
+            bool joined, full = seed & 0x200; /* of every hart, or targeted */
 
             kspinlock_lock(&as_slock);
             joined = load_join_locked(&as);
@@ -196,7 +197,8 @@ static void *broadcaster(void *arg)
                 sched_yield();
             if (joined) {
                 atomic_fetch_add(&joined_tlb, 1);
-                load_leave(&as, 1, 0);
+                atomic_fetch_add(&joined_full, full);
+                load_leave(&as, !full, full, 0);
             }
         } else {
             bool joined = load_join(&as);
@@ -205,7 +207,7 @@ static void *broadcaster(void *arg)
                 sched_yield();
             if (joined) {
                 atomic_fetch_add(&joined_icache, 1);
-                load_leave(&as, 0, 1);
+                load_leave(&as, 0, 0, 1);
             }
         }
         pthread_barrier_wait(&round_end);
@@ -226,6 +228,7 @@ static void test_rounds(void)
         reset();
         atomic_store(&joined_icache, 0);
         atomic_store(&joined_tlb, 0);
+        atomic_store(&joined_full, 0);
         pthread_barrier_wait(&round_start);
         if (r & 1)
             sched_yield();
@@ -237,12 +240,13 @@ static void test_rounds(void)
         unsigned icache = atomic_load(&joined_icache) + 1;
         unsigned windows = atomic_load(&joined_tlb);
         unsigned tlb = windows + 1; /* and the settle's owed flush */
+        unsigned full = atomic_load(&joined_full) + 1;
 
         assert(atomic_load(&load_starts) == 1);
         assert(atomic_load(&load_icache) == icache);
         assert(atomic_load(&load_icache_max) == icache);
         assert(atomic_load(&load_shootdowns) == tlb);
-        assert(atomic_load(&load_shootdowns_max) == tlb);
+        assert(atomic_load(&load_full_flushes_max) == full);
         assert(atomic_load(&load_windows) == windows);
         assert(as.load_inflight == 0 && as.load_settling == 0);
     }

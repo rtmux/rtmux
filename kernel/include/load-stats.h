@@ -25,10 +25,14 @@ bool load_join_locked(struct mm_as *adp);
 bool load_join(struct mm_as *adp);
 
 /* Leave a load joined with load_join or load_settle_begin, adding the remote
- * shootdowns and fence.i broadcasts sent while joined. The last to leave a
- * settling load folds its counts into the totals and maxima.
+ * shootdowns sent while joined, of the harts in adp (targeted) or of every hart
+ * (full), and the fence.i broadcasts. The last to leave a settling load folds
+ * its counts into the totals and maxima.
  */
-void load_leave(struct mm_as *adp, unsigned shootdowns, unsigned icache);
+void load_leave(struct mm_as *adp,
+                unsigned targeted,
+                unsigned full,
+                unsigned icache);
 
 /* Start settling the load in adp: end it, so that no later broadcast joins, and
  * join it for the owed flush (*owed) and fence.i (*icache_owed) the caller

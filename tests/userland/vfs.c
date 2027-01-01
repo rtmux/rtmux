@@ -2027,7 +2027,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "tlb.load_starts") > 0 &&
               kstats_get(snap, "tlb.load_windows") >= 0 &&
               kstats_get(snap, "tlb.load_shootdowns") >= 0 &&
-              kstats_get(snap, "tlb.load_shootdowns_max") >= 0 &&
+              kstats_get(snap, "tlb.load_full_flushes_max") >= 0 &&
               kstats_get(snap, "tlb.load_icache") >= 0 &&
               kstats_get(snap, "tlb.load_icache_max") >= 0 &&
               kstats_get(snap, "tlb.load_over_half") >= 0 &&
@@ -16675,12 +16675,12 @@ static bool spawn_storm_loader_stats(long *images, long *msgs, long *msgs_max)
 
 /* The tlb.load_* counters of /sys/kstats: loaded processes started, the PTE
  * changes of their loads that needed a TLB flush (windows), their remote
- * shootdowns and fence.i broadcasts, the most shootdowns one load took and the
- * loads that took more than half their windows; and the fence.i broadcasts of
- * the whole system. False if /sys/kstats has no such keys.
+ * shootdowns and fence.i broadcasts, the most flushes of every hart one load
+ * took and the loads that took more shootdowns than half their windows; and the
+ * fence.i broadcasts of the whole system. False if /sys/kstats has no such keys.
  */
 struct spawn_tlb {
-    long starts, windows, shootdowns, max, load_icache, over_half, icache;
+    long starts, windows, shootdowns, full_max, load_icache, over_half, icache;
 };
 
 static bool spawn_storm_tlb_stats(struct spawn_tlb *t)
@@ -16695,27 +16695,33 @@ static bool spawn_storm_tlb_stats(struct spawn_tlb *t)
         t->starts = kstats_get(snap, "tlb.load_starts");
         t->windows = kstats_get(snap, "tlb.load_windows");
         t->shootdowns = kstats_get(snap, "tlb.load_shootdowns");
-        t->max = kstats_get(snap, "tlb.load_shootdowns_max");
+        t->full_max = kstats_get(snap, "tlb.load_full_flushes_max");
         t->load_icache = kstats_get(snap, "tlb.load_icache");
         t->over_half = kstats_get(snap, "tlb.load_over_half");
         t->icache = kstats_get(snap, "icache.remote_syncs");
-        ok = t->starts >= 0 && t->windows >= 0 && t->shootdowns >= 0 && t->max >= 0 &&
+        ok = t->starts >= 0 && t->windows >= 0 && t->shootdowns >= 0 && t->full_max >= 0 &&
              t->load_icache >= 0 && t->over_half >= 0 && t->icache >= 0;
     }
     (void) close(fd);
     return ok;
 }
 
-/* The most remote TLB shootdowns one load may cost (docs/rt-budgets.md,
- * "Spawn TLB shootdowns"): the one flush of every hart its start pays.
+/* The most TLB flushes of every hart one load may cost (docs/rt-budgets.md,
+ * "Spawn TLB shootdowns"): the one its start pays.
  */
-#define SPAWN_SHOOTDOWNS_MAX 1
+#define SPAWN_FULL_FLUSHES_MAX 1
+/* A storm may cost one shootdown more in this many loads, for a hart still
+ * leaving an address space being loaded. That takes a hart its host stalled, and
+ * 1 in 1820 loads has been seen.
+ */
+#define SPAWN_TARGETED_SHARE 20
 
 /* Print the TLB windows, remote shootdowns and fence.i broadcasts of the loads
  * since the t0 sample, and the fence.i broadcasts of the whole system per load
  * over the same span (the loads' own and those of the children's own runs,
- * unbounded). Bound the shootdowns of every load since boot at
- * SPAWN_SHOOTDOWNS_MAX, and require each storm load to have paid exactly the
+ * unbounded). Bound the flushes of every hart by every load since boot at
+ * SPAWN_FULL_FLUSHES_MAX and the storm's other shootdowns at one for
+ * SPAWN_TARGETED_SHARE loads, and require each storm load to have paid exactly the
  * fence.i broadcast its start owes: one per load with other harts online, none
  * on one hart, where the start fences only its own. The storm's images are in
  * memory before it, so none of its loads writes text pages that would need a
@@ -16737,15 +16743,20 @@ static void spawn_storm_check_tlb(const struct spawn_tlb *t0)
     load_icache = t.load_icache - t0->load_icache;
     printf("spawn_storm: tlb loads=%ld windows=%ld shootdowns=%ld load_icache=%ld icache=%ld "
            "windows_per_load=%ld.%02ld shootdowns_per_load=%ld.%02ld "
-           "shootdowns_max=%ld over_half=%ld icache_per_load=%ld.%02ld\n",
+           "full_flushes_max=%ld over_half=%ld icache_per_load=%ld.%02ld\n",
            n, t.windows - t0->windows, shootdowns, load_icache, icache,
            (t.windows - t0->windows) / n, (t.windows - t0->windows) * 100 / n % 100,
-           shootdowns / n, shootdowns * 100 / n % 100, t.max, t.over_half - t0->over_half,
+           shootdowns / n, shootdowns * 100 / n % 100, t.full_max, t.over_half - t0->over_half,
            icache / n, icache * 100 / n % 100);
-    snprintf(detail, sizeof detail, "a load took %ld shootdowns, more than %d", t.max,
-             SPAWN_SHOOTDOWNS_MAX);
-    check(t.max <= SPAWN_SHOOTDOWNS_MAX, "spawn_storm tlb shootdowns per load", detail);
+    snprintf(detail, sizeof detail, "a load flushed every hart %ld times, more than %d",
+             t.full_max, SPAWN_FULL_FLUSHES_MAX);
+    check(t.full_max <= SPAWN_FULL_FLUSHES_MAX, "spawn_storm tlb flushes of every hart per load",
+          detail);
     owed = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? n : 0;
+    snprintf(detail, sizeof detail, "%ld loads took %ld shootdowns, not about %ld", n, shootdowns,
+             owed);
+    check(shootdowns <= owed + owed / SPAWN_TARGETED_SHARE, "spawn_storm tlb shootdowns per load",
+          detail);
     snprintf(detail, sizeof detail, "%ld loads paid %ld fence.i broadcasts, not %ld", n,
              load_icache, owed);
     check(load_icache == owed, "spawn_storm fence.i broadcasts per load", detail);

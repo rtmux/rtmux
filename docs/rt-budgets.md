@@ -5609,9 +5609,15 @@ fails rather than starting it with writable text.
 
 `spawn-storm` requires `tlb.load_over_half` not to rise over the storm: no
 load may take more remote shootdowns than half its windows. It also requires
-`tlb.load_shootdowns_max` to be at most 1, so no load since boot took more than
-the one flush of every hart at its start, and the storm's `tlb.load_icache` to
-rise by exactly its loads (none on one hart): each storm load writes no text,
+`tlb.load_full_flushes_max` to be at most 1, so no load since boot took more
+than the one flush of every hart at its start. A load can need one more flush,
+of a single hart: a hart that served the loader in the new address space leaves
+it only on its way back to user mode (`kernel_exit`), and one that its host
+stalls there is still in it at the loader's next PTE change. One CI storm had
+1821 shootdowns for 1820 loads. A test kernel that held one in 16 of those exits
+for 1 ms had the same count in three of six storms. So the storm may cost one
+shootdown more for every 20 loads, and none on one hart. Its `tlb.load_icache`
+must rise by exactly its loads (none on one hart): each storm load writes no text,
 since its images are in memory before the storm, and maps text, so it owes the
 one `fence.i` broadcast at its start, and the total matches only if every load
 paid exactly that one. The kernel counts both per load (`mm_load_settle` in
@@ -5625,12 +5631,12 @@ first process of the boot and 5 for two later first loads of an image.
 
 ```perf-evidence
 claim: a spawn sends one remote TLB shootdown instead of one per page-table window, and its fence.i broadcasts drop from one per text segment and msync to one per load
-metric: operation count: tlb.load_shootdowns and tlb.load_windows deltas per tlb.load_starts delta, tlb.load_shootdowns_max, tlb.load_over_half; icache.remote_syncs delta per load (the whole system's, so it includes the child's own run, its dynamic linker's mprotect of libc.so among it)
+metric: operation count: tlb.load_shootdowns and tlb.load_windows deltas per tlb.load_starts delta, tlb.load_shootdowns_max (the most of any kind one load took, since replaced by tlb.load_full_flushes_max), tlb.load_over_half; icache.remote_syncs delta per load (the whole system's, so it includes the child's own run, its dynamic linker's mprotect of libc.so among it)
 command: CPUS=4 scripts/qemu-regress.sh --mode spawn-storm --keep-logs --timeout 600 (spawn_storm: tlb line)
 config: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 1620 loads in the storm
 baseline: 32414 windows and 32414 remote shootdowns for 1620 loads, 20.00 of each per load, tlb.load_shootdowns_max 21; icache.remote_syncs 9.00 per load
 result: 32414 windows and 1620 remote shootdowns, 20.00 windows and 1.00 shootdown per load, tlb.load_shootdowns_max 1, tlb.load_over_half 0; icache.remote_syncs 4.00 per load, of which tlb.load_icache 1.00 (1620 for the 1620 loads; the other 3 are the children's own dynamic linkers after their start)
-rollback-threshold: any load with more remote shootdowns than half its windows, tlb.load_shootdowns_max above 1, or a storm whose tlb.load_icache delta differs from its tlb.load_starts delta (spawn-storm fails)
+rollback-threshold: any load with more remote shootdowns than half its windows, tlb.load_full_flushes_max above 1, a storm with more remote shootdowns than 1.05 per load (any at all on one hart), or a storm whose tlb.load_icache delta differs from its tlb.load_starts delta (spawn-storm fails)
 ```
 
 The same counts on hardware (FU740) are not measured yet, nor the time a

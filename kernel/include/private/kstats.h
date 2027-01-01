@@ -74,7 +74,7 @@ struct kstat_tlb {
     uint64_t load_over_half;      /* loads with shootdowns > windows / 2 */
     uint64_t icache_remote_syncs; /* fence.i broadcasts to other harts */
     uint64_t load_icache;         /* those sent for loads, start included */
-    uint32_t load_shootdowns_max; /* the most one load took */
+    uint32_t load_full_flushes_max; /* most flushes of every hart by a load */
     uint32_t load_icache_max; /* the most fence.i broadcasts one load took */
     uint64_t remote_extra_targets;   /* harts past the first of each of them */
     uint64_t refresh_breaks;         /* page refresh marks writers broke */
