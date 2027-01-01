@@ -5442,7 +5442,7 @@ The [mutex ownership evidence contract](fdmem-ownership-evidence.md) defines
 the coverage and validity needed for complete ownership measurements.
 
 For the current RV64 layout and the default 2 MiB roottask heap, each indexed fd
-object, including a zombie, requests 232 bytes and occupies a 256-byte block
+object, including a zombie, requests 240 bytes and occupies a 256-byte block
 including its 8-byte header. The ordinary build asserts only that this object is
 at most 255 bytes. `make check-fdmem-bound` additionally checks the built RV64
 ELF's object/header sizes, arena size and large-allocation threshold, and runs a
@@ -6128,8 +6128,9 @@ The rows below are the segments gated so far:
   roottask's own run does was not found. They fell to 114690 and 51016 when the
   walks of a process's anonymous memory came to read each run once. The map fell
   to 109331 when roottask stopped formatting trace messages below `-vv`. They
-  rose by 2 and 4 when an object's mappings came to hold a reference on it. Every
-  sample maps the range the
+  rose by 2 and 4 when an object's mappings came to hold a reference on it. They
+  fell from 109337 to 90711 and from 51026 to 38893 when roottask came to find
+  the range through an index of that memory. Every sample maps the range the
   sample before it unmapped, outside the bracket; with a new 2 MiB region for
   each sample the 1 MiB map read counts that moved by a few instructions from
   one sample to the next (537311 to 538775 over forty) and never settled, so a
@@ -6150,18 +6151,28 @@ The rows below are the segments gated so far:
   thread, armed once the spawn has returned and until the server's exit, kills
   a server that stops answering, which fails the send waiting on it and the
   row; a spawn request that roottask never answers is not covered.
-- map and unmap beside kept mappings (`map-unmap-kept-32`): a 4 KiB anonymous
-  `mmap` and its `munmap` by a process that keeps 32 other one-page mappings
-  below it, alternately writable so that none merge. roottask keeps a process's
-  anonymous memory as one list in address order and walks it from the head for
-  each request, so the count grows with the mappings kept: it read 356184 when
-  each run on the way cost two private calls in most walks, and 222485 with one.
-  It fell to 217153 when roottask stopped formatting trace messages below `-vv`,
-  rose to 217159 when an object's mappings came to hold a reference on it, and
-  to 217169 when `msg_info`, which roottask asks for each map and unmap, came to
-  tell a record released by another thread's answer from a stale one, and the
-  reply's check came to read the own-only flag (`RTMUX_REPLY_OWN`).
-  32 leave a sample at about 0.45 ms, under the 1 ms clock period.
+- map and unmap beside kept mappings (`map-unmap-kept-32`,
+  `map-unmap-kept-200`): a 4 KiB anonymous `mmap` and its `munmap` by a process
+  that keeps 32, or 200, other one-page mappings below it, alternately writable
+  so that none merge. roottask keeps a process's anonymous memory as one list in
+  address order and finds the first run of a request through an index by offset
+  (`struct pmem_index`, `servers/roottask/mem/mm-memobj.c`), so the two rows are
+  69396 and 71686: 14 instructions for each further mapping, or 21 when the page
+  lies below the kept ones, whose index entries then move. Before the index each
+  request walked the list from the head, and the first row read 217169, about
+  3690 for each mapping kept. A sample of either row takes about 0.14 ms, under
+  the 1 ms clock period.
+
+  The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
+  doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
+  image), halves below a quarter, and is freed with the object's last run; an
+  object that never had a second run has none. At its largest, or when the heap
+  has no room, it drops every other entry, and a walk that passes 16 runs
+  without one adds one. 200 mappings take a block of 4 KiB.
+  At one hart, with 200 and with 2000 mappings kept, `kheap.used_bytes`,
+  `roottask.heap_used` and the fall of `pa.free_bytes` (835584 and 8351744
+  bytes) are the same with the index and without: its blocks came from heap
+  roottask had taken already.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6769,9 +6780,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 109337
-p99-count: 109337
-budget-count: 109337
+max-count: 90711
+p99-count: 90711
+budget-count: 90711
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6788,9 +6799,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 51026
-p99-count: 51026
-budget-count: 51026
+max-count: 38893
+p99-count: 38893
+budget-count: 38893
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6826,9 +6837,28 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 217169
-p99-count: 217169
-budget-count: 217169
+max-count: 69396
+p99-count: 69396
+budget-count: 69396
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Anonymous mmap and munmap beside 200 kept mappings instruction count
+unit: count
+gate-row: map-unmap-kept-200
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:5a189721f628452a04be2eaf0d504a3fa26c8c932f007854cd52e2edcdf5d50e
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 71686
+p99-count: 71686
+budget-count: 71686
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

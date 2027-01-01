@@ -5,12 +5,167 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "as.h"
 #include "pa-pq.h"
 
 #define OFF_TO_QUANTUM(o) ((unsigned) ((uint64_t) (o) >> QUANTUM_BITS))
 
+/* Runs of an object in offset order, so that a request finds its first run
+ * without a kernel call for each run before it. The list (mem.mm.pmem) is what
+ * says which runs there are; the index only says where to start on it, and a
+ * run may be missing from it, which costs a walk more steps. So an index that
+ * is as large as it may be, or that the heap has no room to grow, drops every
+ * other entry, and a walk that finds too long a stretch without one adds some.
+ * What must hold is that each entry is a run on the list, at its qpos: an entry
+ * is dropped before its run is freed, under the same hold of the object lock.
+ *
+ * Roottask's heap is a fixed arena (sys/heap.c), so an allocation here never
+ * maps memory and cannot come back to this file.
+ */
+struct pmem_index {
+    unsigned n;
+    unsigned cap;
+    struct pmem_entry {
+        unsigned qpos;
+        struct pa_quantum *pq;
+    } ent[];
+};
 
+/* With malloc's header, 2^n - 1 entries fill a block. */
+#define PMEM_INDEX_MIN 7
+
+/* 16 KiB: one process must not use up the heap with its mappings. Few in a
+ * debug-inject image, so that the tests go through a full index.
+ */
+#ifdef CONFIG_DEBUG_INJECT
+#define PMEM_INDEX_MAX 31
+#else
+#define PMEM_INDEX_MAX 1023
+#endif
+
+/* Of a fragmented allocation, and of runs a walk passes, every so many get an
+ * entry.
+ */
+#define PMEM_INDEX_STRIDE 16
+
+/* How many entries lie below qpos. */
+static unsigned index_below(const struct pmem_index *ix, uint64_t qpos)
+{
+    unsigned lo = 0;
+    unsigned hi = ix ? ix->n : 0;
+
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+
+        if (ix->ent[mid].qpos < qpos)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* The run to start a walk at for quantum qpos and up: one that begins below
+ * qpos, or the head of the list.
+ */
+static struct pa_quantum *index_seek(path_object_t *obp, uint64_t qpos)
+{
+    unsigned i = index_below(obp->mem.mm.index, qpos);
+
+    return i ? obp->mem.mm.index->ent[i - 1].pq : obp->mem.mm.pmem;
+}
+
+/* Give the index room for cap entries; false, and no change, without memory. */
+static bool index_resize(path_object_t *obp, unsigned cap)
+{
+    struct pmem_index *ix = obp->mem.mm.index;
+    unsigned n = ix ? ix->n : 0;
+
+    ix = realloc(ix, sizeof(*ix) + cap * sizeof(ix->ent[0]));
+    if (!ix)
+        return false;
+    ix->n = n;
+    ix->cap = cap;
+    obp->mem.mm.index = ix;
+    return true;
+}
+
+static void index_add(path_object_t *obp, struct pa_quantum *pq, unsigned qpos)
+{
+    struct pmem_index *ix = obp->mem.mm.index;
+    unsigned i;
+
+    if (!ix) {
+        if (!index_resize(obp, PMEM_INDEX_MIN))
+            return;
+    } else if (ix->n == ix->cap && (ix->cap == PMEM_INDEX_MAX ||
+                                    !index_resize(obp, 2 * ix->cap + 1))) {
+        ix->n /= 2;
+        for (i = 0; i < ix->n; i++)
+            ix->ent[i] = ix->ent[2 * i];
+    }
+    ix = obp->mem.mm.index;
+    i = index_below(ix, qpos);
+    memmove(&ix->ent[i + 1], &ix->ent[i], (ix->n - i) * sizeof(ix->ent[0]));
+    ix->ent[i].qpos = qpos;
+    ix->ent[i].pq = pq;
+    ix->n++;
+}
+
+/* A walk has passed the run at qpos, the steps-th from where index_seek had it
+ * start, so that no run after the first has an entry.
+ */
+static void index_passed(path_object_t *obp,
+                         struct pa_quantum *pq,
+                         unsigned qpos,
+                         unsigned steps)
+{
+    if (steps % PMEM_INDEX_STRIDE == 0)
+        index_add(obp, pq, qpos);
+}
+
+/* The run at qpos is about to leave the list. */
+static void index_drop(path_object_t *obp, unsigned qpos)
+{
+    struct pmem_index *ix = obp->mem.mm.index;
+    unsigned i = index_below(ix, qpos);
+
+    if (!ix || i == ix->n || ix->ent[i].qpos != qpos)
+        return;
+    ix->n--;
+    memmove(&ix->ent[i], &ix->ent[i + 1], (ix->n - i) * sizeof(ix->ent[0]));
+    if (ix->cap > PMEM_INDEX_MIN && ix->n < ix->cap / 4)
+        (void) index_resize(obp, ix->cap / 2);
+}
+
+/* After each change of the list: every entry is a run on it, at its qpos. */
+static void index_check(path_object_t *obp)
+{
+#ifdef CONFIG_DEBUG_INJECT
+    const struct pmem_index *ix = obp->mem.mm.index;
+    struct pa_quantum *pq;
+    struct pa_pq_node nd;
+    uint64_t end = 0;
+    unsigned i = 0;
+
+    for (pq = obp->mem.mm.pmem; pq; pq = (struct pa_quantum *) nd.next) {
+        pa_pq_node(pq, &nd);
+        CRASHCHECK(!(nd.flags & PAQ_FLAG_INUSE) || nd.run <= 0);
+        CRASHCHECK(nd.qpos < end);
+        end = (uint64_t) nd.qpos + (unsigned) nd.run;
+        if (ix && i < ix->n && ix->ent[i].pq == pq) {
+            CRASHCHECK(ix->ent[i].qpos != nd.qpos);
+            i++;
+        }
+    }
+    CRASHCHECK(ix && i != ix->n);
+#else
+    (void) obp;
+#endif
+}
 
 /* RUSH3: memobj_pmem_add and memobj_pmem_del_end should use memobj_pmem_walk
  * RUSH3: to do their work...
@@ -85,6 +240,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
     unsigned num;
     unsigned i;
     unsigned skip;
+    unsigned steps = 0;
     paddr_t paddr;
     paddr_t off;
 
@@ -93,12 +249,12 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
     qstart = OFF_TO_QUANTUM(start);
     qend = OFF_TO_QUANTUM(end);
 
-    /* Always start from head: a cached predecessor could have been unhooked
-     * between walks (its INUSE flag gone while pa_pq_inuse_next still returns
-     * the freed quantum). O(n) per call, but correct.
+    /* A run that the index gives begins before the range, so it stays on the
+     * list and its own predecessor is not needed: no prev_pq means the head
+     * only for a run that begins in the range.
      */
     prev_pq = NULL;
-    pq = obp->mem.mm.pmem;
+    pq = index_seek(obp, qstart);
 
     while (pq) {
         struct pa_quantum *advance_pq; /* default: pq for next iter */
@@ -123,6 +279,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
         run_end = run_start + (unsigned) nd.run;
         if (run_end <= qstart) {
             /* Wholly before the range: nothing here changes it. */
+            index_passed(obp, pq, run_start, ++steps);
             prev_pq = pq;
             pq = (struct pa_quantum *) nd.next;
             continue;
@@ -182,6 +339,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     pa_pq_set_inuse_qpos(tmp, this_end);
                     pa_pq_set_inuse_next(pq, tmp);
                     pa_pq_set_run(pq, (int) skip);
+                    index_add(obp, tmp, this_end);
                 } else if (this_end < run_end) {
                     /* skip == 0: free the front, keep the tail. No fake-paddr
                      * write accessor exists, so mirror the middle-free path
@@ -192,6 +350,8 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     pa_pq_set_inuse_next(tmp, next);
                     pa_pq_set_inuse_qpos(tmp, this_end);
                     chain_link_after(obp, prev_pq, tmp);
+                    index_drop(obp, run_start);
+                    index_add(obp, tmp, this_end);
                     pa_free_fake(pq);
                     advance_pq = NULL; /* prev_pq unchanged; resume at tmp */
                 } else if (skip == 0) {
@@ -200,6 +360,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                      * real-quantum case below).
                      */
                     chain_link_after(obp, prev_pq, next);
+                    index_drop(obp, run_start);
                     pa_free_fake(pq);
                     advance_pq = NULL; /* stay (prev_pq doesn't move) */
                 } else {
@@ -221,6 +382,8 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     }
                     paddr += QUANTUM_SIZE;
                 }
+                if (skip == 0)
+                    index_drop(obp, run_start);
                 if (skip == 0 && this_end >= run_end) {
                     /* Freeing the whole thing — unlink before pa_free clears
                      * INUSE, so later walkers never see a freed chain head.
@@ -238,6 +401,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     pa_pq_set_inuse_next(pq, tmp);
                     pa_pq_set_inuse_next(tmp, next);
                     pa_pq_set_inuse_qpos(tmp, this_end);
+                    index_add(obp, tmp, this_end);
                 } else if (this_end < run_end) {
                     /* Keeping a bit at the end: the original pq run head was
                      * just pa_free()'d, and the kept tail moves to tmp = pq +
@@ -253,6 +417,7 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     chain_link_after(obp, prev_pq, pq + num);
                     pa_pq_set_inuse_next(pq + num, next);
                     pa_pq_set_inuse_qpos(pq + num, this_end);
+                    index_add(obp, pq + num, this_end);
                     advance_pq = NULL;
                 }
 
@@ -276,6 +441,11 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
         }
     }
 
+    if (!obp->mem.mm.pmem) {
+        free(obp->mem.mm.index);
+        obp->mem.mm.index = NULL;
+    }
+    index_check(obp);
     return EOK;
 }
 
@@ -301,17 +471,19 @@ static int pq_insert(path_object_t *obp,
     unsigned this_end;
     unsigned add_start;
     unsigned add_end;
+    unsigned nruns;
+    unsigned steps = 0;
+
+    VERIFY_OBJ_LOCK(obp);
 
     add_start = OFF_TO_QUANTUM(off);
     add_end = add_start + numq;
     hole_start = 0;
 
-    /* Always start from head: a cached predecessor could have been unhooked
-     * between calls, and reading it (pa_pq_inuse_qpos/pa_pq_run) would be a
-     * use-after-free, as in memobj_pmem_del_end() and memobj_pmem_walk(). The
-     * CRASHCHECK below still guards against a stale entry inside the head
-     * chain, which insert cannot tolerate without re-deriving the hole
-     * geometry.
+    /* A run that the index gives begins at or before add_start, so nothing is
+     * inserted ahead of it: no prev_pq means the head only when the walk began
+     * there. The CRASHCHECK below guards against a stale entry of the list,
+     * which insert cannot tolerate without re-deriving the hole geometry.
      */
     prev_pq = NULL;
     seen = NULL;
@@ -319,7 +491,7 @@ static int pq_insert(path_object_t *obp,
     for (;;) {
         /* Past an entry that was only read, its next is in ins_nd already. */
         if (!prev_pq)
-            ins = obp->mem.mm.pmem;
+            ins = index_seek(obp, (uint64_t) add_start + 1);
         else if (prev_pq == seen)
             ins = (struct pa_quantum *) ins_nd.next;
         else
@@ -342,8 +514,13 @@ static int pq_insert(path_object_t *obp,
             pa_pq_node(new, &nd);
             CRASHCHECK(!(nd.flags & PAQ_FLAG_INUSE));
             chain_link_after(obp, prev_pq, new);
+            nruns = 0;
             do {
                 pa_pq_set_inuse_qpos(new, this_start);
+                /* A run alone on the list, as in most objects, is its head. */
+                if (nruns % PMEM_INDEX_STRIDE == 0 && (nruns || prev_pq || ins))
+                    index_add(obp, new, this_start);
+                nruns++;
                 this_start += (unsigned) nd.run;
                 prev = new;
                 new = (struct pa_quantum *) nd.next;
@@ -355,10 +532,14 @@ static int pq_insert(path_object_t *obp,
             /* prev is now the last quantum in the inserted run. */
             prev_pq = prev;
         }
-        if (hole_end >= add_end)
+        if (hole_end >= add_end) {
+            index_check(obp);
             return EOK;
+        }
         CRASHCHECK(!ins);
         hole_start = hole_end + (unsigned) ins_nd.run;
+        if (hole_start <= add_start)
+            index_passed(obp, ins, hole_end, ++steps);
         prev_pq = ins; /* advance past the run we just stepped over */
     }
 }
@@ -445,8 +626,9 @@ int memobj_pmem_split(path_object_t *obp,
 {
     struct pa_quantum *new;
     unsigned remaining;
+    unsigned qpos;
 
-    (void) obp;
+    VERIFY_OBJ_LOCK(obp);
     remaining = (unsigned) pa_pq_run(pq) - split_quanta;
     new = pa_alloc_fake(pa_quantum_to_paddr(pq) + NQUANTUM_TO_LEN(split_quanta),
                         NQUANTUM_TO_LEN(remaining));
@@ -457,10 +639,13 @@ int memobj_pmem_split(path_object_t *obp,
      * state, as memobj_pmem_del_end's kept tails do.
      */
     pa_pq_or_flags(new, pa_pq_flags(pq) & (PAQ_FLAG_RDB | PAQ_FLAG_MODIFIED));
-    pa_pq_set_inuse_qpos(new, pa_pq_inuse_qpos(pq) + split_quanta);
+    qpos = pa_pq_inuse_qpos(pq) + split_quanta;
+    pa_pq_set_inuse_qpos(new, qpos);
     pa_pq_set_inuse_next(new, pa_pq_inuse_next(pq));
     pa_pq_set_inuse_next(pq, new);
     pa_pq_set_run(pq, (int) split_quanta);
+    index_add(obp, new, qpos);
+    index_check(obp);
     return EOK;
 }
 
@@ -481,6 +666,7 @@ int memobj_pmem_walk(
     size_t qend;
     size_t start;
     size_t end;
+    unsigned steps = 0;
     bool called; /* func ran, and may have split pq or linked a run after it */
     int r;
 
@@ -495,11 +681,10 @@ int memobj_pmem_walk(
     qend = OFF_TO_QUANTUM(off_end);
     qpos = 0;
 
-    /* Always start from head, as memobj_pmem_del_end() does: a cached
-     * predecessor could have been unhooked between walks, and would trip the
-     * CRASHCHECK(pa_pq_run(pq) <= 0) below.
+    /* From a run at or before qstart, or the head: no hole that the range takes
+     * in lies before it.
      */
-    pq = obp->mem.mm.pmem;
+    pq = index_seek(obp, (uint64_t) qstart + 1);
 
     for (;;) {
         if (qpos > qend)
@@ -567,6 +752,8 @@ int memobj_pmem_walk(
             if (r != EOK)
                 goto done1;
         }
+        if (qnext <= qstart)
+            index_passed(obp, pq, nd.qpos, ++steps);
         pq = called ? pa_pq_inuse_next(pq) : (struct pa_quantum *) nd.next;
         qpos = qnext;
     }

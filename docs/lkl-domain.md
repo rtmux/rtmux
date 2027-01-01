@@ -379,8 +379,9 @@ The other userland `MAP_PHYS` allowlist entries are RT latency fixtures (and `rt
 delegated goldfish-rtc MMIO, a kernel trace ring for measurement only, or the
 typed RISC-V IOMMU MMIO plus anonymous command/DDT/page-table pages used by
 `lkl-iommu-probe`.  `capgate` maps RAM by physical address to check that it is
-refused.  `pte-partial` takes two contiguous pages with an anonymous `MAP_PHYS`
-mapping as a physical window fixture, maps the frame a physical-address query
+refused.  `map-churn` maps the UART's and the next pages among its anonymous
+ones and never touches them.
+`pte-partial` takes two contiguous pages with an anonymous `MAP_PHYS` mapping as a physical window fixture, maps the frame a physical-address query
 reported to check it holds the expected bytes, and checks that a private ELF
 mapping of `MAP_PHYS` memory ending mid-page is refused.  `kill-busy` maps one
 anonymous contiguous `MAP_PHYS` page, and maps the frame of one of its own pages
