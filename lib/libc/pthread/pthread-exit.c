@@ -25,13 +25,8 @@ void pthread_exit(void *value_ptr)
     atomic_or(&tls->__flags, PTHREAD_CANCEL_DISABLE);
     atomic_clr(&tls->__flags, PTHREAD_CANCEL_ASYNCHRONOUS); /* make defered */
 
-    /* A cancelled thread never returns through the blocking wrapper it was in;
-     * drop its wait registration before anything can run on its stack.
-     */
-    __libc_wait_purge((int) pthread_self());
-
-    /* A thread leaving a handler or a pselect delivers no signal from here on
-     * (thread_exit_mark).
+    /* Drop any on-stack wait registration and defer signal delivery for a
+     * thread leaving a handler or pselect before running cleanups.
      */
     __libc_signal_thread_exit_begin();
 

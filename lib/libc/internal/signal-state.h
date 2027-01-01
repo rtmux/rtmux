@@ -180,12 +180,6 @@ int __libc_sleep(clockid_t clock_id,
                  uint64_t ns,
                  uint64_t *remaining) __hidden;
 
-/* Unlink every registration of this thread. A cancelled or exiting thread
- * leaves its wrapped call without returning through it, so its on-stack record
- * would otherwise dangle in the list. Called from pthread_exit().
- */
-void __libc_wait_purge(int tid) __hidden;
-
 #define __LIBC_PSELECT_WAKE_CODE 1
 
 /* Negative, so that no other process can send it (only the channel's own may),

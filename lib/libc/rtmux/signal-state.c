@@ -826,18 +826,14 @@ int __libc_wait_exit_hit(libc_waiter_t *w)
     return w->tid ? wait_unregister(w) : 0;
 }
 
-/* Drop every registration of a thread that is exiting or was cancelled. tid
- * must be the calling thread's own (the lock-free early return relies on it).
+/* A cancelled thread will not return through its blocking wrapper to unlink its
+ * on-stack wait records.
  */
-void __libc_wait_purge(int tid)
+static void wait_purge(void)
 {
+    int tid = (int) pthread_self();
     libc_waiter_t **pp;
 
-    /* This thread's own records were linked under the lock, so an empty list
-     * seen here cannot hide one of them.
-     */
-    if (!__atomic_load_n(&state.waiters, __ATOMIC_ACQUIRE))
-        return;
     pthread_mutex_lock(&state.lock);
     for (pp = &state.waiters; *pp;) {
         if ((*pp)->tid == tid) {
@@ -1303,6 +1299,12 @@ static __attribute__((noinline)) void thread_exit_mark(void)
 
 void __libc_signal_thread_exit_begin(void)
 {
+    /* This thread linked its own records under the lock. An empty list cannot
+     * hide one, so look up the thread id only on the slow path.
+     */
+    if (__atomic_load_n(&state.waiters, __ATOMIC_ACQUIRE))
+        wait_purge();
+
     /* Read unlocked, atomically: a scope of this thread's is only ever made by
      * this thread, so none of them is missed; any other thread's sends it the
      * locked way.
