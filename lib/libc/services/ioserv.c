@@ -102,6 +102,13 @@ void *ioserv_ocb(ioserv_context_t *ctp, struct _msg_info *info)
     return _ioserv_ocb(ctp, info);
 }
 
+int ioserv_binding_find(struct _msg_info *info,
+                        const ioserv_ops_t **funcs,
+                        void **ocb)
+{
+    return _ioserv_binding_find(info, funcs, ocb);
+}
+
 const ioserv_ops_t *ioserv_binding_funcs(ioserv_context_t *ctp,
                                          struct _msg_info *info)
 {

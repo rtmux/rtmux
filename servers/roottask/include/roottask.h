@@ -68,7 +68,12 @@ int devzero_check(const ioserv_ops_t *funcs,
                   void *h,
                   path_object_t **pobp);
 
-/* devmem.c */
+/* devmem.c Exclude the close of a memory open while a request on another
+ * binding finds its object through the open's descriptor and takes a reference
+ * on it (mem_ocb_mutex).
+ */
+void mem_ocb_lock(void);
+void mem_ocb_unlock(void);
 int devmem_check(const ioserv_ops_t *funcs,
                  mem_map_t *msg,
                  void *h,

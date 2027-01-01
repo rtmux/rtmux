@@ -15,6 +15,7 @@
 #include "path-node.h"
 #include "path-object.h"
 #include "path.h"
+#include "root-mutex.h"
 #include "mm-internal.h"
 #include "root-process.h"
 #include <ioserv-reply.h>
@@ -580,6 +581,28 @@ static int mem_write(ioserv_context_t *ctp, io_write_t *msg, void *vocb)
 }
 
 
+/* A request on another binding can find a memory open's object through the
+ * open's descriptor (vm_find_object, memcap and vm_info, by
+ * ioserv_binding_find): nothing holds that open for it, so its close could free
+ * it, and drop the reference of its object, before the request took a reference
+ * of its own. Such a lookup and the reference it takes are made under
+ * mem_ocb_mutex, and the close takes the object from the open under it, so it
+ * either comes first, and the lookup no longer finds the open, or waits for the
+ * reference. A priority-inheriting leaf: it is taken under address-space and
+ * object locks, and nothing that blocks is done while it is held.
+ */
+static pthread_mutex_t mem_ocb_mutex;
+
+void mem_ocb_lock(void)
+{
+    root_mutex_lock(&mem_ocb_mutex);
+}
+
+void mem_ocb_unlock(void)
+{
+    pthread_mutex_unlock(&mem_ocb_mutex);
+}
+
 static int mem_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
 {
     struct mem_ocb *ocb = vocb;
@@ -587,7 +610,11 @@ static int mem_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
     if (ocb) {
         path_object_t *obp;
 
-        if ((obp = ocb->object)) {
+        mem_ocb_lock();
+        obp = ocb->object;
+        ocb->object = NULL;
+        mem_ocb_unlock();
+        if (obp) {
             /* Drop any advisory locks the closing process held on the file.
              * POSIX releases a process's locks on ANY close of a descriptor to
              * the file (and roottask closes a dead process's descriptors, so
@@ -1792,6 +1819,7 @@ static const ioserv_connect_ops_t tymem_connect_funcs = {
 
 void devmem_init(void)
 {
+    root_mutex_init_pi(&mem_ocb_mutex);
     mem_handle = ioserv_attach(dpp, NULL, "/dev/mem", 0, 0, &mem_connect_funcs,
                                &mem_io_funcs, 0);
     ioserv_attach(dpp, NULL, "/dev/shmem", 0, IOSERV_FLAG_DIR,

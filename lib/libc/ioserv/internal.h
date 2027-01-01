@@ -54,10 +54,21 @@ enum _ioserv_handle_type {
      * for that cap (EBADF otherwise).
      */
     _IOSERV_HANDLE_CHECK_CAP = (int) ((~0u ^ (~0u >> 1)) >> 1),
+
+    /* With FIND: handle points to a struct _ioserv_binding_copy, which gets the
+     * binding's functions and ocb under the table mutex, so that a close and a
+     * reuse of the binding's memory after the lookup cannot mix in another's.
+     */
+    _IOSERV_HANDLE_COPY = (int) ((~0u ^ (~0u >> 1)) >> 2),
     _IOSERV_HANDLE_FIND_LOCK = _IOSERV_HANDLE_FIND | _IOSERV_HANDLE_LOCK,
     _IOSERV_HANDLE_DISCONNECT_LOCK =
         _IOSERV_HANDLE_DISCONNECT | _IOSERV_HANDLE_LOCK,
     _IOSERV_HANDLE_REMOVE_LOCK = _IOSERV_HANDLE_REMOVE | _IOSERV_HANDLE_LOCK
+};
+
+struct _ioserv_binding_copy {
+    const ioserv_ops_t *funcs;
+    void *ocb;
 };
 
 struct _ioserv_handle_entry {

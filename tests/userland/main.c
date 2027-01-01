@@ -3009,6 +3009,8 @@ static const struct mode modes[] = {
     WINDOW("--object-release", "object_release", test_object_release,
            "no object release window in this roottask"),
     CHILD1("--object-release-child", object_release_child),
+    WINDOW("--map-close", "map_close", test_map_close,
+           "no fd MAP window in this roottask"),
     CASE("--memcap-contend", "[memcap_contend]\n", test_memcap_contend),
     CASE("--sticky-reload", "[sticky_reload]\n", test_sticky_reload),
     CHILD1("--msync-fail-child", msync_fail_child),

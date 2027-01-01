@@ -198,6 +198,12 @@ static int map_phys_names_ok(ioserv_context_t *ctp,
  * First offers the fd to the filesystem-specific checkers (devmem, devzero). If
  * none claims it, falls through to vm_open_fd for generic file mapping.
  *
+ * The open is found and the object referenced under mem_ocb_lock: a close of
+ * the fd meanwhile, by another thread of the caller or by the exit of a killed
+ * caller, would free the open and drop its reference, the last one of an
+ * unlinked shared object, before memobj_lock took its own. The checks neither
+ * block nor take locks.
+ *
  * Returns the object locked when one is found. Parameters:
  *   ctp     : I/O service context of the requesting client
  *   target  : the process a MAP is made in (NULL for a query)
@@ -213,8 +219,8 @@ int vm_find_object(ioserv_context_t *ctp,
                    path_object_t **obpp)
 {
     struct _msg_info info;
-    void *handle;
-    const ioserv_ops_t *funcs;
+    void *handle = NULL;
+    const ioserv_ops_t *funcs = NULL;
     int i;
     int status;
     path_object_t *object;
@@ -230,9 +236,8 @@ int vm_find_object(ioserv_context_t *ctp,
     info.coid = fd;
     object = NULL;
 
-    funcs = ioserv_binding_funcs(ctp, &info);
-    if (funcs) {
-        handle = ioserv_ocb(ctp, &info);
+    mem_ocb_lock();
+    if (ioserv_binding_find(&info, &funcs, &handle) == 0) {
         i = 0;
         for (;;) {
             status = fs_check[i](funcs, msg, handle, &object);
@@ -246,8 +251,10 @@ int vm_find_object(ioserv_context_t *ctp,
             }
             if (status == EOK)
                 break;
-            if (status != -1)
+            if (status != -1) {
+                mem_ocb_unlock();
                 return status;
+            }
             ++i;
             if (i >= NUM_ELTS(fs_check)) {
                 /* No filesystem-specific handler recognized this fd. Fall
@@ -257,10 +264,21 @@ int vm_find_object(ioserv_context_t *ctp,
                 break;
             }
         }
+        if (object) {
+            /* A debug window, the mutex held: a close sent meanwhile waits for
+             * its end, as it waits for the clone without one.
+             */
+            if (msg)
+                proc_pgrp_loader_window(PGRP_WINDOW_MAP_FD_OBJECT,
+                                        ctp->info.pid);
+            path_object_clone(object);
+        }
     }
+    mem_ocb_unlock();
 
     if (object) {
         memobj_lock(object);
+        path_object_done(object); /* the lock holds one */
     }
 
     /* RUSH3: If msg is absent, we'd really like to query the memory mapped

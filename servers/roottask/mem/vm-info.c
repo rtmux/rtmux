@@ -8,25 +8,38 @@
 #include <sys/memmsg.h>
 #include "mm-internal.h"
 
-static unsigned get_flags(ioserv_context_t *ctp, int fd)
+/* The typed-memory flags of fd, open on obp, in *flags: EOK, or EBADF once fd
+ * no longer names obp (closed, or open again on something else, after
+ * vm_find_object let it go). The open is read under mem_ocb_lock.
+ */
+static int get_flags(ioserv_context_t *ctp,
+                     int fd,
+                     path_object_t *obp,
+                     unsigned *flags)
 {
     struct _msg_info info;
     void *handle;
     const ioserv_ops_t *funcs;
-    path_object_t *object;
+    path_object_t *object = NULL;
     mem_map_t msg;
+    int r;
 
     info = ctp->info;
     info.coid = fd;
 
-    funcs = ioserv_binding_funcs(ctp, &info);
-    if (!funcs)
-        crash();
-    handle = ioserv_ocb(ctp, &info);
+    mem_ocb_lock();
+    if (ioserv_binding_find(&info, &funcs, &handle) != 0) {
+        mem_ocb_unlock();
+        return EBADF;
+    }
     msg.i.flags = 0;
-    if (devmem_check(funcs, &msg, handle, &object) == -1)
-        crash();
-    return msg.i.flags;
+    r = devmem_check(funcs, &msg, handle, &object);
+    r = r == -1 || object != obp ? EBADF : EOK;
+    mem_ocb_unlock();
+    if (r != EOK)
+        return r;
+    *flags = msg.i.flags;
+    return EOK;
 }
 
 
@@ -55,7 +68,10 @@ int vm_info(ioserv_context_t *ctp,
         }
         switch (obp->hdr.type) {
         case OBJECT_MEM_TYPED:
-            flags = get_flags(ctp, msg->i.fd);
+            if (get_flags(ctp, msg->i.fd, obp, &flags) != EOK) {
+                memobj_unlock(obp);
+                return EBADF;
+            }
             if (flags & IMAP_TYMEM_ALLOCATE) {
                 tymem_free_info(obp, &size, NULL);
             } else if (flags & IMAP_TYMEM_ALLOCATE_CONTIG) {

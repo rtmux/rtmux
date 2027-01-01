@@ -445,6 +445,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # An object unmapped by its last process while another process's release of
     # it is still under way must be freed once.
     stage suite --object-release
+    # A MAP of a descriptor that another thread of the caller closes while the
+    # MAP is held after finding the object must keep the object and map it.
+    stage suite --map-close
     # Two requests at different priorities on one process's memory-handle
     # table, one of them held inside it: the other waits and both finish.
     stage suite --memcap-contend
