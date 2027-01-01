@@ -130,8 +130,11 @@ terminal or orphaned process group behavior.
 Mappings are populated eagerly: `mmap` allocates and maps every page up front
 and there is no demand paging, so a large mapping costs its full size at call
 time and fails with `ENOMEM` if physical memory is short. malloc grows its heap
-by mapping 256 KiB chunks and maps directly any request that, with its 8-byte
-header, does not fit a 128 KiB block (131,065 bytes or more).
+by mapping chunks of 32, 64 and 128 KiB, then of 256 KiB each. A step smaller
+than the block it is mapped for is raised to that block's size, so a program
+whose first request needs a 128 KiB block starts with a 128 KiB chunk. malloc
+maps directly any request that, with its 8-byte header, does not fit a 128 KiB
+block (131,065 bytes or more).
 malloc is not async-signal-safe.
 
 Stacks are populated the same way. A program starts with 512 KiB, all of it

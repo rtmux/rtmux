@@ -47,12 +47,18 @@
 #endif
 
 #define RTMUX_PAGE_SIZE 4096
-#define CHUNK_SIZE (256 * 1024) /* backing requested per refill */
-#define LARGE_MIN (128 * 1024)  /* largest size-class block; see below */
-#define LARGE_HDR 16            /* size_t mapping length + overhead word */
+#define CHUNK_MIN (32 * 1024)  /* backing requested by the first refill */
+#define CHUNK_MAX (256 * 1024) /* and by the later ones; doubles in between */
+#define LARGE_MIN (128 * 1024) /* largest size-class block; see below */
+#define LARGE_HDR 16           /* size_t mapping length + overhead word */
 
 static char *pagepool_start; /* unused tail of the current chunk */
 static char *pagepool_end;
+
+/* What the next refill asks for. All of a chunk is backed when it is mapped,
+ * and most programs need little heap, so the first chunks are small.
+ */
+static size_t chunk_size = CHUNK_MIN;
 
 static int pagesz = RTMUX_PAGE_SIZE;
 
@@ -98,23 +104,43 @@ union overhead {
 #define ov_index ovu.ovu_index
 };
 
-/* Whole chunks no refill has used yet, linked through their first word. Two
- * threads that find the pool short at once both map a chunk with the lock
- * dropped; the one that comes back second keeps its chunk here for the next
- * refill. Cut into class blocks instead, a 256 KiB chunk would become one block
- * of the 256 KiB class, which no small request ever splits, so every such race
- * would cost a chunk.
+/* Whole chunks no refill has used yet. Two threads that find the pool short at
+ * once both map a chunk with the lock dropped; the one that comes back second
+ * keeps its chunk here for a later refill. Cut into class blocks instead, the
+ * chunk would become one block of a large class, which no small request ever
+ * splits, so every such race would cost a chunk. The sizes differ, so each
+ * chunk records its own.
  */
-static union overhead *spare_chunks;
+struct spare {
+    struct spare *next;
+    size_t size;
+};
+
+static struct spare *spare_chunks;
 
 /* The caller holds alloc_mutex. */
-static char *spare_take(void)
+static void spare_put(void *chunk, size_t size)
 {
-    union overhead *c = spare_chunks;
+    struct spare *c = chunk;
 
-    if (c)
-        spare_chunks = c->ov_next;
-    return (char *) c;
+    c->next = spare_chunks;
+    c->size = size;
+    spare_chunks = c;
+}
+
+/* Take a spare chunk of at least amt bytes and set *size to its size. The
+ * caller holds alloc_mutex.
+ */
+static char *spare_take(size_t amt, size_t *size)
+{
+    for (struct spare **pp = &spare_chunks, *c; (c = *pp); pp = &c->next) {
+        if (c->size < amt)
+            continue;
+        *pp = c->next;
+        *size = c->size;
+        return (char *) c;
+    }
+    return NULL;
 }
 
 /* True for a request that is mapped directly rather than cut from a class. */
@@ -518,13 +544,20 @@ static int refill(int bucket, int cached_only)
     size_t nblks = amt / sz;
 
     if ((size_t) (pagepool_end - pagepool_start) < amt) {
-        size_t want = amt > CHUNK_SIZE ? amt : CHUNK_SIZE;
+        size_t want;
         char *chunk;
 
-        if (want == CHUNK_SIZE && (chunk = spare_take()))
+        if ((chunk = spare_take(amt, &want)))
             goto install;
         if (cached_only)
             return steal(bucket);
+        want = amt > chunk_size ? amt : chunk_size;
+
+        /* Raised before the lock is dropped, so that refills racing each other
+         * take the small steps once between them.
+         */
+        if (chunk_size < CHUNK_MAX)
+            chunk_size *= 2;
         alloc_unlock();
         chunk = morecore(want);
         if (!chunk && want > amt) {
@@ -534,18 +567,12 @@ static int refill(int bucket, int cached_only)
         alloc_lock();
         if (nextf[bucket] || (size_t) (pagepool_end - pagepool_start) >= amt) {
             /* Another thread refilled while the lock was dropped. */
-            if (chunk && want == CHUNK_SIZE) {
-                ((union overhead *) (void *) chunk)->ov_next = spare_chunks;
-                spare_chunks = (union overhead *) (void *) chunk;
-            } else if (chunk) {
-                donate(chunk, want);
-            }
+            if (chunk)
+                spare_put(chunk, want);
             return 1;
         }
         /* A thread that lost a race may have left a chunk meanwhile. */
-        if (!chunk && amt <= CHUNK_SIZE && (chunk = spare_take()))
-            want = CHUNK_SIZE;
-        if (!chunk)
+        if (!chunk && !(chunk = spare_take(amt, &want)))
             return steal(bucket);
     install:
         donate(pagepool_start, (size_t) (pagepool_end - pagepool_start));

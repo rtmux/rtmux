@@ -19,6 +19,7 @@
 
 #define _DEFAULT_SOURCE
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 #include <sys/mallocstats.h>
 
@@ -220,9 +222,9 @@ static void test_realloc_and_align(void)
 }
 
 /* Backing requests: one per mapped block, and small blocks are cut from 256 KiB
- * chunks, so 1 MiB of them held at once takes about four. The tail of the
- * current chunk and blocks freed by earlier tests can save one, and a tail
- * left over can cost one.
+ * chunks once test_chunk_steps is past the smaller first ones, so 1 MiB of them
+ * held at once takes about four. The tail of the current chunk and blocks freed
+ * by earlier tests can save one, and a tail left over can cost one.
  */
 static void test_morecore(void)
 {
@@ -248,23 +250,110 @@ static void test_morecore(void)
         __crt_free(v[i]);
 }
 
-/* The backing store, slowed on request so that threads refilling at once all
- * have a chunk mapped before any of them gets the lock back.
+/* The backing store. It notes the sizes of the first requests, and can be slowed
+ * so that threads refilling at once all have a chunk mapped before any of them
+ * gets the lock back; for an exact count of them it holds each at a barrier.
  */
 static volatile int slow_morecore;
+static pthread_barrier_t *morecore_barrier;
+static size_t request_kib[32];
+static atomic_uint nrequests;
 
 void *__crt_morecore(size_t n)
 {
     void *p =
         mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned i = atomic_fetch_add(&nrequests, 1);
 
+    if (i < sizeof request_kib / sizeof request_kib[0])
+        request_kib[i] = n / 1024;
+    if (morecore_barrier)
+        pthread_barrier_wait(morecore_barrier);
     if (slow_morecore)
         usleep(2000);
     return p == MAP_FAILED ? NULL : p;
 }
 
+/* Chunks of 32, 64 and 128 KiB, then of 256 KiB: a heap of 4 MiB takes three
+ * requests more than with 256 KiB from the start. The first use of the heap.
+ */
+static void test_chunk_steps(void)
+{
+    enum { NBLK = 1024, NREQ = 3 + 16 };
+    static void *v[NBLK];
+
+    for (int i = 0; i < NBLK; i++)
+        v[i] = __crt_malloc(4000); /* a 4 KiB block */
+    CHECK(nrequests == NREQ, "4 MiB in 4 KiB blocks take %u requests, not %d",
+          nrequests, NREQ);
+    for (unsigned i = 0; i < NREQ; i++) {
+        size_t want = i < 3 ? (size_t) 32 << i : 256;
+
+        CHECK(request_kib[i] == want, "request %u is for %zu KiB, not %zu", i,
+              request_kib[i], want);
+    }
+    for (int i = 0; i < NBLK; i++)
+        __crt_free(v[i]);
+}
+
 #define RACERS 4
 #define RACE_BLOCKS 256
+
+static void *race_first(void *arg)
+{
+    *(void **) arg = __crt_malloc(2000);
+    return NULL;
+}
+
+/* RACERS threads make the first request of a heap at once: each maps one step,
+ * 480 KiB in all. Three of the chunks are spare, each of its own size, and must
+ * serve the blocks that follow without another request or an overlap.
+ */
+static void test_spare_sizes(void)
+{
+    enum { NBLK = 480 / 2 };
+    static unsigned char *v[NBLK];
+    pthread_barrier_t barrier;
+    pthread_t t[RACERS];
+    int intact = 0;
+
+    pthread_barrier_init(&barrier, NULL, RACERS);
+    morecore_barrier = &barrier;
+    for (int i = 0; i < RACERS; i++)
+        if (pthread_create(&t[i], NULL, race_first, &v[i]))
+            exit(1);
+    for (int i = 0; i < RACERS; i++)
+        pthread_join(t[i], NULL);
+    morecore_barrier = NULL;
+    CHECK(nrequests == RACERS && request_kib[0] + request_kib[1] +
+                                         request_kib[2] + request_kib[3] ==
+                                     480,
+          "%d racing first refills map one step each, not %u requests", RACERS,
+          nrequests);
+    for (int i = RACERS; i < NBLK; i++)
+        v[i] = __crt_malloc(2000);
+    CHECK(nrequests == RACERS, "the spare chunks are used up first, not %u more",
+          nrequests - RACERS);
+    for (int i = 0; i < NBLK; i++)
+        memset(v[i], i, 2000);
+    for (int i = 0; i < NBLK; i++)
+        intact += v[i][0] == (unsigned char) i && !memcmp(v[i], v[i] + 1, 1999);
+    CHECK(intact == NBLK, "%d of %d blocks keep their bytes", intact, NBLK);
+}
+
+/* Run test in a child, whose heap nothing has used yet. */
+static void in_child(void (*test)(void))
+{
+    int status = -1;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        test();
+        _exit(failures != 0);
+    }
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0,
+          "the test in a child fails with status %#x", (unsigned) status);
+}
 
 static void *race_alloc(void *arg)
 {
@@ -393,6 +482,8 @@ int main(int argc, char **argv)
         bench();
         return 0;
     }
+    in_child(test_spare_sizes);
+    test_chunk_steps();
     test_counts();
     test_failures();
     test_peak();
