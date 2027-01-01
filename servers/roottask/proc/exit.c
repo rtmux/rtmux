@@ -9,6 +9,7 @@
  */
 
 #include <stdatomic.h>
+#include <sys/rtmux-core.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include "externs.h"
@@ -325,6 +326,20 @@ void proc_gate_hold(struct proc_gate *g, pid_t pid, int n)
     }
 }
 
+/* Gate 1 of pid's first request since g was armed (the one that finds no gate
+ * reached), held there; true if this was it.
+ */
+bool proc_gate_first(struct proc_gate *g, pid_t pid)
+{
+    int none = 0;
+
+    if (atomic_load(&g->pid) != pid ||
+        !atomic_compare_exchange_strong(&g->reached, &none, 1))
+        return false;
+    proc_gate_hold(g, pid, 1);
+    return true;
+}
+
 /* No lock is held. */
 #define exit_mark_gate(pid, n) proc_gate_hold(&proc_exit_mark_gate, pid, n)
 #else
@@ -501,7 +516,7 @@ int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg)
     prp = root_proc_lock(pid);
     if (!prp) {
         root_log("proc_exit: pid %d not found\n", pid);
-        msg_error(ctp->rcvid, ESRCH);
+        (void) __msg_error_own(ctp->rcvid, ESRCH);
         return IOSERV_NOREPLY;
     }
 

@@ -9,6 +9,12 @@
 #include <core/globals.h>
 #include "reply-client.h"
 #include "request-current.h"
+
+_Static_assert(offsetof(kcall_args_t, msg_replyv.flags) ==
+                       MSG_REPLYV_FLAGS_ARG * sizeof(uint64_t) &&
+                   offsetof(kcall_args_t, msg_error.flags) ==
+                       MSG_ERROR_FLAGS_ARG * sizeof(uint64_t),
+               "msg_reply_own reads the flags at these saved arguments");
 #include <user-slice.h>
 
 

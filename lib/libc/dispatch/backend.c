@@ -202,7 +202,7 @@ again:
         if ((n = msg_read_r(ctp->rcvid, (char *) ctp->msg + ctp->info.msglen,
                             (int) (ctp->msg_max_size - ctp->info.msglen),
                             (int) ctp->info.msglen)) < 0) {
-            msg_error(ctp->rcvid, -n);
+            (void) __msg_error_own(ctp->rcvid, -n);
             goto again;
         }
         ctp->info.msglen += (unsigned) n;

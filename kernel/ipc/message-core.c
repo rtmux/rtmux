@@ -840,15 +840,21 @@ void rdecl msg_request_drop_unblock(thread_t *thp, connect_t *cop)
  *
  * Only a thread's own last receive is checked. Servers that park a request and
  * answer it from any thread must keep working, so a thread whose request
- * another thread answered is released from its record, and a stale holder is
- * refused only while the present request has a server of its own (the client's
- * server link, cleared by that server's next receive).
+ * another thread answered is released (its record keeps the rcvid with identity
+ * 0), and a stale holder is refused only while the present request has a server
+ * of its own (the client's server link, cleared by that server's next receive).
+ * A reply or error that asks for its own request only (RTMUX_REPLY_OWN, the
+ * dispatchers') is refused by any stale record, a released one included.
  *
  * The record is one word (rcvid low, 32 bits of identity high) so each update
- * is one atomic store or exchange; a holder across 2^32 sends could alias and
- * not be refused. 0 is no rcvid: a connection slot is never 0.
+ * is one atomic store or exchange; a holder across 2^31 sends (identities step
+ * by 2) could alias and not be refused. 0 is no rcvid: a connection slot is
+ * never 0.
  */
-static uint64_t msg_request_seq;
+/* Odd from 1 on, stepping by 2: an identity's 32 bits are never 0, which is a
+ * released record's (msg_request_answered).
+ */
+static uint64_t msg_request_seq = 1;
 
 /* One counter for all harts, so an identity differs from every one a server can
  * still hold.
@@ -862,7 +868,7 @@ static uint64_t msg_request_seq;
 void msg_request_begin(thread_t *sender)
 {
     __atomic_store_n(&sender->req_gen,
-                     __atomic_add_fetch(&msg_request_seq, 1, __ATOMIC_RELAXED),
+                     __atomic_add_fetch(&msg_request_seq, 2, __ATOMIC_RELAXED),
                      __ATOMIC_RELEASE);
     ITF_CLR(sender, RTMUX_ITF_UNBLOCK_QUEUED);
     atomic_clr(&sender->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
@@ -891,21 +897,24 @@ void msg_notification_received(thread_t *server,
 }
 
 /* replier answered client's request (client claimed): release replier's record
- * of it, and that of another thread down as its server, which handed it on.
+ * of it, and that of another thread down as its server, which handed it on, to
+ * the rcvid with identity 0, which no request has (msg_request_seq is odd).
  */
 void msg_request_answered(thread_t *replier,
                           const thread_t *client,
                           const connect_t *cop)
 {
-    uint64_t key, expect;
+    uint64_t key, expect, released;
     thread_t *server;
 
     if (TYPE_MASK(client->type) == TYPE_VTHREAD || (cop->flags & COF_NETCON))
         return;
-    key = msg_key(msg_request_rcvid(client, cop), client->req_gen);
+    released = msg_key(msg_request_rcvid(client, cop), 0);
+    key = released | client->req_gen << 32;
     expect = key;
-    (void) __atomic_compare_exchange_n(&replier->rcv_key, &expect, 0, false,
-                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    (void) __atomic_compare_exchange_n(&replier->rcv_key, &expect, released,
+                                       false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_RELAXED);
 
     /* The link is cleared by the server's teardown; the guard keeps a thread
      * read from it allocated, as in thread_disown_client().
@@ -914,8 +923,9 @@ void msg_request_answered(thread_t *replier,
     server = __atomic_load_n(&client->args.ms.server, __ATOMIC_ACQUIRE);
     if (server && server != replier) {
         expect = key;
-        (void) __atomic_compare_exchange_n(&server->rcv_key, &expect, 0, false,
-                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        (void) __atomic_compare_exchange_n(&server->rcv_key, &expect, released,
+                                           false, __ATOMIC_ACQ_REL,
+                                           __ATOMIC_RELAXED);
     }
     rcu_read_unlock(&tthread_rcu);
 }

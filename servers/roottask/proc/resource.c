@@ -10,6 +10,19 @@
 #include "root-process.h"
 #include <private/root-proc-info.h>
 
+#ifdef CONFIG_DEBUG_INJECT
+/* PGRP_DEBUG_RLIMIT_ENTRY_GATE: the armed pid's first getrlimit request since
+ * the arm stops before it takes its process's lock.
+ */
+struct proc_gate proc_rlimit_entry_gate = {.gates = 1};
+#define rlimit_entry_gate(subtype, pid)                         \
+    ((subtype) == _PROC_RESOURCE_GETLIMIT                       \
+         ? (void) proc_gate_first(&proc_rlimit_entry_gate, pid) \
+         : (void) 0)
+#else
+#define rlimit_entry_gate(subtype, pid) ((void) 0)
+#endif
+
 /* proc_msg_resource — handle a _PROC_RESOURCE message.
  *
  * Implements getrusage (RUSAGE_SELF / RUSAGE_CHILDREN, sourced from the debug
@@ -22,6 +35,7 @@
  *   vmsg : the resource request (subtype selects the operation)
  * Return value: a IOSERV_* status code, or an errno on failure.
  */
+
 int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
 {
     process_t *prp;
@@ -44,6 +58,7 @@ int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
         return EBADMSG;
 
     locked_pid = msg->hdr.pid ? (pid_t) msg->hdr.pid : ctp->info.pid;
+    rlimit_entry_gate(msg->hdr.subtype, ctp->info.pid);
     if (!(prp = root_proc_lock(locked_pid))) {
         return ESRCH;
     }

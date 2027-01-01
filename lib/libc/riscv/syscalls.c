@@ -345,14 +345,14 @@ WEAK int msg_sendnc(int coid,
 /* 15b: msg_reply — flat-buffer variant of msg_replyv */
 WEAK int msg_reply_r(int rcvid, int status, const void *msg, int bytes)
 {
-    return (int) __sc4(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(msg),
-                       L(-bytes));
+    return (int) __sc5(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(msg),
+                       L(-bytes), 0);
 }
 
 WEAK int msg_reply(int rcvid, int status, const void *msg, int bytes)
 {
     return __sc_err(
-        __sc4(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(msg), L(-bytes)));
+        __sc5(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(msg), L(-bytes), 0));
 }
 
 /* 16b: msg_read — flat-buffer variant of msg_readv */
@@ -384,12 +384,12 @@ WEAK int msg_write(int rcvid, const void *msg, int bytes, int offset)
 /* 13: msg_error */
 WEAK int msg_error_r(int rcvid, int err)
 {
-    return (int) __sc2(__KSYS_MSG_ERROR, L(rcvid), L(err));
+    return (int) __sc3(__KSYS_MSG_ERROR, L(rcvid), L(err), 0);
 }
 
 WEAK int msg_error(int rcvid, int err)
 {
-    return __sc_err(__sc2(__KSYS_MSG_ERROR, L(rcvid), L(err)));
+    return __sc_err(__sc3(__KSYS_MSG_ERROR, L(rcvid), L(err), 0));
 }
 
 /* 14: msg_receivev */
@@ -420,14 +420,29 @@ WEAK int msg_receive(int chid, void *msg, size_t bytes, void *info)
 /* 15: msg_replyv */
 WEAK int msg_replyv_r(int rcvid, int status, const void *iov, int parts)
 {
-    return (int) __sc4(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(iov),
-                       L(parts));
+    return (int) __sc5(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(iov), L(parts),
+                       0);
 }
 
 WEAK int msg_replyv(int rcvid, int status, const void *iov, int parts)
 {
     return __sc_err(
-        __sc4(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(iov), L(parts)));
+        __sc5(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(iov), L(parts), 0));
+}
+
+/* 15c, 13c: msg_replyv and msg_error that the kernel drops (ESRCH) when the
+ * caller's own last receive gave it rcvid for another request than the one
+ * blocked under it now (RTMUX_REPLY_OWN).
+ */
+int __msg_replyv_own(int rcvid, int status, const void *iov, int parts)
+{
+    return __sc_err(__sc5(__KSYS_MSG_REPLYV, L(rcvid), L(status), L(iov),
+                          L(parts), RTMUX_REPLY_OWN));
+}
+
+int __msg_error_own(int rcvid, int err)
+{
+    return __sc_err(__sc3(__KSYS_MSG_ERROR, L(rcvid), L(err), RTMUX_REPLY_OWN));
 }
 
 /* 16: msg_readv */

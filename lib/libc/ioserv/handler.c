@@ -91,7 +91,7 @@ void _ioserv_handler(ioserv_context_t *ctp)
             }
         } else {
             if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-                msg_error(ctp->rcvid, ENOTSUP);
+                (void) __msg_error_own(ctp->rcvid, ENOTSUP);
                 return;
             }
             ioserv_reply_counters_record_receive(0);
@@ -181,9 +181,13 @@ reply:
         n = ENOSYS;
         /* Fall through */
     default:
+        /* The answer to the request this thread received (the own variants):
+         * once a handler held up long enough that the rcvid names another
+         * request of the thread that reused the number, it is not sent.
+         */
         ioserv_reply_counters_record(n > 0 ? n : EOK, 0);
         if (n <= 0) {
-            if (msg_replyv(ctp->rcvid, ctp->status, ctp->iov, -n) == -1 &&
+            if (__msg_replyv_own(ctp->rcvid, ctp->status, ctp->iov, -n) == -1 &&
                 ctp->bound)
                 _ioserv_close_lost_binding(ctp, msg);
         } else {
@@ -193,7 +197,7 @@ reply:
              */
             if (ctp->bound)
                 _ioserv_close_lost_binding(ctp, msg);
-            msg_error(ctp->rcvid, n);
+            (void) __msg_error_own(ctp->rcvid, n);
         }
     }
 }

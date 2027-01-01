@@ -294,14 +294,17 @@ int _message_handler(dispatch_context_t *dctp)
     if (ctp->rcvid == -1)
         return -1;
 
+    /* The errors below answer the message this thread received: the own
+     * variant, as ioserv's reply, so a late one cannot end another request.
+     */
     if (ctp->rcvid && ctp->info.msglen < 2) {
-        msg_error(ctp->rcvid, EINVAL);
+        (void) __msg_error_own(ctp->rcvid, EINVAL);
         return -1;
     }
     code = ctp->msg->type;
 
     if ((ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) && ctp->rcvid) {
-        msg_error(ctp->rcvid, ENOTSUP);
+        (void) __msg_error_own(ctp->rcvid, ENOTSUP);
         return -1;
     }
 
@@ -339,7 +342,7 @@ int _message_handler(dispatch_context_t *dctp)
     UNLOCK(_DPP(ctp->dpp), mutex);
 
     if (ctp->rcvid) {
-        msg_error(ctp->rcvid, ENOSYS);
+        (void) __msg_error_own(ctp->rcvid, ENOSYS);
     }
 
     return -1;

@@ -565,6 +565,8 @@ if test "$rtmux_run" = "debug-inject"; then
     # A wait request held up across its process's exec does not answer the
     # thread of the new image that reuses its sender's number.
     stage suite --wait-exec-reuse
+    # Nor does any other answer the dispatcher gives such a request.
+    stage suite --rlimit-exec-reuse
     # A process query served for a caller that holds no process lock must
     # survive the reap of that process.
     stage suite --query-reap-race

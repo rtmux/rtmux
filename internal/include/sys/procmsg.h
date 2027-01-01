@@ -708,6 +708,10 @@ enum {
  * checked the request is still current, the lock held, each until opened (-1
  * opens the first, -2 both) or five seconds pass; later requests pass, and 0
  * disarms. WAIT_ENTRY_STAGE answers as EXIT_MARK_STAGE does.
+ *
+ * RLIMIT_ENTRY_GATE: the same for the pid's first getrlimit request, held at
+ * its only gate before roottask takes the pid's lock; RLIMIT_ENTRY_STAGE
+ * answers as EXIT_MARK_STAGE does.
  */
 #define PGRP_DEBUG_SELECTORS(W, S)    \
     W(PGRP_WINDOW_NONE, 0)            \
@@ -748,7 +752,9 @@ enum {
     S(PGRP_DEBUG_WAIT_TAKE_GATE, 26)  \
     S(PGRP_DEBUG_WAIT_TAKE_STAGE, 27) \
     S(PGRP_DEBUG_WAIT_ENTRY_GATE, 28) \
-    S(PGRP_DEBUG_WAIT_ENTRY_STAGE, 29)
+    S(PGRP_DEBUG_WAIT_ENTRY_STAGE, 29) \
+    S(PGRP_DEBUG_RLIMIT_ENTRY_GATE, 30) \
+    S(PGRP_DEBUG_RLIMIT_ENTRY_STAGE, 31)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

@@ -558,12 +558,17 @@ int proc_status(ioserv_context_t *ctp, int status)
     }
 #endif
 
+    /* The request this thread received only (the own variants): a handler can
+     * be held, behind the lock of a process that execs, until a thread of the
+     * new image with the old one's number has another request blocked under the
+     * same rcvid, which must not get this answer.
+     */
     if (status == (int) IOSERV_NOREPLY) {
         /* nothing to do */
     } else if (status > 0) {
-        msg_error(ctp->rcvid, status);
+        (void) __msg_error_own(ctp->rcvid, status);
     } else {
-        msg_replyv(ctp->rcvid, ctp->status, ctp->iov + 0, -status);
+        (void) __msg_replyv_own(ctp->rcvid, ctp->status, ctp->iov + 0, -status);
     }
 
     return 0;

@@ -324,7 +324,8 @@ static int vm_handler(message_context_t *mctp,
      * sender included. An exec completed before the stamp has destroyed the
      * thread that sent it, unless it is the one that execed, which waits for
      * its own reply: the kernel tells this thread, which received the request,
-     * whether that sender still waits for it.
+     * whether that sender still waits for it, and marks the rcvid stale when a
+     * thread of the new image that reused the number waits under it instead.
      */
     if (msg->type == _MEM_MAP || msg->type == _MEM_CTRL ||
         (msg->type == _MEM_HANDLE &&
@@ -333,7 +334,8 @@ static int vm_handler(message_context_t *mctp,
         if (msg->type == _MEM_MAP)
             (void) vm_map_hold(prp_pid, prp_pid, true, false, &prp, &held);
         gen = proc_slot_gen(prp_pid);
-        if (msg_info(ctp->rcvid, &info) == -1) {
+        if (msg_info(ctp->rcvid, &info) == -1 ||
+            (info.flags & RTMUX_MI_STALE)) {
             vm_map_hold_answered(held, ESRCH);
             return proc_status(ctp, ESRCH);
         }

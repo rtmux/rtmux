@@ -128,6 +128,12 @@ struct _msg_info {      /* _msg_info    _server_info */
  */
 #define RTMUX_MI_STALE 0x00008000
 
+/* The flags slot of a reply or error (__msg_replyv_own, __msg_error_own): drop
+ * the answer (ESRCH) when the caller's own last receive gave it this rcvid for
+ * another request than the one blocked under it now.
+ */
+#define RTMUX_REPLY_OWN 0x4f574e52U /* the whole slot, so a stray value is not it */
+
 typedef struct _client_info {
     uint32_t nd;
     pid_t pid;
@@ -1028,6 +1034,14 @@ extern int msg_key_data_r(int __rcvid,
                           int __parts);
 extern int msg_error(int __rcvid, int __err);
 extern int msg_error_r(int __rcvid, int __err);
+/* A server's answer to the request its own last receive gave it (the
+ * dispatcher's): not sent when rcvid now names another request.
+ */
+extern int __msg_replyv_own(int __rcvid,
+                            int __status,
+                            const struct iovec *__iov,
+                            int __parts);
+extern int __msg_error_own(int __rcvid, int __err);
 extern int msg_current(int __rcvid);
 extern int msg_current_r(int __rcvid);
 

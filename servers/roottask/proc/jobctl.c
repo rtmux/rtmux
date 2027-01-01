@@ -681,6 +681,10 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_gate_arm(&proc_wait_entry_gate, arg2);
         if ((unsigned) arg == PGRP_DEBUG_WAIT_ENTRY_STAGE)
             return proc_gate_stage(&proc_wait_entry_gate, arg2);
+        if ((unsigned) arg == PGRP_DEBUG_RLIMIT_ENTRY_GATE)
+            return proc_gate_arm(&proc_rlimit_entry_gate, arg2);
+        if ((unsigned) arg == PGRP_DEBUG_RLIMIT_ENTRY_STAGE)
+            return proc_gate_stage(&proc_rlimit_entry_gate, arg2);
         if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
             return proc_spawn_no_loader_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_QUERY_STALL)
