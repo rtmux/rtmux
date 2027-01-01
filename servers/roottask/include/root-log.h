@@ -37,7 +37,7 @@
 
 /* Defaults if Kconfig values are not yet generated */
 #ifndef CONFIG_ROOTTASK_SYSLOG_SIZE
-#define CONFIG_ROOTTASK_SYSLOG_SIZE (1024 * 1024)
+#define CONFIG_ROOTTASK_SYSLOG_SIZE (128 * 1024)
 #endif
 
 #ifndef CONFIG_ROOTTASK_SYSLOG_STDOUT
