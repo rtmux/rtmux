@@ -6222,6 +6222,9 @@ The rows below are the segments gated so far:
   They fell to 54539 and 56829, `pte-map-256k` to 80226, `pte-unmap-256k` to
   30289 and `signal-self` from 15563 to 15326, when a copy between the kernel and
   a user buffer stopped saving a jump buffer.
+  `pte-map-256k` rose by 12, to 80238, when roottask came to map 32 pool stacks
+  at boot in place of 96: with 96 mapped it reads 80226 again, so it is where the
+  free pages lie and not more work.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6880,9 +6883,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 80226
-p99-count: 80226
-budget-count: 80226
+max-count: 80238
+p99-count: 80238
+budget-count: 80238
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

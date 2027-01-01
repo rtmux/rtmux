@@ -75,18 +75,20 @@ static int root_dispatch_handler(dispatch_context_t *ctp)
     return ret;
 }
 
+static dispatch_context_t *pool_context_alloc(dispatch_t *handle);
+
 static thread_pool_attr_t pool_attr = {
-    NULL,                   /* Handle */
-    ROOT_BLOCK_FN,          /* Block function */
-    NULL,                   /* Unblock func */
-    root_dispatch_handler,  /* Handler function */
-    dispatch_context_alloc, /* Context allocation */
-    dispatch_context_free,  /* Context free */
-    &thread_attr,           /* Thread attribute struct */
-    3,                      /* low water mark */
-    1,                      /* increment */
-    10,                     /* high water mark */
-    ROOT_POOL_THREADS,      /* maximum threads */
+    NULL,                  /* Handle */
+    ROOT_BLOCK_FN,         /* Block function */
+    NULL,                  /* Unblock func */
+    root_dispatch_handler, /* Handler function */
+    pool_context_alloc,    /* Context allocation */
+    dispatch_context_free, /* Context free */
+    &thread_attr,          /* Thread attribute struct */
+    3,                     /* low water mark */
+    1,                     /* increment */
+    10,                    /* high water mark */
+    ROOT_POOL_THREADS,     /* maximum threads */
 };
 
 /* Create roottask's system channel and I/O-service layer.
@@ -138,47 +140,88 @@ void message_init(void)
 static thread_pool_t *tpp;
 
 #define POOL_STACK_SIZE (__PAGESIZE * 2) /* 8 KiB matches thread_attr below */
-#define POOL_STACK_COUNT 96 /* generous headroom over POOL_FLAG_RESERVE */
 
-/* Pre-allocate POOL_STACK_COUNT user-VA stacks and register each into the
- * kernel's roottask_stack_cache free list. thread_specret's
- * roottask_stack_alloc pops from this cache for every new pool thread of
- * roottask (pid 1) — no fall-back to the kernel heap (which is PTE_U=0 and
- * therefore unusable as a U-mode stack).
- *
- * Called from message_start BEFORE thread_pool_start so the pool threads find
- * their stacks ready when they hit the WAAA path.
- *
- * Uses roottask_mmap_anon_user (a PRIV kernel extension doing pa_alloc +
- * cpu_pte_manipulate in one BKL-held sweep) rather than libc mmap. libc mmap
- * would route through msg_sendnc(VM_COID) which deadlocks: there is no
- * message-pool receiver yet — that's exactly what we're about to spawn. Same
- * shape as cpiofs_init.
+/* Stacks mapped at boot, those kept mapped beyond the threads the pool has, and
+ * the most there ever are: ROOT_POOL_THREADS and room for reserved threads.
  */
-static void prealloc_pool_stacks(void)
+#define POOL_STACK_INITIAL 32
+#define POOL_STACK_SPARE 16
+#define POOL_STACK_MAX 96
+
+static atomic_uint pool_stacks; /* mapped, or being mapped */
+
+/* Map one more user-VA stack and register it in the kernel's
+ * roottask_stack_cache, from which each new pool thread takes its own (the
+ * kernel heap is PTE_U=0 and cannot back a U-mode stack). The cache gets it
+ * back when the thread exits, and it is never unmapped.
+ *
+ * Uses roottask_mmap_anon_user, one kernel call that neither sends a message
+ * nor waits for memory: libc mmap would message this same pool, which has no
+ * receiver yet at boot and perhaps no free one later.
+ */
+static int pool_stack_add(void)
 {
     extern int RegisterPoolStack(void *vaddr, size_t size);
-    unsigned i;
     uintptr_t stk;
     int r;
 
-    for (i = 0; i < POOL_STACK_COUNT; i++) {
-        r = roottask_mmap_anon_user(POOL_STACK_SIZE, PROT_READ | PROT_WRITE,
-                                    &stk);
-        if (r != EOK) {
-            root_log(
-                "FATAL: prealloc_pool_stacks roottask_mmap_anon_user[%u] "
-                "failed: %d\n",
-                i, r);
-            crash();
+    r = roottask_mmap_anon_user(POOL_STACK_SIZE, PROT_READ | PROT_WRITE, &stk);
+    return r != EOK ? r : RegisterPoolStack((void *) stk, POOL_STACK_SIZE);
+}
+
+/* Keep POOL_STACK_SPARE stacks mapped beyond the threads the pool has.
+ *
+ * Every new pool thread calls this before it serves anything, and so does
+ * proc_thread_pool_reserve() before it creates one, so a growing pool replaces
+ * the stacks it takes while it still has the spare ones. Not done as a thread
+ * is created from an empty cache: by then the memory may be gone, and the
+ * request that gives some back may be the one that needs the thread.
+ *
+ * With no memory the pool grows into the spare stacks. Once those are used up a
+ * thread create fails with EAGAIN, as at POOL_STACK_MAX: the threads there are
+ * go on serving, and a caller that must have a spare worker is refused. Then no
+ * new thread comes here, so the heartbeat thread does, until memory is back.
+ */
+void pool_stacks_refill(void)
+{
+    unsigned n = atomic_load(&pool_stacks);
+
+    if (!tpp)
+        return;
+    while (n < POOL_STACK_MAX &&
+           n < __atomic_load_n(&tpp->created, __ATOMIC_RELAXED) +
+                   POOL_STACK_SPARE) {
+        if (!atomic_compare_exchange_weak(&pool_stacks, &n, n + 1))
+            continue;
+        if (pool_stack_add() != EOK) {
+            atomic_fetch_sub(&pool_stacks, 1);
+            return;
         }
-        if (RegisterPoolStack((void *) stk, POOL_STACK_SIZE) != EOK) {
-            root_log("FATAL: RegisterPoolStack(%p) failed\n", (void *) stk);
+        n = atomic_load(&pool_stacks);
+    }
+}
+
+static dispatch_context_t *pool_context_alloc(dispatch_t *handle)
+{
+    pool_stacks_refill();
+    return dispatch_context_alloc(handle);
+}
+
+/* Map the first stacks, before thread_pool_start() needs one. */
+static void prealloc_pool_stacks(void)
+{
+    int r;
+
+    for (unsigned i = 0; i < POOL_STACK_INITIAL; i++) {
+        if ((r = pool_stack_add()) != EOK) {
+            root_log("FATAL: prealloc_pool_stacks: stack %u failed: %d\n", i,
+                     r);
             crash();
         }
     }
+    atomic_store(&pool_stacks, POOL_STACK_INITIAL);
     root_dbg("prealloc_pool_stacks: %u user-VA stacks of %u bytes registered\n",
-             POOL_STACK_COUNT, (unsigned) POOL_STACK_SIZE);
+             POOL_STACK_INITIAL, (unsigned) POOL_STACK_SIZE);
 }
 
 /* Bring up the dispatch worker pool and start SMP secondaries.

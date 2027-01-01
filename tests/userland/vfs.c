@@ -6511,6 +6511,80 @@ out:
     (void) waitpid(pid, NULL, 0);
 }
 
+/* Start the sync-ignore server with a mode at a path, and wait for its mount. */
+static pid_t sync_server(const char *mode, const char *path)
+{
+    char *argv[] = {(char *) "sync-ignore", (char *) mode, (char *) path, NULL};
+    pid_t pid;
+
+    if (posix_spawn(&pid, "/bin/sync-ignore", NULL, NULL, argv, NULL) != 0)
+        return -1;
+    for (int i = 0; i < 100; i++, sleep_ms(50)) {
+        int fd = open(path, O_RDONLY);
+
+        if (fd != -1) {
+            (void) close(fd);
+            return pid;
+        }
+    }
+    (void) kill(pid, SIGKILL);
+    (void) waitpid(pid, NULL, 0);
+    return -1;
+}
+
+/* sync(), its time in *ms, and whether it ended the server started with -x. */
+static bool sync_flushes(pid_t server, long *ms)
+{
+    int status = -1;
+
+    sync_cap_caller(ms);
+    for (int i = 0; i < 20; i++, sleep_ms(50)) {
+        if (waitpid(server, &status, WNOHANG) == server)
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    (void) kill(server, SIGKILL);
+    (void) waitpid(server, NULL, 0);
+    return false;
+}
+
+/* Each wedged server keeps one of roottask's sync workers, with its stack, for
+ * good. Roottask has two stacks from the start: with both held, a sweep must
+ * still flush the mount after them, and be over inside its bound. The sweep
+ * visits the newest mount first. Once the servers are gone, the stacks of their
+ * workers serve another sweep.
+ */
+static void test_sync_wedged_mounts(void)
+{
+    pid_t last = sync_server("-x", "/sync-last"), wedged[2];
+    bool up = last != -1, flushed = false;
+    long ms = -1;
+    char why[96];
+
+    wedged[0] = sync_server("-w", "/sync-wedged-1");
+    wedged[1] = sync_server("-w", "/sync-wedged-2");
+    up = up && wedged[0] != -1 && wedged[1] != -1;
+    if (last != -1)
+        flushed = sync_flushes(last, &ms);
+    snprintf(why, sizeof why, "servers up %d, flushed %d, sync took %ld ms", up,
+             flushed, ms);
+    check(up && flushed && ms >= 4000 && ms < 8500,
+          "sync flushes the mount after two wedged ones", why);
+    for (int i = 0; i < 2; i++) {
+        if (wedged[i] != -1) {
+            (void) kill(wedged[i], SIGKILL);
+            (void) waitpid(wedged[i], NULL, 0);
+        }
+    }
+
+    ms = -1;
+    last = sync_server("-x", "/sync-last");
+    flushed = last != -1 && sync_flushes(last, &ms);
+    snprintf(why, sizeof why, "server up %d, flushed %d, sync took %ld ms",
+             last != -1, flushed, ms);
+    check(flushed && ms < 2000, "sync works after the wedged mounts are gone",
+          why);
+}
+
 /* sleep(0) has nothing to wait for and returns 0 remaining seconds. */
 static void test_posix_sleep(void)
 {
@@ -12674,6 +12748,73 @@ void test_loader_context_share(void)
         (void) waitpid(probe, NULL, 0);
 }
 
+/* The range file server of sticky-reload.c. */
+extern int sticky_range_start(void);
+extern void sticky_range_stat_hold(int ms, int skip);
+extern int sticky_range_stat_held(void);
+extern void sticky_range_stop(void);
+
+/* mmap() calls that need more threads than roottask has pool stacks at boot
+ * (POOL_STACK_INITIAL in servers/roottask/sys/message.c, 32). Each call reserves
+ * a spare thread too, so that many more come near the most there are.
+ */
+#define POOL_GROWTH_CALLS 40
+#define POOL_GROWTH_HOLD_MS 4000
+
+static atomic_int pool_growth_failed;
+
+static void *pool_growth_map(void *arg)
+{
+    void *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, *(const int *) arg, 0);
+
+    if (p == MAP_FAILED)
+        atomic_fetch_add(&pool_growth_failed, 1);
+    else
+        (void) munmap(p, 4096);
+    return NULL;
+}
+
+/* While the one thread of a file server holds its answer to one mmap(), each
+ * further mmap() of the file keeps a roottask thread waiting for that server.
+ * Roottask must still have a thread for another request, so its pool has to grow
+ * past the stacks it had at boot, and the calls must all succeed once the
+ * server answers.
+ */
+static void test_root_pool_growth(void)
+{
+    pthread_t th[POOL_GROWTH_CALLS];
+    int started = 0, held, peak = -1, proc = test_proc_open(1);
+    int fd = sticky_range_start();
+    procfs_info info;
+    char why[96];
+
+    atomic_store(&pool_growth_failed, 0);
+    sticky_range_stat_hold(POOL_GROWTH_HOLD_MS, 0);
+    for (; proc >= 0 && fd >= 0 && started < POOL_GROWTH_CALLS; started++)
+        if (pthread_create(&th[started], NULL, pool_growth_map, &fd))
+            break;
+    for (int i = 0; started && peak <= POOL_GROWTH_CALLS && i < 200;
+         i++, sleep_ms(10))
+        if (devctl(proc, DEVCTL_PROC_INFO, &info, sizeof info, NULL) == EOK &&
+            (int) info.num_threads > peak)
+            peak = (int) info.num_threads;
+    held = sticky_range_stat_held();
+    sticky_range_stat_hold(0, 0);
+    for (int i = 0; i < started; i++)
+        (void) pthread_join(th[i], NULL);
+    snprintf(why, sizeof why,
+             "%d calls, server held %d, %d roottask threads, %d calls failed",
+             started, held, peak, atomic_load(&pool_growth_failed));
+    check(started == POOL_GROWTH_CALLS && held && peak > POOL_GROWTH_CALLS &&
+              atomic_load(&pool_growth_failed) == 0,
+          "roottask's pool grows past the stacks it had at boot", why);
+    if (fd >= 0)
+        (void) close(fd);
+    sticky_range_stop();
+    if (proc >= 0)
+        (void) close(proc);
+}
+
 /* A loader that holds its context past LOADER_HOLD_MAX_S (10 s) while another
  * spawn waits for one of its class is interrupted. Two clients, this
  * process and a child, each hold their share of the standard contexts, 32, in
@@ -17405,6 +17546,8 @@ void test_vfs(void)
     test_posix_fsync();
     test_posix_sync();
     test_sync_waiter_cap();
+    test_sync_wedged_mounts();
+    test_root_pool_growth();
     test_posix_sleep();
     test_posix_getopt();
     test_posix_exec_family();

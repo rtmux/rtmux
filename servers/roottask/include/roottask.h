@@ -14,6 +14,7 @@ void message_init(void);
 int message_start(void);
 int proc_thread_pool_reserve(void);
 int proc_thread_pool_reserve_done(void);
+void pool_stacks_refill(void);
 
 /* support.c */
 process_t *root_proc_lookup(pid_t pid);
