@@ -6204,7 +6204,10 @@ The rows below are the segments gated so far:
   `drain_sync` came to find the next deliverable signal from the pending set and
   the mask as one word. Before that it tested each signal number in turn, here
   in the pass over what is left that follows the delivery. Binding libc's own
-  calls at link time brought it to 1676.
+  calls at link time brought it to 1676. It rose by 6, to 1682, when
+  `drain_sync` began to read the calling thread's TLS flag of a thread on its
+  way out of `pthread_exit` on each call while the system thread is present, in
+  place of a count of such threads that skipped the test while it was zero.
 
 - timer wheel rows: `__timer_settime` on a `SIGEV_NONE` timer with 1, 16, 128
   and 1024 other timers armed far behind it. Disarming the earliest timer
@@ -6926,9 +6929,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1676
-p99-count: 1676
-budget-count: 1676
+max-count: 1682
+p99-count: 1682
+budget-count: 1682
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

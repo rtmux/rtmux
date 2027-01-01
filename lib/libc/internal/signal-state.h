@@ -61,10 +61,17 @@ void __libc_signal_carried_wait(void) __hidden;
 
 /* The system thread brackets each receive on the system channel with these, so
  * that an exec can stop it from taking a signal it would not live to deliver.
+ * recv_exit is passed the code of the notification received (0: none).
  */
 void __libc_signal_recv_enter(void) __hidden;
-void __libc_signal_recv_exit(void) __hidden;
+void __libc_signal_recv_exit(int code) __hidden;
 void __libc_signal_recv_gone(void) __hidden;
+
+/* The system channel, named before the system thread starts: a thread on its
+ * way out posts __LIBC_SYS_WAKE_CODE on it to bring the system thread back to
+ * __libc_signal_recv_enter.
+ */
+void __libc_signal_recv_chan(int chid) __hidden;
 
 /* pthread_exit, before the thread's cleanups and after its destructors (see
  * thread_exit_mark in signal-state.c).
@@ -174,6 +181,11 @@ int __libc_sleep(clockid_t clock_id,
 void __libc_wait_purge(int tid) __hidden;
 
 #define __LIBC_PSELECT_WAKE_CODE 1
+
+/* Negative, so that no other process can send it (only the channel's own may),
+ * and none of the kernel's _NOTIFICATION_CODE_* values.
+ */
+#define __LIBC_SYS_WAKE_CODE (-64)
 
 /* A scope of the signal mask: a pselect's wait or a handler's run, on the
  * thread that owns it. The process keeps one mask, so each scope keeps only its

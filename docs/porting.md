@@ -92,7 +92,10 @@ created) exits with status 127 before `main`, as it could take no signal,
 after writing `libc: no system thread: ...` to standard error (the write is
 given a second; a stalled server for standard error can still hold it). The
 system thread counts against `RLIMIT_NTHR`, so a limit of 1, inherited by a
-child or kept across `exec`, stops every image from starting. `SA_SIGINFO`
+child or kept across `exec`, stops every image from starting. A handler on the
+system thread that waits for a thread ending in `pthread_exit`, while that
+thread's cleanup waits for a signal no other thread takes, waits for good (see
+Signal Model Divergences in `docs/posix-compliance.md`). `SA_SIGINFO`
 handlers receive
 `si_signo`, `si_code`, and `si_pid`, with no interrupted-context argument. A
 caught signal whose handler was installed without `SA_RESTART` ends an

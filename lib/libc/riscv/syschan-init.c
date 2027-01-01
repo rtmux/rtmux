@@ -91,6 +91,12 @@ static alignas(16) char __systhrd_stack[SYSTHRD_STACK_SIZE];
 extern int __rtmux_test_systhrd_hold(void) __attribute__((weak));
 static int __systhrd_held;
 
+/* Called by the system thread, if defined, between marking itself idle and its
+ * receive: the syscall-testing fixture holds it there to show that a wake sent
+ * meanwhile still reaches it.
+ */
+extern void __rtmux_test_systhrd_idle(void) __attribute__((weak));
+
 /* System thread entry point. Receives notifications only
  * (msg_receive_notification). Does NOT use msg_receive — that would trigger
  * pool thread growth.
@@ -106,11 +112,13 @@ static void systhrd_loop(void)
          * receive with EINTR to bring it here (see __libc_signal_exec_begin).
          */
         __libc_signal_recv_enter();
+        if (__rtmux_test_systhrd_idle)
+            __rtmux_test_systhrd_idle();
         notification.code = 0; /* no notification has that code */
         rcvid = msg_receive_notification(__rtmux_syschan_chid, &notification,
                                          sizeof(notification), NULL);
         err = errno;
-        __libc_signal_recv_exit();
+        __libc_signal_recv_exit(notification.code);
 
         /* The interrupt can meet a signal being delivered to this receive: the
          * receive then fails with EINTR, but the notification was copied here,
@@ -220,6 +228,8 @@ void __rtmux_syschan_init(void)
         syschan_fail("channel_create failed");
 
     __rtmux_syschan_chid = chid;
+
+    __libc_signal_recv_chan(chid);
 
     /* Tell roottask about our system channel, over the connection every process
      * has to it (an attach of its own would only share that one).
