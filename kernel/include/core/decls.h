@@ -435,6 +435,7 @@ uint64_t get_nsec_since_block(thread_t *thp); /* in thread-debug.c */
 /* CPU specific things */
 void cpu_syspage_init(void);
 void cpu_interrupt_init(unsigned);
+/* The caller must clear thp->reg before cpu_thread_init. */
 void cpu_thread_init(thread_t *act, thread_t *thp, int align);
 void cpu_thread_waaa(thread_t *thp);
 void cpu_thread_priv(thread_t *thp);

@@ -1750,11 +1750,9 @@ int run_laps(int laps, long seconds)
     int lap;
     struct __rtmux_mallocstats ms;
 
-    /* Suites change this thread's scheduling and some leave it changed for the
-     * cases after them in the same lap (sync leaves it at FIFO 20). Each lap
-     * starts from the state the process began with, so that a lap repeats the
-     * first: a case that spins threads at the inherited priority would
-     * otherwise run them at FIFO 20 on one hart and never get the hart back.
+    /* Start every lap with the process's original scheduling. A case that
+     * spins threads at an inherited FIFO priority can otherwise lose the
+     * hart to them for good.
      */
     memset(&start, 0, sizeof start);
     start_policy = __sched_get(0, 0, &start); /* the policy, or -1 */
@@ -2909,6 +2907,7 @@ static const struct mode modes[] = {
     CASE("--spawn-contract", NULL, test_spawn_contract),
     CHILDV("--suite", 3, 3, mode_suite),
     CASE("--runmask-inherit-move", "[runmask_inherit_move]\n", runmask_inherit_move),
+    CASE("--pool-worker-base", "[pool_worker_base]\n", test_pool_worker_base),
     CASE("--prio-busy-return", "[loan_busy_return]\n", loan_busy_return),
     PROBE("--prio-loan-context", "loan_settle_context", loan_settle_context),
     WINDOW("--sched-set-error-migrate", "sched_set_error_while_migrating",

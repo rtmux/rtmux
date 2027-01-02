@@ -2077,12 +2077,16 @@ would pass to a new thread, not a notification or PI loan it holds
 priority cases check the spawner's, the loan on exit, and the priorities
 ThreadDestroy refuses to store.
 
-Open: a libc pool worker still keeps as its base the priority of the client
-whose request grew the pool. The worker that grows a pool has just received a
-request, and a thread created while its creator serves one inherits the
-client's priority (`kernel/thread/lifecycle.c`). Until it exits it serves
-everyone at no less than that, in roottask and in the other pool servers, so a
-worker based above a periodic task delays it for as long as each request runs.
+Roottask starts each worker at `RTMUX_PRIO_SERVER` with `SCHED_RR`. A new
+worker must run at 10 before it can receive a request and borrow a client's
+priority. If a burst uses all idle workers, the queue can stall while every
+hart stays busy above 10.
+
+Open: the LKL and pipe servers still inherit scheduling when their pools
+grow. A worker created while serving a request keeps the client's priority
+as its base and can delay a periodic task on unrelated requests. Changing
+the pool default would also give these servers the startup delay above.
+
 A pool started at SCHED_FIFO 10 and grown by a SCHED_FIFO 62 request gives the
 new worker base 62. Creating every worker with an explicit attribute holding
 the starter's base, fixed at `thread_pool_start`, gives it 10 and keeps
@@ -2092,8 +2096,8 @@ undefined bit`, bit 8 changed an object count; `timer timeout rejects undefined
 event notify bits`; `invalid timeout event does not allocate a timer`, where the
 system-wide timer count fell, 42 to 41 and 44 to 43, across a call that
 returned `EINVAL`) and the signals suite's `eintr_remote`, whose child exited
-with 102: its yield loop ran out before the reader reported back. Those suites
-run at SCHED_FIFO 20, where the sync suite leaves them, above roottask's
+with 102: its yield loop ran out before the reader reported back. At the
+time, the sync suite left those suites at SCHED_FIFO 20, above roottask's
 round-robin 10. One hypothesis, not yet traced, is that a worker based below
 its client is still counted busy after its reply, so the pool grows or sheds
 threads inside the checks' count windows; which thread allocated or freed the
@@ -6044,7 +6048,10 @@ The rows below are the segments gated so far:
   when each create came to reserve the notification of the thread's unblock,
   given back at its reap (`object_reserve`, `RTMUX_ITF_UNBLOCK_RESERVED`): a
   destroy, signal or timeout that ends a reply wait can then always tell the
-  server.
+  server. With roottask workers based at 10 and the signal exit hook looking
+  up the thread only for a waiter, the row takes 31503. The RISC-V register
+  image is cleared once by `thread_recycle_reset`. Both boot callers already
+  clear the entire thread before `cpu_thread_init`.
 - contended mutex round trip: two same-priority threads and a mutex handed from
   one to the other, so each sample is a `pthread_mutex_unlock` that wakes the
   waiter and a `pthread_mutex_lock` that blocks, then the peer's unlock and its
@@ -6208,6 +6215,11 @@ The rows below are the segments gated so far:
   by 1670 and `pte-unmap-256k` by 3340: 1670 for each record of a process that
   roottask asks the kernel for (`kext_proc_query`). `signal-self` fell by 4106
   and the donating round trip by 44 in the same change.
+  With roottask workers based at 10, let them return to receive before each
+  sample, outside the bracket. Taking the last receiver costs two instructions
+  less than taking one with a successor. Both the map and unmap of each pair
+  stay inside the bracket. The pairs now take 54632 and 56922 instructions,
+  and the 256 KiB map and unmap take 81701 and 31487.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6676,9 +6688,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31642
-p99-count: 31642
-budget-count: 31642
+max-count: 31503
+p99-count: 31503
+budget-count: 31507
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6866,9 +6878,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 82510
-p99-count: 82510
-budget-count: 82510
+max-count: 81701
+p99-count: 81701
+budget-count: 81701
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6885,9 +6897,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32297
-p99-count: 32297
-budget-count: 32297
+max-count: 31487
+p99-count: 31487
+budget-count: 31487
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6923,9 +6935,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 56240
-p99-count: 56240
-budget-count: 56240
+max-count: 54632
+p99-count: 54632
+budget-count: 54632
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6942,9 +6954,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 58530
-p99-count: 58530
-budget-count: 58530
+max-count: 56922
+p99-count: 56922
+budget-count: 56922
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

@@ -460,25 +460,21 @@ static void test_pthread_mutex_prio_protect_required_pass_body(void)
     (void) pthread_mutex_destroy(&normal);
 }
 
-/* The cases above leave this thread at FIFO 20, above the ceilings they set,
- * and the suite runs again in a lap in the same process. Setting the ceiling of
- * an unlocked mutex locks it, so a thread still at 20 fails the first ceiling
- * operation of the next lap, which needs a priority at or below 17. Start each
- * run below every ceiling used here.
- *
- * The thread is still left at FIFO 20 afterwards, as it always was: a signal
- * thread test that runs later failed when the original priority was restored,
- * so it depends on this state.
+/* Setting the ceiling of an unlocked mutex locks it, so start below the first
+ * ceiling (17). Restore the caller's scheduling after the check at FIFO 20.
  */
 static void test_pthread_mutex_prio_protect_required_pass(void)
 {
-    struct sched_param low = {.sched_priority = 10};
+    struct sched_param saved, low = {.sched_priority = 10};
+    int policy = __sched_get(0, 0, &saved);
 
-    if (__sched_set(0, 0, SCHED_FIFO, &low) != EOK) {
-        test_fail("PRIO_PROTECT prerequisite", "could not lower the priority");
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &low) != EOK) {
+        test_fail("PRIO_PROTECT prerequisite", "could not set up scheduling");
         return;
     }
     test_pthread_mutex_prio_protect_required_pass_body();
+    if (__sched_set(0, 0, policy, &saved) != EOK)
+        test_fail("PRIO_PROTECT cleanup", "could not restore scheduling");
 }
 
 static void test_create_cond_monotonic(void)
