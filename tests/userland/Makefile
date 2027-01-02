@@ -14,13 +14,13 @@ SRCS = main.c timers.c sync.c prio-loan.c printf-test.c stdio-exit.c setjmp-test
        user-ptr-negative.c sync-gone.c serial-unblock.c leak.c native-io-boundaries.c io-reply-count.c \
        qsort-test.c report.c test-util.c getopt-test.c env-test.c sysconf-test.c malloc-stats-test.c \
        pte-partial.c pgrp-races.c exec-swap.c exec-signal.c kill-busy.c kill-slow-reap.c exit-unmap.c query-reap.c syschan-fail.c exit-reap.c reply-claim.c xfer-resume.c cap-step.c rcvid-reuse.c remote-ipc.c reply-fault.c shm-past-end.c sticky-reload.c object-release.c msync-fail.c write-undo.c dup-reopen.c loader-exit.c slot-chunk.c thread-exit.c conn-teardown.c tty-owner.c stack-guard.c stack-cache.c map-churn.c exec-path-max.c orphan-hup.c pipe-churn.c crash-storm.c rt-abuse.c shared-text.c soak.c memcap-contend.c yield-steal.c perm.c vi-save-shm.c spawn-signal.c \
-       pci-owner.c name-owner.c
+       pci-owner.c name-owner.c readdir-errors.c
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 # Single-file helper programs built by the rules below, outside the main binary.
 PROBE_OBJS = $(addprefix $(OBJDIR)/, crypttest.o setuid-probe.o preload-probe.o \
                                      sync-ignore.o slow-server.o no-syschan.o \
                                      auxv-probe.o vi-save-reset.o own-malloc.o \
-                                     stack-note.o sigdisp.o)
+                                     stack-note.o sigdisp.o readdir-inject.o)
 PROG = $(BUILD_BASE)/syscall_testing
 CRYPTTEST = $(BUILD_BASE)/crypttest
 
@@ -57,8 +57,10 @@ PROBE = $(BUILD_BASE)/setuid-probe
 PROBE_PLAIN = $(BUILD_BASE)/setuid-probe-plain
 PROBE_SETGID = $(BUILD_BASE)/setgid-probe
 PRELOAD_PROBE = $(BUILD_BASE)/preload-probe.so
+READDIR_INJECT = $(BUILD_BASE)/readdir-inject.so
 
 all: $(PROG) $(CRYPTTEST) $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID) $(PRELOAD_PROBE) \
+     $(READDIR_INJECT) \
      $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) $(AUXV_PROBE) $(AUXV_PROBE_STATIC) \
      $(VI_SAVE_RESET) $(OWN_MALLOC) $(STACK_NOTE) $(SIGDISP) $(RT_LATENCY_TARGETS) \
      $(LOCK_RANK_STRESS_TARGETS) $(NAMESPACE_ROUNDTRIP_TARGETS)
@@ -87,16 +89,16 @@ $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID): \
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/setuid-probe.o $(LIBC_SO)
 
-# A real LD_PRELOAD object, linked with lld like libc.so.
-$(OBJDIR)/preload-probe.o: preload-probe.c
+# Real LD_PRELOAD objects, linked with lld like libc.so.
+$(OBJDIR)/preload-probe.o $(OBJDIR)/readdir-inject.o: $(OBJDIR)/%.o: %.c
 	@mkdir -p $(@D)
 	$(msg) CC $@
 	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC $(DEPFLAGS) -c -o $@ $<
 
-$(PRELOAD_PROBE): $(OBJDIR)/preload-probe.o
+$(PRELOAD_PROBE) $(READDIR_INJECT): $(BUILD_BASE)/%.so: $(OBJDIR)/%.o
 	@mkdir -p $(@D)
 	$(msg) LD $@
-	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,preload-probe.so -o $@ $<
+	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,$(@F) -o $@ $<
 
 $(SYNC_IGNORE): $(OBJDIR)/sync-ignore.o $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
@@ -223,6 +225,8 @@ install: all
 	$(Q)mkdir -p $(INITRAMFS_DIR)/lib
 	$(Q)cp $(PRELOAD_PROBE) $(INITRAMFS_DIR)/lib/preload-probe.so
 	$(Q)$(STRIP) --strip-unneeded $(INITRAMFS_DIR)/lib/preload-probe.so
+	$(Q)cp $(READDIR_INJECT) $(INITRAMFS_DIR)/lib/readdir-inject.so
+	$(Q)$(STRIP) --strip-unneeded $(INITRAMFS_DIR)/lib/readdir-inject.so
 	$(Q)cp sh-posix/test.sh $(INITRAMFS_DIR)/bin/sh-posix-test
 	$(Q)cp sh-posix/quote-run.sh $(INITRAMFS_DIR)/bin/sh-posix-quote-run
 	$(Q)cp sh-posix/quote-cases.dat $(INITRAMFS_DIR)/bin/sh-posix-quote-cases

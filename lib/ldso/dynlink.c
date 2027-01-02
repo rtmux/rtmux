@@ -2072,6 +2072,7 @@ static void init_ldso(caddr_t mapbase, Elf_Auxinfo **aux_info)
 {
     Obj_Entry objtmp; /* Temporary ldso object */
     const Elf_Ehdr *ehdr;
+    const Elf_Phdr *phdr;
     const Elf_Dyn *dyn_rpath;
     const Elf_Dyn *dyn_soname;
     const Elf_Dyn *dyn_runpath;
@@ -2091,6 +2092,21 @@ static void init_ldso(caddr_t mapbase, Elf_Auxinfo **aux_info)
     objtmp.relocbase = mapbase;
 #endif
 
+    /* The extent of the load segments: digest_dynamic1 accepts the hash tables
+     * and the symbol table only inside it, and without it the dynamic linker's
+     * own exports, dlopen and dlsym among them, could not be found. The page
+     * size is not known yet, so the end is not rounded up to a page. roottask
+     * mapped these segments after refusing address overflow and segments out of
+     * order, and skipped the empty ones, which are skipped here too so the
+     * extent stops at the last mapped byte.
+     */
+    ehdr = (Elf_Ehdr *) mapbase;
+    phdr = (const Elf_Phdr *) ((char *) mapbase + ehdr->e_phoff);
+    for (int i = 0; i < ehdr->e_phnum; i++)
+        if (phdr[i].p_type == PT_LOAD && phdr[i].p_memsz != 0 &&
+            phdr[i].p_vaddr + phdr[i].p_memsz > objtmp.mapsize)
+            objtmp.mapsize = phdr[i].p_vaddr + phdr[i].p_memsz;
+
     objtmp.dynamic = dynlink_dynamic(&objtmp);
     digest_dynamic1(&objtmp, 1, &dyn_rpath, &dyn_soname, &dyn_runpath);
     assert(!objtmp.needed);
@@ -2109,8 +2125,7 @@ static void init_ldso(caddr_t mapbase, Elf_Auxinfo **aux_info)
     relocate_objects(&objtmp, false, &objtmp, 0, NULL);
     ldso_trace("ldso: after relocate_objects\n");
 
-    ehdr = (Elf_Ehdr *) mapbase;
-    objtmp.phdr = (Elf_Phdr *) ((char *) mapbase + ehdr->e_phoff);
+    objtmp.phdr = phdr;
     objtmp.phsize = ehdr->e_phnum * sizeof(objtmp.phdr[0]);
 
     /* Initialize the object list. */

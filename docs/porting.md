@@ -63,8 +63,10 @@ reports it; it finds the auxiliary vector through `environ`, so a start file
 must set `environ` to the initial envp before calling `__rtmux_syschan_init()`,
 as `crt0.S` does). The loader identifies a library already loaded by name, and
 by device and inode only when the filesystem reports a non-zero inode (the
-initramfs reports 0 for every file). `dlsym` is provided by the loader library, not libc, and shared
-objects must carry a hash table the loader understands.
+initramfs reports 0 for every file). `dlopen`, `dlsym` and the loader's other
+exports are provided by the loader library, not libc: a program or shared object
+reaches them through its ordinary undefined references. Shared objects must
+carry a hash table the loader understands.
 
 A program, or an `LD_PRELOAD` object, that defines a function libc also exports
 replaces it for the program and its other libraries, but not for libc itself:
@@ -73,7 +75,9 @@ exceptions are the functions `docs/abi/libc.exports` lists as `WEAK`, mostly the
 system call wrappers and the allocator, whose replacement serves libc's calls
 too. This holds for a `libc.so` linked by lld, the default. GNU ld lacks the
 option that binds those calls, so there every replacement serves libc too
-(`docs/building.md`).
+(`docs/building.md`). `<dlfcn.h>` has no `RTLD_NEXT`, so a replacement that
+forwards to libc looks the function up with `dlsym` on
+`dlopen("libc.so", RTLD_LAZY)`, as `tests/userland/readdir-inject.c` does.
 
 A program that brings its own allocator must define all of `malloc`, `calloc`,
 `realloc`, `free` and `posix_memalign`. libc then allocates from it as well, so

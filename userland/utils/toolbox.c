@@ -46,6 +46,7 @@
 
 #include "../dev-nvme/nvme-devctl.h"
 #include "login-check.h"
+#include "readdir-status.h"
 #include "toolbox.h"
 
 #define COPY_BUFSZ 4096
@@ -636,21 +637,27 @@ static int read_proc_row(pid_t pid, struct proc_row *row)
     return 0;
 }
 
-static int collect_procs(struct proc_row **out, size_t *out_count)
+/* The processes in /proc, in *out. A failure is reported here, under who (the
+ * applet name), and returns -1.
+ */
+static int collect_procs(const char *who,
+                         struct proc_row **out,
+                         size_t *out_count)
 {
     DIR *dp;
     struct dirent *de;
     struct proc_row *rows = NULL;
     size_t count = 0;
     size_t cap = 0;
+    int more;
 
     /* ipc-send: utils -> roottask-core */
     dp = opendir("/proc");
     if (!dp) {
-        fprintf(stderr, "ps: /proc: %s\n", strerror(errno));
+        fprintf(stderr, "%s: /proc: %s\n", who, strerror(errno));
         return -1;
     }
-    while ((de = readdir(dp))) {
+    while ((more = readdir_status(dp, &de, who, "/proc")) > 0) {
         struct proc_row row;
         char *end;
         long pid;
@@ -667,10 +674,9 @@ static int collect_procs(struct proc_row **out, size_t *out_count)
             struct proc_row *new_rows =
                 realloc(rows, new_cap * sizeof(*new_rows));
             if (!new_rows) {
-                free(rows);
-                closedir(dp);
-                errno = ENOMEM;
-                return -1;
+                fprintf(stderr, "%s: %s\n", who, strerror(ENOMEM));
+                more = -1;
+                break;
             }
             rows = new_rows;
             cap = new_cap;
@@ -678,6 +684,10 @@ static int collect_procs(struct proc_row **out, size_t *out_count)
         rows[count++] = row;
     }
     closedir(dp);
+    if (more < 0) {
+        free(rows);
+        return -1;
+    }
     *out = rows;
     *out_count = count;
     return 0;
@@ -769,7 +779,7 @@ static int ls_one(const char *path, int all_mode, int long_mode)
     struct stat st;
     DIR *dp;
     struct dirent *de;
-    int rc = 0;
+    int rc = 0, more;
 
     if (lstat(path, &st) < 0) {
         fprintf(stderr, "ls: %s: %s\n", path, strerror(errno));
@@ -788,7 +798,7 @@ static int ls_one(const char *path, int all_mode, int long_mode)
         fprintf(stderr, "ls: %s: %s\n", path, strerror(errno));
         return 1;
     }
-    while ((de = readdir(dp))) {
+    while ((more = readdir_status(dp, &de, "ls", path)) > 0) {
         char child[PATH_MAX];
 
         if (!all_mode && de->d_name[0] == '.')
@@ -801,6 +811,8 @@ static int ls_one(const char *path, int all_mode, int long_mode)
         }
         ls_print_entry(de->d_name, child, &st, long_mode);
     }
+    if (more < 0)
+        rc = 1;
     closedir(dp);
     return rc;
 }
@@ -817,7 +829,7 @@ static int find_one(const char *path, int depth)
     struct stat st;
     DIR *dp;
     struct dirent *de;
-    int rc = 0;
+    int rc = 0, more;
 
     if (lstat(path, &st) < 0) {
         fprintf(stderr, "find: %s: %s\n", path, strerror(errno));
@@ -840,7 +852,7 @@ static int find_one(const char *path, int depth)
         fprintf(stderr, "find: %s: %s\n", path, strerror(errno));
         return 1;
     }
-    while ((de = readdir(dp))) {
+    while ((more = readdir_status(dp, &de, "find", path)) > 0) {
         char child[PATH_MAX];
 
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
@@ -848,6 +860,8 @@ static int find_one(const char *path, int depth)
         snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
         rc |= find_one(child, depth + 1);
     }
+    if (more < 0)
+        rc = 1;
     closedir(dp);
     return rc;
 }
@@ -3026,10 +3040,8 @@ static int applet_ps(int argc, char **argv)
         fprintf(stderr, "usage: ps\n");
         return 1;
     }
-    if (collect_procs(&rows, &count) != 0) {
-        fprintf(stderr, "ps: %s\n", strerror(errno));
+    if (collect_procs("ps", &rows, &count) != 0)
         return 1;
-    }
     print_ps_rows(rows, count);
     free(rows);
     return 0;
@@ -5688,9 +5700,8 @@ static int applet_top(int argc, char **argv)
         struct proc_row *rows = NULL;
         size_t n = 0;
 
-        if (collect_procs(&rows, &n) != 0) {
+        if (collect_procs("top", &rows, &n) != 0) {
             top_input_leave(&input);
-            fprintf(stderr, "top: %s\n", strerror(errno));
             return 1;
         }
         qsort(rows, n, sizeof(*rows), cmp_proc_cpu);

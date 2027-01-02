@@ -27,6 +27,7 @@
 #include <devctl/common.h>
 
 #include "fstab.h"
+#include "readdir-status.h"
 
 static int verbose;
 
@@ -282,10 +283,10 @@ int toolbox_mount_main(int argc, char **argv)
                     rval = 1;
                     goto out;
                 }
+                rval = 0;
             } else {
-                report_mounts();
+                rval = report_mounts();
             }
-            rval = 0;
             goto out;
         }
         /* Device specified but no mount point */
@@ -611,25 +612,33 @@ static int ftype_is_user_mount(int ftype)
            ftype == _FTYPE_NAME || ftype == _FTYPE_FILE;
 }
 
+/* Report the mounts under proc_path, a directory of /proc/mount naming
+ * mount_path: 0 when every part of it was read, 1 after a failure, which is
+ * reported. A nested directory that is gone when it is opened (a mount removed
+ * during the walk) is not a failure.
+ */
 static int report_mount_dir(const char *proc_path,
                             const char *mount_path,
-                            int *shown)
+                            int *shown,
+                            int nested)
 {
     DIR *dp;
     struct dirent *dent;
     int nd, pid, chid, handle, ftype;
+    int rc = 0, more;
 
     /* ipc-send: utils ->
      * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
      */
     dp = opendir(proc_path);
     if (!dp) {
-        if (errno != ENOENT && errno != ENOTDIR)
-            fprintf(stderr, "mount: %s: %s\n", proc_path, strerror(errno));
+        if (nested && (errno == ENOENT || errno == ENOTDIR))
+            return 0;
+        fprintf(stderr, "mount: %s: %s\n", proc_path, strerror(errno));
         return 1;
     }
 
-    while ((dent = readdir(dp))) {
+    while ((more = readdir_status(dp, &dent, "mount", proc_path)) > 0) {
         if (!strcmp(dent->d_name, ".") || !strcmp(dent->d_name, ".."))
             continue;
         if (parse_mount_entry(dent->d_name, &nd, &pid, &chid, &handle,
@@ -653,11 +662,13 @@ static int report_mount_dir(const char *proc_path,
             else
                 snprintf(child_mount, sizeof(child_mount), "%s/%s", mount_path,
                          dent->d_name);
-            report_mount_dir(child_proc, child_mount, shown);
+            rc |= report_mount_dir(child_proc, child_mount, shown, 1);
         }
     }
+    if (more < 0)
+        rc = 1;
     closedir(dp);
-    return 0;
+    return rc;
 }
 
 static int report_mounts(void)
@@ -665,7 +676,7 @@ static int report_mounts(void)
     int shown = 0;
     int rc;
 
-    rc = report_mount_dir("/proc/mount", "/", &shown);
+    rc = report_mount_dir("/proc/mount", "/", &shown, 0);
     if (shown == 0 && rc == 0)
         puts("mount: no mounted filesystems reported");
     return rc;

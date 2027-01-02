@@ -17321,6 +17321,7 @@ void test_vfs(void)
     test_pipe_read_write_transport();
     test_native_file_io();
     test_io_reply_count();
+    test_readdir_errors();
     test_posix_io_size_overflow_guards();
     test_ungetc_other_byte();
     test_posix_memalign_contract();
