@@ -186,8 +186,21 @@ static int trace_copy_words(thread_t *act,
 /* Set (on) or clear bits in each of the n masks at m. */
 static void trace_bits(uint32_t *m, unsigned n, uint32_t bits, bool on)
 {
+    /* Only kcall masks pair with the recheck in append_trace_event.
+     * trace_bits_at can pass a single slot inside the array.
+     */
+    bool kcall = (uintptr_t) m - (uintptr_t) trace_masks.ksys_call_masks <
+                 sizeof(trace_masks.ksys_call_masks);
+    unsigned long sie;
+
+    if (kcall) {
+        sie = interrupt_save();
+        SPINLOCK(&trace_masks.state_spin);
+    }
     for (unsigned i = 0; i < n; ++i)
         m[i] = on ? m[i] | bits : m[i] & ~bits;
+    if (kcall)
+        interrupt_unlock_restore(&trace_masks.state_spin, sie);
 }
 
 /* trace_bits on slot e; ENOTSUP past the end. */

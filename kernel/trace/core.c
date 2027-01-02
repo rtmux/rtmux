@@ -391,6 +391,12 @@ void trace_emit_pi_boost(thread_t *thp, unsigned old_prio, unsigned new_prio)
     (void) add_trace_event(header, 0, pid_tid, old_new);
 }
 
+static int append_trace_event(uint32_t header,
+                              uint32_t d_0,
+                              uint32_t d_1,
+                              uint32_t d_2,
+                              const uint32_t *exit_mask);
+
 /* Emit a KER_CALL exit event (_TRACE_MAX_KER_CALL_NUM + num) carrying the
  * time-CSR ticks the trap dispatcher measured around the handler: a
  * self-contained duration survives events read out of order across buffers.
@@ -421,11 +427,21 @@ void trace_emit_kcall(uint32_t pid, uint32_t tid, unsigned num, uint64_t ticks)
     pid_tid = ((pid & 0xffffU) << 16) | (tid & 0xffffU);
     header = _TRACE_MAKE_CODE(get_cpunum(), _TRACE_STRUCT_S, _TRACE_KER_CALL_C,
                               _TRACE_MAX_KER_CALL_NUM + num);
-    (void) add_trace_event(header, 0, pid_tid, (uint32_t) ticks);
+    (void) append_trace_event(header, 0, pid_tid, (uint32_t) ticks,
+                              &trace_masks.ksys_call_masks[num]);
 }
 
 
 int add_trace_event(uint32_t header, uint32_t d_0, uint32_t d_1, uint32_t d_2)
+{
+    return append_trace_event(header, d_0, d_1, d_2, NULL);
+}
+
+static int append_trace_event(uint32_t header,
+                              uint32_t d_0,
+                              uint32_t d_1,
+                              uint32_t d_2,
+                              const uint32_t *exit_mask)
 {
     tracebuf_t *t_b_p;
     traceevent_t *e_p;
@@ -449,7 +465,11 @@ begin:
     SPINLOCK(&trace_masks.state_spin);
     skip = trace_masks.skip_buff;
 
-    if (trace_masks.main_flags == 0) {
+    /* A new capture may have disabled this call since the handler ran. Recheck
+     * before taking the buffer, including on a retry.
+     */
+    if (trace_masks.main_flags == 0 ||
+        (exit_mask && !(*exit_mask & _TRACE_EXIT_CALL))) {
         SPINUNLOCK(&trace_masks.state_spin);
         interrupt_enable_unnested();
         return EOK;
