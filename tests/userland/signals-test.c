@@ -3521,19 +3521,6 @@ static void test_wait_two_waiters(void)
     run_kill_helper(name, "--kill-wait-two", NULL);
 }
 
-/* Poll a debug call until it answers EOK, for up to ms: EOK, or its last
- * answer.
- */
-static int wait_debug_until(unsigned arg, int arg2, int ms)
-{
-    int err = EBUSY;
-
-    for (int i = 0; (err = test_jobctl_debug(arg, arg2)) == EBUSY && i < ms / 10;
-         i++)
-        sleep_ms(10);
-    return err;
-}
-
 /* An exit is taken by one wait only. One that _exit began is marked again when
  * its cleanup runs (proc_terminate); a wait that took it before that mark must
  * not see it offered once more after it. The exit is held at gates before and
@@ -3562,7 +3549,7 @@ int test_wait_exit_once(void)
     memset(&again, 0, sizeof again);
     rc = 1;
     if (test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, (int) pid) != EOK ||
-        wait_debug_until(PGRP_DEBUG_EXIT_MARK_STAGE, 1, 5000) != EOK) {
+        test_jobctl_debug_until(PGRP_DEBUG_EXIT_MARK_STAGE, 1, 5000) != EOK) {
         test_fail(name, "fixture: the exit did not reach the first gate");
         goto out;
     }
@@ -3572,7 +3559,7 @@ int test_wait_exit_once(void)
         goto out;
     }
     (void) test_jobctl_debug(PGRP_DEBUG_EXIT_MARK_GATE, -1);
-    if (wait_debug_until(PGRP_DEBUG_EXIT_MARK_STAGE, 2, 5000) != EOK) {
+    if (test_jobctl_debug_until(PGRP_DEBUG_EXIT_MARK_STAGE, 2, 5000) != EOK) {
         test_fail(name, "fixture: the exit did not reach the second gate");
         goto out;
     }
@@ -3692,14 +3679,14 @@ int test_wait_continue_twice(void)
     if ((err = test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, cont_twice_pid)) !=
             EOK ||
         (step = 1, !cont_twice_send(hold, rfd, 'c')) ||
-        (step = 2, err = wait_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, -17,
+        (step = 2, err = test_jobctl_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, -17,
                                           3000)) != EOK ||
         (step = 3, err = pthread_create(&t, NULL, cont_twice_waiter, NULL)) !=
             0 ||
-        (step = 4, err = wait_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, 1,
+        (step = 4, err = test_jobctl_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, 1,
                                           5000)) != EOK ||
         (step = 5, !cont_twice_send(hold, rfd, 'C')) ||
-        (step = 6, err = wait_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, -2,
+        (step = 6, err = test_jobctl_debug_until(PGRP_DEBUG_WAIT_TAKE_STAGE, -2,
                                           3000)) != EOK) {
         (void) test_jobctl_debug(PGRP_DEBUG_WAIT_TAKE_GATE, 0);
         snprintf(why, sizeof why, "fixture: %s failed (%d)", steps[step], err);
@@ -3857,7 +3844,7 @@ static bool exec_reuse_start(const char *name, unsigned gate, unsigned stage,
         (step = 1, test_read_full(x->rfd, x->pids, sizeof x->pids, 5000)) &&
         (step = 2, err = test_jobctl_debug(gate, x->pid)) == EOK &&
         (step = 3, write(x->hold, &cmd, 1) == 1) &&
-        (step = 4, err = wait_debug_until(stage, 1, 5000)) == EOK &&
+        (step = 4, err = test_jobctl_debug_until(stage, 1, 5000)) == EOK &&
         (step = 5, kstats_quiet(-1, keys, counts, nkeys) == 0) &&
         (step = 6, write(x->hold, "x", 1) == 1) &&
         (step = 7, kstats_wait(-1, keys[0], counts[0] + 1, 1, &now) == 0))
@@ -3921,7 +3908,7 @@ int test_wait_exec_reuse(void)
      */
     sleep_ms(100);
     (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, -2);
-    checked = wait_debug_until(PGRP_DEBUG_WAIT_ENTRY_STAGE, 2, 5000) == EOK;
+    checked = test_jobctl_debug_until(PGRP_DEBUG_WAIT_ENTRY_STAGE, 2, 5000) == EOK;
     held = test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_STAGE, 0) == EOK;
     (void) test_jobctl_debug(PGRP_DEBUG_WAIT_ENTRY_GATE, 0);
     (void) kill(x.pids[1], SIGKILL);

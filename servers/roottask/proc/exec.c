@@ -136,6 +136,7 @@ static void exec_release_old_image(process_t *prp, pid_t pid)
 
     proc_event_destroy(pid);
     proc_wait_free_slot(root_proc(pid));
+    procfs_client_gone(pid);
     (void) ProcessDestroyChancons(pid, TYPE_CHANNEL);
     while (query_object(_QUERY_PROCESS, (unsigned) pid, _QUERY_PROCESS_TIMERS,
                         ++i, &i, 0, 0)) {

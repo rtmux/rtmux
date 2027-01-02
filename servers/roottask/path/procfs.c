@@ -842,41 +842,169 @@ static int procfs_write(ioserv_context_t *ctp, io_write_t *msg, void *vocb)
     return proc_error(EOK, ocb->pid);
 }
 
-static int procfs_waitstop(pid_t pid, int rcvid)
+/* The WAITSTOP waits and the armed descriptors (_DEBUG_RUN_ARM). Each names a
+ * debugger thread by its rcvid alone, which a thread that later takes the same
+ * number on the same connection shares: one of the debugger's new image after
+ * an exec, or of another process once the dead debugger's connection slot is
+ * given again. The debugger's entries therefore go at its exec and its exit
+ * (procfs_client_gone), before a thread can take its number, and every entry of
+ * a local debugger is made and taken off under procfs_hold_mutex, which those
+ * take, and answered either under it or as the request its handler received
+ * (the own variants), so no answer lands after them. A remote debugger's
+ * answer, which is forwarded and can block, is given with the mutex released
+ * (procfs_holds_end). Taken after a process lock, never before one.
+ */
+static pthread_mutex_t procfs_hold_mutex;
+static struct procfs_waiting *procfs_waits;
+static struct procfs_ocb *procfs_arms;
+
+/* The local process of the client ctp serves; 0 for a remote one, whose pid
+ * names no local process.
+ */
+static pid_t procfs_client(const ioserv_context_t *ctp)
 {
-    struct {
-        struct _io_devctl_reply reply;
-        procfs_status status;
-    } msg;
-    struct procfs_waiting *wap;
+    return RTMUX_NODE_CMP(RTMUX_LOCAL_NODE, ctp->info.nd) == 0 ? ctp->info.pid
+                                                               : 0;
+}
+
+struct procfs_stop_reply {
+    struct _io_devctl_reply reply;
+    procfs_status status;
+};
+
+/* Whether a wait for pid to stop ends now: 1 with msg filled when pid is
+ * stopped or ending, 0 when it runs, -errno when it cannot be told.
+ */
+static int procfs_stop_status(pid_t pid, struct procfs_stop_reply *msg)
+{
     root_proc_info_t qinfo;
 
-    if (process_query_info(pid, &qinfo) != EOK) {
-        return msg_error_r(rcvid, ESRCH);
-    }
+    if (process_query_info(pid, &qinfo) != EOK)
+        return -ESRCH;
     if (debug_process_call(RTMUX_DEBUG_THREAD_INFO, pid, 0,
-                           (union rtmux_debug_data *) &msg.status) == -1) {
-        return msg_error_r(rcvid, errno);
-    }
-    if ((qinfo.flags & RTMUX_FLG_PROC_TERMING) ||
-        (msg.status.flags & _DEBUG_FLAG_STOPPED)) {
-        msg.reply.ret_val = 0;
-        msg.reply.zero = 0;
-        msg.reply.zero2 = 0;
-        msg.reply.nbytes = (int32_t) sizeof(msg.status);
-        return msg_reply_r(rcvid, 0, &msg, (int) sizeof msg);
-    }
+                           (union rtmux_debug_data *) &msg->status) == -1)
+        return -errno;
+    if (!(qinfo.flags & RTMUX_FLG_PROC_TERMING) &&
+        !(msg->status.flags & _DEBUG_FLAG_STOPPED))
+        return 0;
+    msg->reply.ret_val = 0;
+    msg->reply.zero = 0;
+    msg->reply.zero2 = 0;
+    msg->reply.nbytes = (int32_t) sizeof(msg->status);
+    return 1;
+}
 
+/* Answer the wait this thread received as rcvid for pid if it ends now
+ * (procfs_stop_status); true if it was answered. Only while it is still the
+ * request rcvid names (the own variants): the handler may have been held until
+ * a thread of the client's new image has another request under it.
+ */
+static bool procfs_stop_answer(pid_t pid, int rcvid)
+{
+    struct procfs_stop_reply msg;
+    int rc = procfs_stop_status(pid, &msg);
+    iov_t iov;
+
+    if (rc < 0) {
+        (void) __msg_error_own(rcvid, -rc);
+    } else if (rc > 0) {
+        SETIOV(&iov, &msg, sizeof msg);
+        (void) __msg_replyv_own(rcvid, 0, &iov, 1);
+    }
+    return rc != 0;
+}
+
+#ifdef CONFIG_DEBUG_INJECT
+/* PGRP_DEBUG_WAITSTOP_GATE: the armed pid's first DEVCTL_PROC_WAITSTOP since
+ * the arm stops before roottask takes the target's lock (1); an unblock from
+ * pid handled while it is held there is stage 2.
+ */
+struct proc_gate procfs_waitstop_gate = {.gates = 2};
+#define waitstop_gate(cmd, pid)                               \
+    ((cmd) == DEVCTL_PROC_WAITSTOP                            \
+         ? (void) proc_gate_first(&procfs_waitstop_gate, pid) \
+         : (void) 0)
+#define waitstop_unblocked(pid) proc_gate_mark(&procfs_waitstop_gate, pid, 2)
+#else
+#define waitstop_gate(cmd, pid) ((void) 0)
+#define waitstop_unblocked(pid) ((void) 0)
+#endif
+
+/* The request ctp received waits for pid to stop: answer it now, or park it.
+ * Under root_proc_lock(pid).
+ */
+static void procfs_waitstop(ioserv_context_t *ctp, pid_t pid)
+{
+    struct procfs_waiting *wap;
+    struct _msg_info info;
+    int rcvid = ctp->rcvid;
+    bool current;
+
+    if (procfs_stop_answer(pid, rcvid))
+        return;
     if (!(wap = _smalloc(sizeof *wap))) {
-        return msg_error_r(rcvid, ENOMEM);
+        (void) __msg_error_own(rcvid, ENOMEM);
+        return;
     }
     wap->rcvid = rcvid;
-    {
-        root_process_t *tmp = root_proc(pid);
-        wap->next = tmp->debug_waiting;
-        tmp->debug_waiting = wap;
+    wap->pid = pid;
+    wap->client = procfs_client(ctp);
+
+    /* The request may have ended since it was received: its thread destroyed by
+     * an exec or an exit that came first and found nothing to free, or a thread
+     * of the same number now blocked under rcvid. An unblock that came first
+     * found nothing to answer, and left it to this.
+     */
+    pthread_mutex_lock(&procfs_hold_mutex);
+    current = proc_request_current(rcvid, &info);
+    if (current && !(info.flags & RTMUX_MI_UNBLOCK_REQ)) {
+        wap->next = procfs_waits;
+        procfs_waits = wap;
+        wap = NULL;
     }
-    return EOK;
+    pthread_mutex_unlock(&procfs_hold_mutex);
+    if (wap) {
+        if (current)
+            (void) __msg_error_own(rcvid, EINTR);
+        _sfree(wap, sizeof *wap);
+    }
+}
+
+/* Take ocb off the armed list. */
+static void procfs_disarm(struct procfs_ocb *ocb)
+{
+    struct procfs_ocb **pp;
+
+    pthread_mutex_lock(&procfs_hold_mutex);
+    if (ocb->rcvid) {
+        for (pp = &procfs_arms; *pp != ocb; pp = &(*pp)->arm_next)
+            ;
+        *pp = ocb->arm_next;
+        ocb->rcvid = 0;
+    }
+    pthread_mutex_unlock(&procfs_hold_mutex);
+}
+
+/* Arm ocb for the request ctp received; false if it has already ended, its
+ * client's exec or end having come first (procfs_client_gone): a thread of the
+ * same number would be notified. Under root_proc_lock(ocb->pid).
+ */
+static bool procfs_arm(ioserv_context_t *ctp, struct procfs_ocb *ocb)
+{
+    bool current;
+
+    pthread_mutex_lock(&procfs_hold_mutex);
+    current = proc_request_current(ctp->rcvid, NULL);
+    if (current) {
+        if (!ocb->rcvid) {
+            ocb->arm_next = procfs_arms;
+            procfs_arms = ocb;
+        }
+        ocb->rcvid = ctp->rcvid;
+        ocb->arm_client = procfs_client(ctp);
+    }
+    pthread_mutex_unlock(&procfs_hold_mutex);
+    return current;
 }
 
 static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
@@ -919,38 +1047,43 @@ static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
                 proc_exit_finish(ocb->pid);
         }
     }
+    procfs_disarm(ocb);
     _sfree(ocb, sizeof *ocb + ((*ocb->tail) ? strlen(ocb->tail) : 0));
     return EOK;
 }
 
+/* An unblock of a request on ocb: fail its parked wait with EINTR. A request
+ * not parked is left to its handler, which answers it anyway: a wait it is
+ * about to park it fails with EINTR instead (procfs_waitstop).
+ */
 static int procfs_unblock(ioserv_context_t *ctp,
                           io_notification_t *msg,
                           void *vocb)
 {
     struct procfs_ocb *ocb = vocb;
-    process_t *prp;
+    struct procfs_waiting *p, **pp;
+    struct _msg_info info;
+    int ret = IOSERV_NOREPLY;
 
-    if (ocb && !(ocb->flags & PROCFS_FLAG_MASK) &&
-        (prp = root_proc_lock(ocb->pid))) {
-        struct procfs_waiting *p, **pp;
-        struct _msg_info info;
-
-        if ((msg_info(ctp->rcvid, &info) == -1) ||
-            !(info.flags & RTMUX_MI_UNBLOCK_REQ)) {
-            root_proc_unlock(ocb->pid);
-            return IOSERV_NOREPLY;
-        }
-        for (pp = &root_proc(ocb->pid)->debug_waiting; (p = *pp);
-             pp = &p->next) {
-            if (p->rcvid == ctp->rcvid) {
+    (void) msg;
+    if (!ocb || (ocb->flags & PROCFS_FLAG_MASK))
+        return IOSERV_NOREPLY;
+    pthread_mutex_lock(&procfs_hold_mutex);
+    if (msg_info(ctp->rcvid, &info) != -1 &&
+        (info.flags & (RTMUX_MI_UNBLOCK_REQ | RTMUX_MI_STALE)) ==
+            RTMUX_MI_UNBLOCK_REQ) {
+        for (pp = &procfs_waits; (p = *pp); pp = &p->next) {
+            if (p->rcvid == ctp->rcvid && p->pid == ocb->pid) {
                 *pp = p->next;
                 _sfree(p, sizeof *p);
+                ret = EINTR;
                 break;
             }
         }
-        root_proc_unlock(ocb->pid);
     }
-    return EINTR;
+    pthread_mutex_unlock(&procfs_hold_mutex);
+    waitstop_unblocked(ctp->info.pid);
+    return ret;
 }
 
 static int procfs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *vocb)
@@ -1526,17 +1659,37 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         }
         break;
 
-    case DEVCTL_PROC_RUN:
-        if (ioctl->run.flags & _DEBUG_RUN_ARM) {
-            ioctl->run.flags &= ~(uint32_t) _DEBUG_RUN_ARM;
-            ocb->rcvid = ctp->rcvid;
+    case DEVCTL_PROC_RUN: {
+        bool arm = (ioctl->run.flags & _DEBUG_RUN_ARM) != 0;
+        int err = EOK;
+
+        /* An arm is made and the run done under the target's lock, which the
+         * stop report takes: it reports a stop the run lets happen, and not one
+         * from before. A part of a combined message before its last has no
+         * rcvid (0) to report to.
+         */
+        ioctl->run.flags &= ~(uint32_t) _DEBUG_RUN_ARM;
+        if (arm) {
+            if (!ctp->rcvid)
+                return EINVAL;
+            if (!root_proc_lock(ocb->pid))
+                return ESRCH;
+            if (!procfs_arm(ctp, ocb))
+                err = ESRCH;
         }
-        if (debug_process_call(RTMUX_DEBUG_RUN, ocb->pid, 0,
+        if (err == EOK &&
+            debug_process_call(RTMUX_DEBUG_RUN, ocb->pid, 0,
                                (union rtmux_debug_data *) &ioctl->run) == -1) {
-            ocb->rcvid = 0;
-            return errno;
+            err = errno;
+            if (arm)
+                procfs_disarm(ocb);
         }
+        if (arm)
+            root_proc_unlock(ocb->pid);
+        if (err != EOK)
+            return err;
         break;
+    }
 
     case DEVCTL_PROC_CURTHREAD:
         if (ocb->ioflag & _IO_FLAG_WR) {
@@ -1550,7 +1703,9 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_EVENT:
+        pthread_mutex_lock(&procfs_hold_mutex);
         ocb->event = ioctl->event;
+        pthread_mutex_unlock(&procfs_hold_mutex);
         break;
 
     case DEVCTL_PROC_STATUS:
@@ -1645,6 +1800,7 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     default:
+        waitstop_gate(msg->i.devctl_cmd, ctp->info.pid);
         if (!(prp = root_proc_lock(ocb->pid))) {
             return ESRCH;
         }
@@ -1945,12 +2101,16 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         }
 
         case DEVCTL_PROC_STOP:
-            if (debug_process_call(RTMUX_DEBUG_STOP, ocb->pid, 0, 0) == -1) {
-                return proc_error(errno, lock_pid);
-            }
-            /* Fall Through */
         case DEVCTL_PROC_WAITSTOP:
-            (void) procfs_waitstop(ocb->pid, ctp->rcvid);
+            /* The answer goes to the rcvid, which a part of a combined message
+             * before its last does not have (0).
+             */
+            if (!ctp->rcvid)
+                return proc_error(EINVAL, lock_pid);
+            if (msg->i.devctl_cmd == DEVCTL_PROC_STOP &&
+                debug_process_call(RTMUX_DEBUG_STOP, ocb->pid, 0, 0) == -1)
+                return proc_error(errno, lock_pid);
+            procfs_waitstop(ctp, ocb->pid);
             return proc_error(IOSERV_NOREPLY, lock_pid);
 
         case DEVCTL_PROC_BREAK: {
@@ -2431,63 +2591,140 @@ static const ioserv_connect_ops_t procfs_connect_funcs = {
     .open = procfs_open,
 };
 
+/* Why procfs_holds_end ends waits and arms: for pid, as it stopped or has no
+ * thread left, or made by pid's threads, which are gone.
+ */
+enum procfs_end { PROCFS_STOPPED, PROCFS_TARGET_GONE, PROCFS_CLIENT_GONE };
+
+static bool procfs_end_matches(enum procfs_end why,
+                               pid_t pid,
+                               pid_t target,
+                               pid_t client)
+{
+    return (why == PROCFS_CLIENT_GONE ? client : target) == pid;
+}
+
+static void procfs_wait_end(int rcvid,
+                            enum procfs_end why,
+                            struct procfs_stop_reply *msg)
+{
+    if (why == PROCFS_STOPPED)
+        (void) msg_reply_r(rcvid, 0, msg, (int) sizeof *msg);
+    else if (why == PROCFS_TARGET_GONE)
+        (void) msg_error_r(rcvid, ESRCH);
+}
+
+/* End the waits and arms why names: a stop answers each wait with msg and
+ * notifies each arm; a target gone answers each wait with ESRCH; a client gone
+ * answers none, its threads being gone. A local debugger's is answered under
+ * the mutex, a remote one's with it released, one per pass.
+ */
+static void procfs_holds_end(pid_t pid,
+                             enum procfs_end why,
+                             struct procfs_stop_reply *msg)
+{
+    bool again;
+
+    do {
+        struct procfs_waiting *wap, **pp, *remote = NULL;
+        struct procfs_ocb *ocb, **op;
+        struct sigevent ev;
+        int remote_arm = 0;
+
+        pthread_mutex_lock(&procfs_hold_mutex);
+        for (pp = &procfs_waits; (wap = *pp);) {
+            if (!procfs_end_matches(why, pid, wap->pid, wap->client) ||
+                (!wap->client && remote)) {
+                pp = &wap->next;
+                continue;
+            }
+            *pp = wap->next;
+            if (wap->client) {
+                procfs_wait_end(wap->rcvid, why, msg);
+                _sfree(wap, sizeof *wap);
+            } else {
+                remote = wap;
+            }
+        }
+        for (op = &procfs_arms; (ocb = *op);) {
+            if (!procfs_end_matches(why, pid, ocb->pid, ocb->arm_client) ||
+                (!ocb->arm_client && remote_arm)) {
+                op = &ocb->arm_next;
+                continue;
+            }
+            *op = ocb->arm_next;
+            if (why == PROCFS_STOPPED) {
+                if (ocb->arm_client) {
+                    (void) msg_deliver_event(ocb->rcvid, &ocb->event);
+                } else {
+                    remote_arm = ocb->rcvid;
+                    ev = ocb->event;
+                }
+            }
+            ocb->rcvid = 0;
+        }
+        pthread_mutex_unlock(&procfs_hold_mutex);
+        again = remote || remote_arm;
+        if (remote) {
+            procfs_wait_end(remote->rcvid, why, msg);
+            _sfree(remote, sizeof *remote);
+        }
+        if (remote_arm)
+            (void) msg_deliver_event(remote_arm, &ev);
+    } while (again);
+}
+
+/* A debug event of the process the notification names: if it is stopped now,
+ * answer the waits for it and notify the descriptors armed on it. One queued
+ * before a run let the target go again finds it running and does nothing.
+ */
 static int notification(message_context_t *ctp,
                         int code,
                         unsigned flags,
                         void *handle)
 {
-    process_t *prp;
-    union sigval value = ctp->msg->notification.value;
+    pid_t pid = (pid_t) ctp->msg->notification.value.sival_int;
+    struct procfs_stop_reply msg;
 
-    if ((prp = root_proc_lock(value.sival_int))) {
-        struct procfs_waiting *wap;
-        struct procfs_ocb *ocb;
-        root_process_t *tmp = root_proc(value.sival_int);
-        root_proc_info_t qinfo_p;
-
-        if (process_query_info(value.sival_int, &qinfo_p) != EOK) {
-            root_proc_unlock(value.sival_int);
-            return 0;
-        }
-        for (ocb = (struct procfs_ocb *) qinfo_p.ocb_list; ocb;
-             ocb = ocb->next) {
-            if (ocb->rcvid) {
-                int rcvid = ocb->rcvid;
-
-                ocb->rcvid = 0; /* clear before DeliverEvent to avoid race */
-                (void) msg_deliver_event(rcvid, &ocb->event);
-            }
-        }
-        if ((wap = tmp->debug_waiting)) {
-            tmp->debug_waiting = wap->next;
-            (void) procfs_waitstop((pid_t) value.sival_int, wap->rcvid);
-            _sfree(wap, sizeof *wap);
-        }
-        root_proc_unlock(value.sival_int);
-    }
+    (void) code;
+    (void) flags;
+    (void) handle;
+    if (!root_proc_lock(pid))
+        return 0;
+    if (procfs_stop_status(pid, &msg) > 0)
+        procfs_holds_end(pid, PROCFS_STOPPED, &msg);
+    root_proc_unlock(pid);
     return 0;
 }
 
 /* Answer every debugger waiting for pid to stop: its threads are gone, so it
  * never will, and the waiter would otherwise stay blocked until the slot is
  * cleared under it. A waitstop that comes later finds no thread and is answered
- * at once (procfs_waitstop). The caller holds root_proc_lock(pid). Parameters:
+ * at once (procfs_stop_status). A descriptor armed on pid is disarmed. The
+ * caller holds root_proc_lock(pid). Parameters:
  *   pid : a process whose last thread has exited
  */
 void procfs_target_gone(pid_t pid)
 {
-    root_process_t *tmp = root_proc(pid);
-    struct procfs_waiting *wap;
+    procfs_holds_end(pid, PROCFS_TARGET_GONE, NULL);
+}
 
-    while ((wap = tmp->debug_waiting)) {
-        tmp->debug_waiting = wap->next;
-        (void) msg_error_r(wap->rcvid, ESRCH);
-        _sfree(wap, sizeof *wap);
-    }
+/* Free, unanswered, the waits and arms the threads of pid's image made: exec
+ * and the end of the process call it once those threads are gone, and before a
+ * thread of a new image can take one's number or the process's connections go
+ * and their slots can be given again. An unblock for one of those threads may
+ * have come first and failed its wait, but none need come. The caller holds
+ * root_proc_lock(pid). Parameters:
+ *   pid : a process whose image has lost its threads
+ */
+void procfs_client_gone(pid_t pid)
+{
+    procfs_holds_end(pid, PROCFS_CLIENT_GONE, NULL);
 }
 
 void procfs_init(void)
 {
+    root_mutex_init_pi(&procfs_hold_mutex);
     ioserv_attach(dpp, NULL, "/proc", _FTYPE_ANY, IOSERV_FLAG_DIR,
                   &procfs_connect_funcs, &procfs_io_funcs, 0);
     debug_install(notification_attach(dpp, MSG_FLAG_ALLOC_NOTIFICATION, 0,

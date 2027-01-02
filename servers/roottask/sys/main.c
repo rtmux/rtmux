@@ -200,8 +200,8 @@ int roottask_main(int argc, char **argv)
 
         /* Claim roottask's own root_process[] slot. Subsequent path_init,
          * proc_dispatch_init etc. write to root_proc(ROOTTASK_PID)->{root,cwd,
-         * events,wap,debug_waiting}, so the slot must exist before any of those
-         * run. roottask is pid 1; it has no parent (parent_pid = 0).
+         * events,wap}, so the slot must exist before any of those run. roottask
+         * is pid 1; it has no parent (parent_pid = 0).
          */
         root_process_init(ROOTTASK_PID, 0);
         root_process_boot_session(ROOTTASK_PID);

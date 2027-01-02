@@ -95,6 +95,7 @@ void namedsem_init(void);
 /* procfs.h */
 void procfs_init(void);
 void procfs_target_gone(pid_t pid);
+void procfs_client_gone(pid_t pid);
 
 /* devtext.c */
 void devtext_init(void);

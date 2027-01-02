@@ -526,6 +526,17 @@ int test_jobctl_debug(unsigned arg, int arg2)
     return rc == 0 ? EOK : rc == -1 ? errno : EPROTO;
 }
 
+/* Poll a debug call while it answers EBUSY, for up to ms; see test.h. */
+int test_jobctl_debug_until(unsigned arg, int arg2, int ms)
+{
+    int err = EBUSY;
+
+    for (int i = 0; (err = test_jobctl_debug(arg, arg2)) == EBUSY && i < ms / 10;
+         i++)
+        sleep_ms(10);
+    return err;
+}
+
 int test_window_arm(unsigned where, unsigned ms)
 {
     return test_jobctl_debug(where, (int) ms) == EOK;

@@ -2775,6 +2775,7 @@ static const struct mode early_modes[] = {
     CHILD0("--debug-stale-child", debug_stale_child),
     CHILD0("--debug-lifetime-target", debug_lifetime_target_child),
     CHILDV("--debug-lifetime-owner", 4, 4, debug_lifetime_owner_child),
+    CHILDV("--debug-exec-waiter", 4, 6, debug_exec_waiter_child),
     {.name = "--debug-edge-target", ARGC(2, 3), .child1 = debug_edge_child},
     CHILD1("--debug-klc-gap", debug_klc_gap_child),
     CHILD2("--debug-thaw-stop", debug_thaw_stop_child),

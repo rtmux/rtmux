@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/procfs.h>
+#include <sys/procmsg.h>
 #include <sys/debug.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
@@ -1852,6 +1853,262 @@ out:
     check(ok, name, detail);
 }
 
+/* A debugger's waits name its threads by rcvid, a thread number and a
+ * connection slot, which a thread of the same number shares. The fixture parks
+ * a thread in DEVCTL_PROC_WAITSTOP on target A, then execs keeping the
+ * descriptor. Its new image attaches target B, whose descriptor shares the
+ * connection to roottask, and parks a thread of the old waiter's number in a
+ * wait for B. A's death, which answers the waits for A, must not answer it.
+ */
+struct exec_waiter_report {
+    int tid_same; /* the new waiter has the old one's number */
+    int held;     /* the wait for B still blocked once A was gone */
+    pid_t late;   /* what it returned once B was gone too */
+};
+
+static int exec_waiter_fd = -1;
+static _Atomic pid_t exec_waiter_got;
+
+/* DEVCTL_PROC_WAITSTOP on fd: the pid that stopped, or -errno. */
+static pid_t waitstop_pid(int fd)
+{
+    procfs_status st = {0};
+    int err = devctl(fd, DEVCTL_PROC_WAITSTOP, &st, sizeof st, NULL);
+
+    return err == EOK ? st.pid : -err;
+}
+
+static void *exec_waiter_wait(void *raw)
+{
+    (void) raw;
+    exec_waiter_got = waitstop_pid(exec_waiter_fd);
+    return NULL;
+}
+
+static bool waiter_parked(pthread_t t, int coid)
+{
+    int fd = test_proc_open(getpid());
+    bool seen;
+
+    if (fd < 0)
+        return false;
+    seen = test_tid_wait_coid(fd, (int) t, STATE_REPLY, coid, 5000);
+    (void) close(fd);
+    return seen;
+}
+
+static pid_t waiter_result(_Atomic pid_t *got, int ms)
+{
+    for (int i = 0; i < ms / 10 && *got == 0; i++)
+        sleep_ms(10);
+    return *got;
+}
+
+/* --debug-exec-waiter A B: the old image; with the descriptor and the waiter's
+ * number after them, the new one, which reports 'R' once its wait for B is
+ * parked, looks at it again after a byte on stdin says A is gone, and reports
+ * its exec_waiter_report after a second says B is.
+ */
+int debug_exec_waiter_child(int argc, char *argv[])
+{
+    struct exec_waiter_report r = {0};
+    pthread_t t;
+    char byte = 'R';
+    int fd_b;
+
+    if (argc == 4) {
+        char fd_arg[16], tid_arg[24];
+
+        if ((exec_waiter_fd = attach((pid_t) atoi(argv[2]))) < 0)
+            return 3;
+        if (pthread_create(&t, NULL, exec_waiter_wait, NULL) != 0 ||
+            !waiter_parked(t, exec_waiter_fd))
+            return 4;
+
+        /* Blocked from the send on; parked once roottask's handler is done,
+         * which is well within this.
+         */
+        sleep_ms(200);
+        snprintf(fd_arg, sizeof fd_arg, "%d", exec_waiter_fd);
+        snprintf(tid_arg, sizeof tid_arg, "%ld", (long) t);
+        char *nargv[] = {"syscall_testing", argv[1], argv[2], argv[3],
+                         fd_arg,            tid_arg, NULL};
+
+        (void) execv("/bin/syscall_testing", nargv);
+        return 5;
+    }
+    if (argc != 6)
+        return 6;
+    if ((fd_b = attach((pid_t) atoi(argv[3]))) < 0)
+        return 7;
+    exec_waiter_fd = fd_b;
+    if (pthread_create(&t, NULL, exec_waiter_wait, NULL) != 0 ||
+        !waiter_parked(t, fd_b))
+        return 8;
+    r.tid_same = (long) t == atol(argv[5]);
+    if (write(STDOUT_FILENO, &byte, 1) != 1 ||
+        read(STDIN_FILENO, &byte, 1) != 1)
+        return 9;
+
+    /* Answered, the thread is no longer blocked on the connection, whether or
+     * not it has run since.
+     */
+    r.held = exec_waiter_got == 0 && waiter_parked(t, fd_b);
+    if (write(STDOUT_FILENO, &byte, 1) != 1 ||
+        read(STDIN_FILENO, &byte, 1) != 1)
+        return 10;
+    r.late = waiter_result(&exec_waiter_got, 5000);
+    return write(STDOUT_FILENO, &r, sizeof r) == sizeof r ? 0 : 11;
+}
+
+static void exec_waiter_case(void)
+{
+    const char *name = "a debugger's waits do not answer its new image";
+    struct child a = {.pid = -1, .in = -1, .out = -1};
+    struct child b = {.pid = -1, .in = -1, .out = -1};
+    struct child d = {.pid = -1, .in = -1, .out = -1};
+    struct exec_waiter_report r = {0};
+    char pa[16], pb[16], detail[160] = "fixture failed", byte = 0;
+    char *argv[] = {"syscall_testing", "--debug-exec-waiter", pa, pb, NULL};
+    bool ok = false;
+
+    if (!spawn_target(&a) || !spawn_target(&b))
+        goto out;
+    snprintf(pa, sizeof pa, "%d", (int) a.pid);
+    snprintf(pb, sizeof pb, "%d", (int) b.pid);
+    if (!spawn_child(&d, argv) || !test_read_full(d.out, &byte, 1, 20000) ||
+        byte != 'R') {
+        snprintf(detail, sizeof detail, "new image not ready (status %#x)",
+                 (unsigned) reap_child(&d, 5000));
+        goto out;
+    }
+
+    /* A is gone: roottask has answered the waits for it once it is reaped.
+     * Then B: the new wait ends with ESRCH.
+     */
+    child_close(&a);
+    if (a.pid > 0) {
+        snprintf(detail, sizeof detail, "A was not reaped");
+        goto out;
+    }
+    if (write(d.in, "x", 1) != 1 || !test_read_full(d.out, &byte, 1, 10000))
+        goto out;
+    child_close(&b);
+    if (write(d.in, "x", 1) != 1 ||
+        !test_read_full(d.out, &r, sizeof r, 10000)) {
+        snprintf(detail, sizeof detail, "no report");
+        goto out;
+    }
+    ok = r.tid_same && r.held && r.late == -ESRCH;
+    snprintf(detail, sizeof detail,
+             "same tid %d, wait for B held %d once A was gone, returned %d "
+             "once B was",
+             r.tid_same, r.held, (int) r.late);
+out:
+    child_close(&d);
+    child_close(&b);
+    child_close(&a);
+    check(ok, name, detail);
+}
+
+/* An unblock that reaches roottask before the wait it is for is parked finds
+ * nothing to fail. The wait is held before roottask takes the target's lock
+ * (PGRP_DEBUG_WAITSTOP_GATE) until the unblock its reply timeout asks for has
+ * been handled (stage 2); once let go, it must fail rather than stay parked
+ * under the thread's rcvid, where the target's death would answer the thread's
+ * next wait, one for another target on the same connection.
+ */
+static int race_fd[2] = {-1, -1};
+static _Atomic int race_first = -2;
+static _Atomic pid_t race_second;
+
+static void *race_waiter(void *raw)
+{
+    procfs_status st = {0};
+    uint64_t ns = 500000000ULL;
+
+    (void) raw;
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns,
+                           NULL);
+    race_first = devctl(race_fd[0], DEVCTL_PROC_WAITSTOP, &st, sizeof st, NULL);
+    race_second = waitstop_pid(race_fd[1]);
+    return NULL;
+}
+
+static void waitstop_unblock_race_case(void)
+{
+    const char *name = "an unblock before its wait is parked leaves no wait";
+    struct child a = {.pid = -1, .in = -1, .out = -1};
+    struct child b = {.pid = -1, .in = -1, .out = -1};
+    char detail[160] = "fixture failed";
+    pthread_t t;
+    bool ok = false, started = false, early, stale, held;
+    pid_t got;
+
+    race_first = -2;
+    race_second = 0;
+    if (!spawn_target(&a) || !spawn_target(&b) ||
+        (race_fd[0] = attach(a.pid)) < 0 || (race_fd[1] = attach(b.pid)) < 0 ||
+        test_jobctl_debug(PGRP_DEBUG_WAITSTOP_GATE, getpid()) != EOK)
+        goto out;
+    if (pthread_create(&t, NULL, race_waiter, NULL) != 0)
+        goto out;
+    started = true;
+    if (test_jobctl_debug_until(PGRP_DEBUG_WAITSTOP_STAGE, 1, 5000) != EOK) {
+        snprintf(detail, sizeof detail, "the wait was not held");
+        goto out;
+    }
+    if (test_jobctl_debug_until(PGRP_DEBUG_WAITSTOP_STAGE, 2, 3000) != EOK) {
+        snprintf(detail, sizeof detail, "no unblock while the wait was held");
+        goto out;
+    }
+
+    /* An unblock that fails the held wait at once has answered within this;
+     * answered, the thread is no longer blocked on A's descriptor.
+     */
+    sleep_ms(200);
+    early = race_first != -2 || !waiter_parked(t, race_fd[0]);
+    (void) test_jobctl_debug(PGRP_DEBUG_WAITSTOP_GATE, -1);
+    for (int i = 0; i < 500 && race_first == -2; i++)
+        sleep_ms(10);
+    if (race_first != EINTR && race_first != ETIMEDOUT) {
+        snprintf(detail, sizeof detail, "the held wait returned %d",
+                 (int) race_first);
+        goto out;
+    }
+    if (!waiter_parked(t, race_fd[1])) {
+        snprintf(detail, sizeof detail, "the second wait did not park");
+        goto out;
+    }
+    child_close(&a);
+    if (a.pid > 0) {
+        snprintf(detail, sizeof detail, "A was not reaped");
+        goto out;
+    }
+    stale = race_second != 0 || !waiter_parked(t, race_fd[1]);
+    child_close(&b);
+    got = waiter_result(&race_second, 5000);
+    held = test_jobctl_debug(PGRP_DEBUG_WAITSTOP_STAGE, 0) == EOK;
+    ok = !early && !stale && got == -ESRCH && held;
+    snprintf(detail, sizeof detail,
+             "failed before the wait went on %d; wait for B answered %d once A "
+             "was gone, returned %d once B was; gate held %d",
+             early, stale, (int) got, held);
+out:
+    (void) test_jobctl_debug(PGRP_DEBUG_WAITSTOP_GATE, 0);
+    for (int i = 0; i < 2; i++) {
+        if (race_fd[i] >= 0)
+            (void) close(race_fd[i]);
+        race_fd[i] = -1;
+    }
+    /* A wait still parked ends with ESRCH as its target goes. */
+    child_close(&b);
+    child_close(&a);
+    if (started)
+        (void) pthread_join(t, NULL);
+    check(ok, name, detail);
+}
+
 /* --debug-edges, a debug-inject stage. */
 int debug_edges(void)
 {
@@ -1863,6 +2120,7 @@ int debug_edges(void)
     klc_gap_case();
     detach_repin_saturated_case();
     thaw_stop_case();
+    waitstop_unblock_race_case();
     if (old_sigpipe != SIG_ERR)
         (void) signal(SIGPIPE, old_sigpipe);
     return 0;
@@ -1887,6 +2145,7 @@ void test_debug_lifetime(void)
     thaw_after_run_case();
     detach_step_over_case();
     thaw_held_thread_case();
+    exec_waiter_case();
     if (old_sigpipe != SIG_ERR)
         (void) signal(SIGPIPE, old_sigpipe);
 }

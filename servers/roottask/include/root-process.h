@@ -19,13 +19,11 @@
 
 /* Forward decls. node_t and vector_t are defined in kernel/include/objects.h
  * (roottask pulls that header in for the kernel-half process_t shape). struct
- * procfs_waiting / struct wait_entry are roottask-internal; declared in
- * path/procfs.h and proc/private.h respectively.
+ * wait_entry is roottask-internal, declared in proc/private.h.
  */
 struct node_entry;   /* node_t */
 struct vector_entry; /* vector_t */
 struct wait_entry;
-struct procfs_waiting;
 struct proc_mux_lock;       /* servers/roottask/sys/support.c — opaque */
 struct conf_entry;          /* servers/roottask/sys/sysconf.c */
 struct hwres_process_state; /* servers/roottask/sys/hwres-*.c */
@@ -120,12 +118,11 @@ typedef struct root_process_entry {
     unsigned fail_undo_split;
     unsigned msync_discard; /* PGRP_DEBUG_MSYNC_DISCARD */
 #endif
-    struct node_entry *root;              /* roottask namespace root dir */
-    struct node_entry *cwd;               /* roottask namespace current dir */
-    struct vector_entry *events;          /* proc_event vector */
-    struct wait_entry *wap;               /* proc_wait list head */
-    struct procfs_waiting *debug_waiting; /* procfs debug-waiter list */
-    struct conf_entry *conf_table;        /* sysconf/confstr table head */
+    struct node_entry *root;       /* roottask namespace root dir */
+    struct node_entry *cwd;        /* roottask namespace current dir */
+    struct vector_entry *events;   /* proc_event vector */
+    struct wait_entry *wap;        /* proc_wait list head */
+    struct conf_entry *conf_table; /* sysconf/confstr table head */
     struct hwres_process_state *hwres_state; /* hwres per-process state */
     uint32_t umask; /* file-creation mask — roottask-only */
     /* DMA/MMIO containment: once a process self-restricts (via

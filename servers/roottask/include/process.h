@@ -90,7 +90,10 @@ void proc_event_trigger(unsigned flags);
 /* umask.c */
 int proc_umask(ioserv_context_t *ctp, proc_umask_t *msg);
 
-/* wait.c */
+/* wait.c Whether the request rcvid names is still the one this thread received
+ * under it (msg_info into info, which may be NULL).
+ */
+bool proc_request_current(int rcvid, struct _msg_info *info);
 struct wait_entry;
 int proc_wait_check(pid_t prp_pid,
                     pid_t parent_pid,
@@ -158,11 +161,13 @@ extern struct proc_gate proc_exit_mark_gate; /* PGRP_DEBUG_EXIT_MARK_* */
 int proc_gate_arm(struct proc_gate *g, int arg);
 int proc_gate_stage(struct proc_gate *g, int stage);
 void proc_gate_hold(struct proc_gate *g, pid_t pid, int n);
+void proc_gate_mark(struct proc_gate *g, pid_t pid, int n);
 bool proc_gate_first(struct proc_gate *g, pid_t pid);
 int proc_wait_take_arm(int arg);                /* PGRP_DEBUG_WAIT_TAKE_GATE */
 int proc_wait_take_stage(int stage);            /* PGRP_DEBUG_WAIT_TAKE_STAGE */
 extern struct proc_gate proc_wait_entry_gate;   /* PGRP_DEBUG_WAIT_ENTRY_* */
 extern struct proc_gate proc_rlimit_entry_gate; /* PGRP_DEBUG_RLIMIT_ENTRY_* */
+extern struct proc_gate procfs_waitstop_gate;   /* PGRP_DEBUG_WAITSTOP_* */
 void proc_wait_take_count(pid_t pid, bool notice);
 #define wait_take_count(pid, notice) proc_wait_take_count(pid, notice)
 void proc_exit_reap_meet(pid_t pid);
