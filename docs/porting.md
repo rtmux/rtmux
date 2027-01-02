@@ -75,7 +75,9 @@ exceptions are the functions `docs/abi/libc.exports` lists as `WEAK`, mostly the
 system call wrappers and the allocator, whose replacement serves libc's calls
 too. This holds for a `libc.so` linked by lld, the default. GNU ld lacks the
 option that binds those calls, so there every replacement serves libc too
-(`docs/building.md`).
+(`docs/building.md`). `<dlfcn.h>` has no `RTLD_NEXT`, so a replacement that
+forwards to libc looks the function up with `dlsym` on
+`dlopen("libc.so", RTLD_LAZY)`, as `tests/userland/readdir-inject.c` does.
 
 A program that brings its own allocator must define all of `malloc`, `calloc`,
 `realloc`, `free` and `posix_memalign`. libc then allocates from it as well, so
