@@ -1,0 +1,19 @@
+RISCV SERIAL-RX-MP-NOFENCE
+(*
+ * Control for serial-rx-mp.litmus: the same handoff with plain accesses, as
+ * the ring had before its indices were released and acquired.  Under RVWMO
+ * the stale-byte outcome (the consumer sees the new rx_head but reads the
+ * slot's old byte) is then allowed, so the two fences carry the ordering.
+ *)
+{
+0:x1=slot; 0:x2=head;
+1:x1=head; 1:x2=slot;
+slot=0; head=0;
+}
+
+P0            | P1            ;
+li x5,1       | lw x7,0(x1)   ;
+sw x5,0(x1)   | lw x8,0(x2)   ;
+sw x5,0(x2)   |               ;
+
+exists (1:x7=1 /\ 1:x8=0)

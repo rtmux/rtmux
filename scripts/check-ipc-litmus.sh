@@ -83,4 +83,19 @@ herd_expect tests/litmus/conn-teardown-sb-nofence.litmus \
     '^Observation CONN-TEARDOWN-SB-NOFENCE (Sometimes|Always) [1-9]' \
     "connection teardown control did not show the outcome reachable"
 
+# Serial RX ring (userland/dev-serial-common/rx-ring.h): no stale byte and no
+# slot overwritten before it is read; each control drops the two fences.
+herd_expect tests/litmus/serial-rx-mp.litmus \
+    '^Observation SERIAL-RX-MP Never 0([[:space:]]|$)' \
+    "serial RX ring ordering allows a stale byte"
+herd_expect tests/litmus/serial-rx-mp-nofence.litmus \
+    '^Observation SERIAL-RX-MP-NOFENCE (Sometimes|Always) [1-9]' \
+    "serial RX stale-byte control did not show the outcome reachable"
+herd_expect tests/litmus/serial-rx-reuse.litmus \
+    '^Observation SERIAL-RX-REUSE Never 0([[:space:]]|$)' \
+    "serial RX ring ordering allows a slot overwritten before it is read"
+herd_expect tests/litmus/serial-rx-reuse-nofence.litmus \
+    '^Observation SERIAL-RX-REUSE-NOFENCE (Sometimes|Always) [1-9]' \
+    "serial RX slot-reuse control did not show the outcome reachable"
+
 echo "ipc-litmus: ok"

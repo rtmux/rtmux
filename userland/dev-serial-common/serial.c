@@ -36,39 +36,20 @@
 #include <devctl/common.h>
 #include <devctl/tty.h>
 #include <sys/ioserv-devctl.h>
+#include "rx-ring.h"
 #include "serial.h"
 
 /* Notification code used by the IST to notify the dispatch thread. */
 #define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
 
-#define RTMUX_SERIAL_RXBUF_SIZE 256
-
 /* The raw RX ring: the IST writes bytes with rxbuf_put(); the dispatch thread
- * consumes them through rxbuf_get() before the line discipline cooks them.
+ * consumes them through rx_ring_get() before the line discipline cooks them.
  */
-static uint8_t rxbuf[RTMUX_SERIAL_RXBUF_SIZE];
-static volatile unsigned rx_head;
-static volatile unsigned rx_tail;
-
-static int rxbuf_get(void)
-{
-    uint8_t c;
-
-    if (rx_head == rx_tail)
-        return -1;
-    c = rxbuf[rx_tail % RTMUX_SERIAL_RXBUF_SIZE];
-    rx_tail++;
-    return c;
-}
+static struct rx_ring ser_rx;
 
 void rxbuf_put(uint8_t c)
 {
-    unsigned next = rx_head + 1;
-
-    if ((next - rx_tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
-        rxbuf[rx_head % RTMUX_SERIAL_RXBUF_SIZE] = c;
-        rx_head = next;
-    }
+    (void) rx_ring_put(&ser_rx, c);
 }
 
 static const char *serial_name; /* the driver's, for its messages */
@@ -257,7 +238,7 @@ static void ser_pump(void)
 {
     int c;
     while (ser_input.head - ser_input.tail <= TTY_QUEUE - TTY_LINE &&
-           (c = rxbuf_get()) >= 0) {
+           (c = rx_ring_get(&ser_rx)) >= 0) {
         struct tty_echo echo;
         if (ser_signal_char(c))
             continue;
@@ -491,7 +472,7 @@ static int ser_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
  */
 static void serial_flush_input(void)
 {
-    while (rxbuf_get() >= 0)
+    while (rx_ring_get(&ser_rx) >= 0)
         ;
     ser_input.editing = 0;
     ser_input.tail = ser_input.head;

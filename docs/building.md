@@ -319,9 +319,12 @@ built LKL archives are cached.
 
 | Workflow | Covers |
 |----------|--------|
-| `build-rtmux.yml` | `static` host gates (run with `make -j`, including the advertised option surface of every POSIX profile); `formal` (CBMC, Spin, Z3); `litmus` (herd7); `host` tests; `runtime` QEMU gates, one leg each; a build and QEMU boot probe per POSIX profile |
+| `build-rtmux.yml` | `static` host gates (run with `make -j`, including the advertised option surface of every POSIX profile); `formal` (CBMC, Spin, Z3); `litmus` (herd7); `host` tests (ThreadSanitizer required, see below); `runtime` QEMU gates, one leg each; a build and QEMU boot probe per POSIX profile |
 | `build-lkl.yml` | RV64 `lkl-fsd`/`lkl-netd` archives built from `lkl/linux`; also reused by `lkl-qemu.yml` |
 | `lkl-qemu.yml` | RTMux+LKL on QEMU, one leg per gate: containment and libc floor, smoke modes, differential oracles, traced latency windows, LKL profile boot |
+
+The `host` job sets `RTMUX_REQUIRE_TSAN=1`, so the ThreadSanitizer checks that
+`make host-tests` skips on a host without TSan fail there instead of skipping.
 
 `make check-ci-coverage` fails when a test target in the Makefile is run by no
 push or pull-request workflow and has no reasoned waiver in `scripts/check-ci-coverage.py`.

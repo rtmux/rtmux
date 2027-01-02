@@ -237,6 +237,17 @@ serial-reply-test_DEPS = $(SERIAL_DIR)/serial.c ../../internal/include/sys/ioser
 serial-reply-test_FLAGS = -I$(SERIAL_DIR) -I../../include -I../../internal/include \
                           $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 
+# The serial service's raw RX ring. The TSan build is a skip script where the
+# host compiler has no ThreadSanitizer; its run also needs the control built
+# over a copy of the header with every acquire and release made relaxed to get
+# a race report (run-serial-rx-ring-tsan.sh).
+HOST_TESTS += serial-rx-ring-test serial-rx-ring-tsan-test
+serial-rx-ring-test_DEPS = $(SERIAL_DIR)/rx-ring.h
+serial-rx-ring-test_FLAGS = -I$(SERIAL_DIR) $(HOST_CFLAGS) -pthread
+serial-rx-ring-tsan-test_RUN = sh $(TEST_DIR)/run-serial-rx-ring-tsan.sh \
+                               $(BUILD_BASE)/serial-rx-ring-tsan-test \
+                               $(BUILD_BASE)/serial-rx-ring-relaxed-test
+
 # libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
 # value needs many continuation requests.
 HOST_TESTS += confstr-test
@@ -463,7 +474,8 @@ libc-algorithms-test_RUN = out=$$($(BUILD_BASE)/libc-algorithms-test) || \
 
 # Built for host-tests only: sh-host is the test-sh-host.py subject, and the
 # ASan builds become a skip script without sanitizer support.
-HOST_TEST_ONLY = sh-host strftime-asan-test tz-asan-test
+HOST_TEST_ONLY = sh-host strftime-asan-test tz-asan-test serial-rx-ring-tsan-test \
+                 serial-rx-ring-relaxed-test
 PROGS = $(addprefix $(BUILD_BASE)/,$(HOST_TOOLS) $(filter-out $(HOST_TEST_ONLY),$(HOST_TESTS)))
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
@@ -521,6 +533,58 @@ $(BUILD_BASE)/strftime-asan-test: $(STRFTIME_DEPS)
 	    printf '#!/bin/sh\necho "strftime-test: SKIP ASan (unsupported)"\n' > $@; \
 	    chmod +x $@; \
 	fi
+
+TSAN_FLAGS = -g -O1 -fsanitize=thread -pthread
+RX_RING_RELAXED = $(BUILD_BASE)/rx-ring-relaxed
+# The compiler command of the TSan builds and their probe. The stamp records it
+# with the compiler it resolves to and that compiler's version, and changes only
+# when one of them does, so a switch of compiler or flags rebuilds both builds,
+# skip scripts included, and nothing else.
+RX_RING_TSAN_CC = $(HOST_CC) $(HOST_CFLAGS) $(TSAN_FLAGS)
+RX_RING_TSAN_STAMP = $(BUILD_BASE)/rx-ring-tsan.cc
+$(RX_RING_TSAN_STAMP): rx-ring-tsan-cc
+	@mkdir -p $(@D)
+	$(Q){ printf '%s\n' '$(subst ','\'',$(RX_RING_TSAN_CC))'; \
+	  cc=$$(command -v $(firstword $(HOST_CC))) && readlink -f "$$cc"; \
+	  $(HOST_CC) --version 2>&1 | head -1; } > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+.PHONY: rx-ring-tsan-cc
+# $(1): include directory holding the rx-ring.h to build against, searched
+# first. The probe uses the build's own flags, so the ABI it accepts is the one
+# built. The
+# skip script removes itself when run, so the next build probes again.
+define build-rx-ring-tsan
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)if echo 'int main(void){return 0;}' | \
+	    $(RX_RING_TSAN_CC) -x c - -o $@.probe 2>/dev/null; then ok=1; else ok=0; fi; \
+	rm -f $@.probe; \
+	if [ $$ok = 1 ]; then \
+	    $(HOST_CC) -I$(1) $(HOST_CFLAGS) $(TSAN_FLAGS) -o $@ $(TEST_DIR)/test-serial-rx-ring.c; \
+	else \
+	    printf '#!/bin/sh\necho "$(notdir $@): ThreadSanitizer unsupported"\nrm -f "$$0"\nexit 77\n' > $@; \
+	    chmod +x $@; \
+	fi
+endef
+# Its run also needs the control, so building it builds the control.
+$(BUILD_BASE)/serial-rx-ring-tsan-test: $(TEST_DIR)/test-serial-rx-ring.c $(SERIAL_DIR)/rx-ring.h \
+                                        $(RX_RING_TSAN_STAMP) \
+                                        | $(BUILD_BASE)/serial-rx-ring-relaxed-test
+	$(call build-rx-ring-tsan,$(SERIAL_DIR))
+
+# The control: no ordering left on either index, so the slot accesses race.
+$(RX_RING_RELAXED)/rx-ring.h: $(SERIAL_DIR)/rx-ring.h
+	@mkdir -p $(@D)
+	$(Q)sed -e 's/__ATOMIC_ACQUIRE/__ATOMIC_RELAXED/g' \
+	    -e 's/__ATOMIC_RELEASE/__ATOMIC_RELAXED/g' $< > $@.tmp
+	$(Q)if ! grep -q __ATOMIC_RELAXED $@.tmp || \
+	    grep -qE '__ATOMIC_(ACQUIRE|RELEASE|ACQ_REL|SEQ_CST|CONSUME)' $@.tmp; then \
+	    echo "$@: the header's orderings could not all be made relaxed" >&2; \
+	    rm -f $@.tmp; exit 1; fi
+	$(Q)mv $@.tmp $@
+$(BUILD_BASE)/serial-rx-ring-relaxed-test: $(TEST_DIR)/test-serial-rx-ring.c $(RX_RING_RELAXED)/rx-ring.h \
+                                           $(RX_RING_TSAN_STAMP)
+	$(call build-rx-ring-tsan,$(RX_RING_RELAXED))
 
 TZ_DIR_SRC = ../../lib/libc/posix
 TZ_RENAME = -Dgmtime_r=rtmux_gmtime_r -Dgmtime=rtmux_gmtime \
@@ -593,6 +657,7 @@ endef
 # Every table test in order, then the checks that are scripts.
 host-tests: $(addprefix $(BUILD_BASE)/,$(HOST_TESTS)) $(TZ_ZONES)/.stamp
 	$(foreach t,$(HOST_TESTS),$(Q)$(or $($(t)_RUN),$(BUILD_BASE)/$(t))$(newline))
+	$(Q)HOST_CC="$(HOST_CC)" sh $(TEST_DIR)/check-serial-rx-ring-size.sh
 	$(Q)HOST_CC="$(HOST_CC)" PYTHON="$(PYTHON)" $(TEST_DIR)/check-fdmem-setname.sh
 	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-fdmem-segments.py
 	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-leak-settle.py
@@ -776,6 +841,7 @@ host-fuzz:
 clean:
 	$(Q)rm -f $(PROGS) $(addprefix $(BUILD_BASE)/,$(HOST_TEST_ONLY) malloc-nostats-bench)
 	$(Q)rm -rf $(TZ_ZONES)
+	$(Q)rm -rf $(RX_RING_RELAXED) $(RX_RING_TSAN_STAMP)
 	$(Q)rm -rf $(FUZZ_OUT)
 
 .PHONY: all clean host-tests cap-table-test host-sanitize host-fuzz

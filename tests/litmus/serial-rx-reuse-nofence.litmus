@@ -1,0 +1,20 @@
+RISCV SERIAL-RX-REUSE-NOFENCE
+(*
+ * Control for serial-rx-reuse.litmus: the same slot reuse with plain
+ * accesses.  RVWMO lets each hart perform its store before its earlier load
+ * to another address, so the overwritten-slot outcome (the producer sees the
+ * slot freed and the consumer reads the producer's new byte) is then
+ * allowed, and the two fences carry the ordering.
+ *)
+{
+0:x1=slot; 0:x2=tail;
+1:x1=tail; 1:x2=slot;
+slot=1; tail=0;
+}
+
+P0            | P1            ;
+lw x7,0(x1)   | lw x8,0(x1)   ;
+li x5,1       | li x6,2       ;
+sw x5,0(x2)   | sw x6,0(x2)   ;
+
+exists (0:x7=2 /\ 1:x8=1)
