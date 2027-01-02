@@ -5711,6 +5711,158 @@ static void test_posix_lstat(void)
     (void) unlink(link_path);
 }
 
+/* The target of the boot archive's link /lib/ld.so.1, which both cpiofs link
+ * cases read.
+ */
+static const char cpio_ldso_target[] = "ld-rtmux.so";
+
+/* Check that readlink of path gives exactly cpio_ldso_target. */
+static void cpio_readlink_is_ldso(const char *path, const char *name)
+{
+    const size_t tlen = sizeof cpio_ldso_target - 1;
+    char buf[64], detail[160];
+    ssize_t n;
+
+    memset(buf, 'x', sizeof buf);
+    errno = 0;
+    n = readlink(path, buf, sizeof buf);
+    snprintf(detail, sizeof detail, "readlink %s gave %zd (%s), expected %zu",
+             path, n, n < 0 ? strerror(errno) : "bytes", tlen);
+    check(n == (ssize_t) tlen && !memcmp(buf, cpio_ldso_target, tlen), name,
+          detail);
+}
+
+/* The errno an open of path fails with, 0 if it opened. */
+static int cpio_links_open_errno(const char *path, int flags)
+{
+    int fd;
+
+    errno = 0;
+    fd = open(path, flags, 0644);
+    if (fd == -1)
+        return errno;
+    (void) close(fd);
+    return 0;
+}
+
+/* Check that open of path with flags fails with want, 0 for success. */
+static void cpio_links_open_is(const char *path,
+                               int flags,
+                               int want,
+                               const char *name)
+{
+    int err = cpio_links_open_errno(path, flags);
+    char detail[160];
+
+    snprintf(detail, sizeof detail, "open %s gave %s", path,
+             err ? strerror(err) : "success");
+    check(err == want, name, detail);
+}
+
+/* The boot archive's own link, /lib/ld.so.1 -> ld-rtmux.so, seen by the calls
+ * that do not follow a final link: readlink gives exactly the stored bytes, and
+ * lstat the link entry, with its own inode, while stat reaches the target.
+ */
+static void test_cpiofs_final_symlinks(void)
+{
+    static const char link_path[] = "/lib/ld.so.1";
+    static const char target_path[] = "/lib/ld-rtmux.so";
+    const off_t tlen = (off_t) (sizeof cpio_ldso_target - 1);
+    struct stat ls, s, ts;
+    char buf[64], detail[160];
+    ssize_t n;
+    int ok, err;
+
+    if (stat(target_path, &ts) != 0) {
+        test_fail("cpiofs final symlinks fixture", strerror(errno));
+        return;
+    }
+
+    cpio_readlink_is_ldso(link_path,
+                          "cpiofs final symlinks: readlink gives the target");
+
+    errno = 0;
+    ok = lstat(link_path, &ls) == 0;
+    snprintf(detail, sizeof detail,
+             "lstat %s: %s, mode 0%o size %lld ino %llu (target ino %llu)",
+             link_path, ok ? "ok" : strerror(errno),
+             ok ? (unsigned) ls.st_mode : 0u,
+             ok ? (long long) ls.st_size : -1LL,
+             ok ? (unsigned long long) ls.st_ino : 0ULL,
+             (unsigned long long) ts.st_ino);
+    check(ok && ls.st_mode == (S_IFLNK | 0777),
+          "cpiofs final symlinks: lstat mode is the link's", detail);
+    check(ok && ls.st_size == tlen,
+          "cpiofs final symlinks: lstat size is the target length", detail);
+    check(ok && ls.st_ino != ts.st_ino,
+          "cpiofs final symlinks: lstat inode is the link's", detail);
+
+    errno = 0;
+    n = readlink(target_path, buf, sizeof buf);
+    err = errno;
+    snprintf(detail, sizeof detail, "readlink %s gave %zd (%s)", target_path, n,
+             strerror(err));
+    check(n == -1 && err == EINVAL,
+          "cpiofs final symlinks: readlink of a file is EINVAL", detail);
+
+    errno = 0;
+    ok = stat(link_path, &s) == 0;
+    snprintf(detail, sizeof detail, "stat %s: %s, ino %llu dev %llu", link_path,
+             ok ? "ok" : strerror(errno),
+             ok ? (unsigned long long) s.st_ino : 0ULL,
+             ok ? (unsigned long long) s.st_dev : 0ULL);
+    check(ok && s.st_ino == ts.st_ino && s.st_dev == ts.st_dev,
+          "cpiofs final symlinks: stat reaches the target", detail);
+}
+
+/* The links under /test/cpio-links are followed by the client from the link
+ * replies cpiofs sends: a chain, targets outside the archive, a link to a
+ * directory as an intermediate component, and a loop.
+ */
+static void test_cpiofs_link_resolution(void)
+{
+#define CPIO_LINKS "/test/cpio-links/"
+    char buf[4], detail[160];
+    struct stat st;
+    int fd, err;
+
+    errno = 0;
+    fd = open(CPIO_LINKS "l2", O_RDONLY);
+    snprintf(detail, sizeof detail, "open l2: %s",
+             fd == -1 ? strerror(errno) : "ok");
+    check(fd != -1, "cpiofs link resolution: a chain of links opens", detail);
+    if (fd != -1) {
+        check(read(fd, buf, sizeof buf) == 4 && !memcmp(buf, "\177ELF", 4),
+              "cpiofs link resolution: the chain reaches the library",
+              "expected the ELF magic of /lib/ld-rtmux.so");
+        (void) close(fd);
+    }
+
+    cpio_links_open_is(CPIO_LINKS "abs", O_RDONLY, 0,
+                       "cpiofs link resolution: an absolute target opens");
+    cpio_links_open_is(CPIO_LINKS "dlink/ld-rtmux.so", O_RDONLY, 0,
+                       "cpiofs link resolution: a directory link opens");
+    cpio_readlink_is_ldso(
+        CPIO_LINKS "dlink/ld.so.1",
+        "cpiofs link resolution: readlink through a directory link");
+
+    errno = 0;
+    err = lstat(CPIO_LINKS "dlink/ld.so.1", &st) == 0 ? 0 : errno;
+    snprintf(detail, sizeof detail, "lstat: %s, mode 0%o",
+             err ? strerror(err) : "ok", err ? 0u : (unsigned) st.st_mode);
+    check(!err && S_ISLNK(st.st_mode),
+          "cpiofs link resolution: lstat through a directory link", detail);
+
+    cpio_links_open_is(CPIO_LINKS "l2/", O_RDONLY, ENOTDIR,
+                       "cpiofs link resolution: a trailing slash on a file link");
+    cpio_links_open_is(
+        CPIO_LINKS "dangle", O_CREAT | O_EXCL | O_WRONLY, EEXIST,
+        "cpiofs link resolution: O_CREAT|O_EXCL of a dangling link");
+    cpio_links_open_is(CPIO_LINKS "self", O_RDONLY, ELOOP,
+                       "cpiofs link resolution: a link loop is ELOOP");
+#undef CPIO_LINKS
+}
+
 /* rewinddir() resets a directory stream so the next readdir restarts from the
  * first entry.
  */
@@ -17234,6 +17386,8 @@ void test_vfs(void)
     test_posix_pipe_access_mode();
     test_pipe_list_churn();
     test_posix_lstat();
+    test_cpiofs_final_symlinks();
+    test_cpiofs_link_resolution();
     test_posix_rewinddir();
     test_posix_readdir_r();
     test_posix_readdir_bin_intact();

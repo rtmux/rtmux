@@ -144,6 +144,18 @@ to save through a link whose two readings differ. A target longer than
 directory is resolved within the volume too, so it can land in a directory that
 another mount covers, for `rename()` as for `open()`.
 
+cpiofs, the boot archive at `/`, does not follow its links itself. A lookup that
+reaches one, as the last component or on the way to it, gets a link reply, and
+the client looks the rewritten path up again from the namespace root: a relative
+target is taken from the link's directory, the rest of the path follows the
+target, and the target may be another link, a path into another mount or a climb
+with `..`. The client's lookup depth limit (`SYMLOOP_MAX`) ends a loop with
+`ELOOP`. Of a link as the last component, `readlink()` gives exactly the bytes
+the archive holds, `lstat()` reports the link itself (`S_IFLNK|0777`, the
+target's length as its size, an inode of its own), and `open()` with
+`O_CREAT|O_EXCL` is `EEXIST` even when the link dangles. A trailing slash asks
+for what the link leads to.
+
 `vi` holds its lines as strings, so it refuses to open a file with a NUL byte in
 it, which a save would otherwise cut at that byte.
 

@@ -14,6 +14,7 @@
 #include <align.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/path-registry.h>
 
@@ -40,6 +41,71 @@ static int path_append(const char *str, int len, char **pbuf, size_t *pmaxbuf)
     return len;
 }
 
+/* A link reply naming target, len bytes that need no terminating NUL. With
+ * path, the connect path, and tail, the unresolved rest of it after the link's
+ * component, it tells the client to look the path up again: a relative target
+ * takes the directory of the link from path, and the tail follows the target.
+ * Without path it gives the target alone, for a readlink. Every piece must stay
+ * valid until the reply is sent, after the handler returns; the terminating NUL
+ * is sent from here. path_len counts the NUL, and a reply past the client's
+ * buffer is ENAMETOOLONG.
+ */
+int reply_symlink_text(ioserv_context_t *ctp,
+                       unsigned eflag,
+                       struct _io_connect_link_reply *linkp,
+                       const char *target,
+                       size_t len,
+                       const char *path,
+                       const char *tail)
+{
+    static const char nul;
+    size_t prefix = 0;
+    size_t rest = 0;
+    size_t total;
+    iov_t *iov;
+
+    if (path) {
+        if ((len == 0 || target[0] != '/') &&
+            (prefix = (size_t) (tail - path))) {
+            while (--prefix && path[prefix - 1] != '/') {
+                /* nothing to do */
+            }
+        }
+        rest = strlen(tail);
+    }
+
+    /* The tail goes with the '/' before it and the NUL after it. */
+    total = prefix + len + (rest ? rest + 2 : 1);
+    if (total > UINT16_MAX || sizeof *linkp + total > ctp->info.dstmsglen)
+        return ENAMETOOLONG;
+
+    if (path) {
+        _IO_SET_CONNECT_RET(ctp, _IO_CONNECT_RET_LINK);
+    }
+    linkp->eflag = (uint8_t) eflag;
+    linkp->nentries = 0;
+    linkp->path_len = (uint16_t) total;
+
+    iov = ctp->iov;
+    SETIOV(iov, linkp, sizeof *linkp);
+    iov++;
+    if (prefix) {
+        SETIOV(iov, path, (unsigned) prefix);
+        iov++;
+    }
+    if (len) {
+        SETIOV(iov, target, (unsigned) len);
+        iov++;
+    }
+    if (rest)
+        SETIOV(iov, tail - 1, (unsigned) (rest + 2));
+    else
+        SETIOV(iov, &nul, 1u);
+    iov++;
+
+    return IOSERV_NPARTS(iov - ctp->iov);
+}
+
 int reply_symlink(ioserv_context_t *ctp,
                   unsigned eflag,
                   struct _io_connect_link_reply *linkp,
@@ -47,48 +113,8 @@ int reply_symlink(ioserv_context_t *ctp,
                   const char *path,
                   const char *tail)
 {
-    int len;
-    iov_t *iov;
-
-    if (path) {
-        _IO_SET_CONNECT_RET(ctp, _IO_CONNECT_RET_LINK);
-    }
-    linkp->eflag = (uint8_t) eflag;
-    linkp->nentries = 0;
-    linkp->path_len = (uint16_t) symlinkp->len;
-
-    iov = ctp->iov;
-    SETIOV(iov, linkp, sizeof *linkp);
-    iov++;
-
-    len = 0;
-    if (path) {
-        if (symlinkp->name[0] != '/' && (len = (int) (tail - path))) {
-            while (--len && path[len - 1] != '/') {
-                /* nothing to do */
-            }
-        }
-
-        if (len) {
-            linkp->path_len = (uint16_t) (linkp->path_len + len);
-            SETIOV(iov, path, (unsigned) len);
-            iov++;
-        }
-
-        len = (int) strlen(tail);
-    }
-
-    SETIOV(iov, symlinkp->name,
-           len ? (unsigned) (symlinkp->len - 1) : (unsigned) symlinkp->len);
-    iov++;
-
-    if (len) {
-        linkp->path_len = (uint16_t) (linkp->path_len + len + 1);
-        SETIOV(iov, tail - 1, (unsigned) (len + 2));
-        iov++;
-    }
-
-    return IOSERV_NPARTS(iov - ctp->iov);
+    return reply_symlink_text(ctp, eflag, linkp, symlinkp->name,
+                              (size_t) symlinkp->len - 1, path, tail);
 }
 
 static int path_close_ocb(ioserv_context_t *ctp, void *reserved, void *ocb)

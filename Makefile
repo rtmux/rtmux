@@ -211,6 +211,10 @@ initramfs: $(INITRAMFS_CPIO)
 #
 # The archive stays in RAM for good, so no ELF in it keeps debug data; the ones
 # under $(OUT) do, for gdb and addr2line.
+#
+# test/cpio-links holds the symbolic links the syscall tests resolve through
+# cpiofs: a chain, a climb out of the directory, targets outside the archive, a
+# link to a directory, a loop and a dangling link.
 $(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
 	$(msg) MKDIR $(INITRAMFS_DIR)/
 	$(Q)rm -rf $(INITRAMFS_DIR)
@@ -219,6 +223,10 @@ $(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(
 	$(Q)cp $(LIBC_SO) $(INITRAMFS_DIR)/lib/
 	$(Q)cp $(LDSO_SO) $(INITRAMFS_DIR)/lib/
 	$(Q)ln -sf ld-rtmux.so $(INITRAMFS_DIR)/lib/ld.so.1
+	$(Q)mkdir -p $(INITRAMFS_DIR)/test/cpio-links
+	$(Q)cd $(INITRAMFS_DIR)/test/cpio-links && ln -s l1 l2 \
+	    && ln -s ../../lib/ld-rtmux.so l1 && ln -s /dev/null abs \
+	    && ln -s /lib dlink && ln -s self self && ln -s missing dangle
 	$(Q)cp $(OUT)/servers/logger/logger $(INITRAMFS_DIR)/sbin/
 	$(Q)cp $(OUT)/servers/pci/pci-server $(INITRAMFS_DIR)/sbin/
 	$(Q)cp $(OUT)/servers/virtio-mmio/virtio-mmio $(INITRAMFS_DIR)/sbin/

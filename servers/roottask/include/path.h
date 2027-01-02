@@ -31,6 +31,13 @@ int reply_symlink(ioserv_context_t *ctp,
                   struct symlink_object *symlink,
                   const char *path,
                   const char *tail);
+int reply_symlink_text(ioserv_context_t *ctp,
+                       unsigned eflag,
+                       struct _io_connect_link_reply *link,
+                       const char *target,
+                       size_t len,
+                       const char *path,
+                       const char *tail);
 int path_link(ioserv_context_t *ctp,
               io_link_t *msg,
               void *handle,
