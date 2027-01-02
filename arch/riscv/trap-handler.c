@@ -27,6 +27,7 @@
 #include <private/inject.h> /* inject_spin_begin/end */
 #endif
 #include <sync-word.h>
+#include <kexit-work.h>
 
 static const char *scause_name(uint64_t cause)
 {
@@ -622,6 +623,26 @@ static inline void inkernel_intr_leave(unsigned cpu,
     (void) __atomic_fetch_sub(&inkernel, 1, __ATOMIC_RELEASE);
 }
 
+/* An ecall naming no kernel call fails with ENOSYS. Its return to U-mode looks,
+ * as any failing call's does, at what kernel_exit settles. Out of line, so it
+ * leaves the call path's code as it was.
+ */
+static void __attribute__((noinline, cold))
+kcall_bad_number(thread_t *act, uint64_t a7, bool from_smode)
+{
+    KPRINTF_RATELIMITED("ecall: invalid syscall %lx from sepc=%lx\n",
+                        (unsigned long) a7, (unsigned long) (act->reg.pc - 4));
+    SETKSTATUS(act, -ENOSYS); /* kcall_err()'s encoding */
+    lookup_rcvid_release();
+    if (!from_smode) {
+        interrupt_disable();
+        if (kexit_work_pending(act, get_cpunum(), 0, true))
+            kernel_exit();
+        inject_note_user_return(act);
+    }
+    in_kcall_dec();
+}
+
 /* C entry for every S-mode trap: interrupts, ecalls, and exceptions. */
 void strap_handler_c(CPU_REGISTERS *regs)
 {
@@ -933,12 +954,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
 
         /* After advancing the PC, so the ecall is not retried forever. */
         if (num >= __KSYS_BAD) {
-            KPRINTF_RATELIMITED("ecall: invalid syscall %lx from sepc=%lx\n",
-                                (unsigned long) a7,
-                                (unsigned long) (act->reg.pc - 4));
-            SETKSTATUS(act, -ENOSYS); /* kcall_err()'s encoding */
-            lookup_rcvid_release();
-            in_kcall_dec();
+            kcall_bad_number(act, a7, from_smode);
             return;
         }
 
@@ -991,7 +1007,8 @@ void strap_handler_c(CPU_REGISTERS *regs)
         /* A displaced caller already published its status and may now be
          * running on another hart. Check ownership before touching its frame.
          * A deferred yield still owns the frame until kernel_exit. */
-        bool displaced = get_active_thread(get_cpunum()) != act ||
+        unsigned cpu = get_cpunum();
+        bool displaced = get_active_thread(cpu) != act ||
                          act->state != STATE_RUNNING;
         if (!displaced)
             SETKSTATUS(act, -(long) ret);
@@ -1000,15 +1017,16 @@ void strap_handler_c(CPU_REGISTERS *regs)
 
         inject_note_sched_return(act, switch_pending);
 
-        /* A timer due on the boot hart (clock_catch_up) or a queued priority
-         * update (MsgCurrent) is settled by kernel_exit before U-mode resumes.
+        /* The body can unlock a spinlock, which turns interrupts on, so an
+         * interrupt taken in it (a kill's IPI, a preemption, a cancel) left
+         * only its marks. Resuming here would run the thread on until its next
+         * kernel entry: a faulted process's thread would run on after its
+         * refused join, and could exit with a status of its own.
          */
-
-        if (!from_smode &&
-            (clock_catch_up_due(get_cpunum()) ||
-             atomic_load_explicit(&prio_defer_pending[get_cpunum()],
-                                  memory_order_relaxed)))
-            switch_pending = true;
+        if (!switch_pending && !from_smode) {
+            interrupt_disable();
+            switch_pending = kexit_work_pending(act, cpu, 0, true);
+        }
         if (switch_pending) {
             kernel_exit();
         }
@@ -1024,6 +1042,8 @@ void strap_handler_c(CPU_REGISTERS *regs)
          */
         if (from_smode)
             regs->gpr[RISCV_REG_A0] = (uint64_t) (-(long) ret);
+        else
+            inject_note_user_return(act);
         in_kcall_dec();
         return;
     }

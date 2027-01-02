@@ -6257,11 +6257,11 @@ The rows below are the segments gated so far:
   and 1024 other timers armed far behind it. Disarming the earliest timer
   rebuilds the cached earliest deadline by a walk that stops at the first
   hardware timer of each of the wheel's sorted slots, so its count does not
-  grow with the armed count (816 with 1 other armed, 828 with 16, 128 and
-  1024); disarming a timer behind the others walks nothing and costs 739 at
+  grow with the armed count (826 with 1 other armed, 838 with 16, 128 and
+  1024); disarming a timer behind the others walks nothing and costs 749 at
   any load. The arm rows put a timer in the middle of the others, which the
-  sorted insert reaches by a walk from the slot's ends, so they grow (934,
-  970, 1222, 3184), and all four are gated. The wheel has four slots and
+  sorted insert reaches by a walk from the slot's ends, so they grow (944,
+  980, 1232, 3194), and all four are gated. The wheel has four slots and
   never grows, so the insert walk is linear in the armed count. The wheel
   picks a deadline's slot by its nanosecond bits from the clock period's bit
   length up (a slot of 1048576 ns here), so the rows fix their deadlines in a
@@ -6292,7 +6292,7 @@ The rows below are the segments gated so far:
   the middle of 1024 others that all share its slot (their deadlines a wheel
   period apart), the longest sorted insert at the most timers the gate arms:
   the search runs from both ends of the slot and meets in its middle, about
-  512 steps. It costs 10145, against 3184 for the same 1024 spread over the
+  512 steps. It costs 10155, against 3194 for the same 1024 spread over the
   four slots (`timer-arm-middle-1024`).
 - timer expiry rows: the three segments of the clock interrupt's `timer_expiry`,
   all with interrupts off, each gated on its own. The kernel reads `instret`
@@ -6400,6 +6400,25 @@ integer nanoseconds per tick, which is 1.6 percent off at 24 MHz and zero above
 `core/timebase.h`): two more instructions on each read of the clock, which the
 paths above make two or four times.
 
+Two looks were added at the return to user mode, so that a kill or a
+reschedule marked by an interrupt is not left behind. A kernel call that returns
+anything but success (a value or an error) used to resume in user mode after
+looking only at a due boot-hart timer and a queued priority update; it now
+looks, with interrupts off, at all the work `kernel_exit` settles first
+(`kexit_work_pending`: special-return flags, async marks, a pending preemption,
+a departure, the timer), 10 more instructions: the timer arm and disarm rows,
+whose calls return that way without passing `kernel_exit`, rose by 10. And
+`kernel_exit`'s common exit, whose exchange of the async marks found none, now
+loops on a special-return flag (a fault marks its siblings for the kill before
+it sends them the kill's IPIs) or a pending preemption above the thread (an
+inline wake by an interrupt that leaves no async mark): 7 instructions on every
+`kernel_exit`, 2 for the special-return look and 5 for the compare. The null
+call rose by 7, and every other row by what its `kernel_exit` passes and
+value-returning calls add up to, from 7 (`signal-thread-self`) to 314 (the map
+and unmap rows). A look at a boot-hart timer that fell due in the common exit's
+window would cost 8 more and is left out: the re-armed timer expires it, at
+most a tick late, as before.
+
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
 whole round trips, not the kernel's share alone, and the peer runs the same
@@ -6443,9 +6462,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 526
-p99-count: 526
-budget-count: 526
+max-count: 533
+p99-count: 533
+budget-count: 533
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6462,9 +6481,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2195
-p99-count: 2195
-budget-count: 2195
+max-count: 2209
+p99-count: 2209
+budget-count: 2209
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6481,9 +6500,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5984
-p99-count: 5984
-budget-count: 5984
+max-count: 6005
+p99-count: 6005
+budget-count: 6005
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6500,9 +6519,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7609
-p99-count: 7609
-budget-count: 7609
+max-count: 7634
+p99-count: 7634
+budget-count: 7634
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6519,9 +6538,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2874
-p99-count: 2874
-budget-count: 2874
+max-count: 2891
+p99-count: 2891
+budget-count: 2891
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6538,9 +6557,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5419
-p99-count: 5419
-budget-count: 5419
+max-count: 5447
+p99-count: 5447
+budget-count: 5447
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6557,9 +6576,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 8893
-p99-count: 8893
-budget-count: 8893
+max-count: 8949
+p99-count: 8949
+budget-count: 8949
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6576,9 +6595,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 8893
-p99-count: 8893
-budget-count: 8893
+max-count: 8949
+p99-count: 8949
+budget-count: 8949
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6595,9 +6614,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2674
-p99-count: 2674
-budget-count: 2674
+max-count: 2691
+p99-count: 2691
+budget-count: 2691
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6633,9 +6652,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7487
-p99-count: 7487
-budget-count: 7487
+max-count: 7518
+p99-count: 7518
+budget-count: 7518
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6652,9 +6671,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 3560
-p99-count: 3560
-budget-count: 3560
+max-count: 3574
+p99-count: 3574
+budget-count: 3574
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6671,9 +6690,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 4779
-p99-count: 4779
-budget-count: 4779
+max-count: 4800
+p99-count: 4800
+budget-count: 4800
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6690,9 +6709,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31580
-p99-count: 31580
-budget-count: 31580
+max-count: 31707
+p99-count: 31707
+budget-count: 31707
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6709,9 +6728,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6595
-p99-count: 6595
-budget-count: 6595
+max-count: 6623
+p99-count: 6623
+budget-count: 6623
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6728,9 +6747,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 179667
-p99-count: 179667
-budget-count: 179667
+max-count: 179702
+p99-count: 179702
+budget-count: 179702
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6747,9 +6766,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 8426
-p99-count: 8426
-budget-count: 8426
+max-count: 8461
+p99-count: 8461
+budget-count: 8461
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6766,9 +6785,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6068
-p99-count: 6068
-budget-count: 6068
+max-count: 6089
+p99-count: 6089
+budget-count: 6089
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6785,9 +6804,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7441
-p99-count: 7441
-budget-count: 7441
+max-count: 7462
+p99-count: 7462
+budget-count: 7462
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6804,9 +6823,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9361
-p99-count: 9361
-budget-count: 9361
+max-count: 9382
+p99-count: 9382
+budget-count: 9382
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6842,9 +6861,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 15326
-p99-count: 15326
-budget-count: 15326
+max-count: 15407
+p99-count: 15407
+budget-count: 15407
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6861,9 +6880,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5433
-p99-count: 5433
-budget-count: 5433
+max-count: 5461
+p99-count: 5461
+budget-count: 5461
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6880,9 +6899,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 80226
-p99-count: 80226
-budget-count: 80226
+max-count: 80370
+p99-count: 80370
+budget-count: 80370
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6899,9 +6918,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 30289
-p99-count: 30289
-budget-count: 30289
+max-count: 30411
+p99-count: 30411
+budget-count: 30411
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6918,9 +6937,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5652
-p99-count: 5652
-budget-count: 5652
+max-count: 5673
+p99-count: 5673
+budget-count: 5673
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6937,9 +6956,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 54539
-p99-count: 54539
-budget-count: 54539
+max-count: 54853
+p99-count: 54853
+budget-count: 54853
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6956,9 +6975,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 56829
-p99-count: 56829
-budget-count: 56829
+max-count: 57143
+p99-count: 57143
+budget-count: 57143
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6975,9 +6994,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1710
-p99-count: 1710
-budget-count: 1710
+max-count: 1717
+p99-count: 1717
+budget-count: 1717
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6994,9 +7013,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 816
-p99-count: 816
-budget-count: 816
+max-count: 826
+p99-count: 826
+budget-count: 826
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7013,9 +7032,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 828
-p99-count: 828
-budget-count: 828
+max-count: 838
+p99-count: 838
+budget-count: 838
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7032,9 +7051,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 828
-p99-count: 828
-budget-count: 828
+max-count: 838
+p99-count: 838
+budget-count: 838
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7051,9 +7070,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 828
-p99-count: 828
-budget-count: 828
+max-count: 838
+p99-count: 838
+budget-count: 838
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7070,9 +7089,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 739
-p99-count: 739
-budget-count: 739
+max-count: 749
+p99-count: 749
+budget-count: 749
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7089,9 +7108,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 934
-p99-count: 934
-budget-count: 934
+max-count: 944
+p99-count: 944
+budget-count: 944
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7108,9 +7127,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 970
-p99-count: 970
-budget-count: 970
+max-count: 980
+p99-count: 980
+budget-count: 980
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7127,9 +7146,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 1222
-p99-count: 1222
-budget-count: 1222
+max-count: 1232
+p99-count: 1232
+budget-count: 1232
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7146,9 +7165,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 3184
-p99-count: 3184
-budget-count: 3184
+max-count: 3194
+p99-count: 3194
+budget-count: 3194
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7165,9 +7184,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10145
-p99-count: 10145
-budget-count: 10145
+max-count: 10155
+p99-count: 10155
+budget-count: 10155
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7362,16 +7381,16 @@ so they are exact and repeat. The walk that rebuilds the cached earliest deadlin
 the earliest timer is disarmed (`timer_deactivate_locked`), when a TOD step
 refreshes the deadlines, and in the clock interrupt after any timer fires
 (`timer_expiry`). Its cost is the row for the earliest timer less the row for a
-timer behind the others (739 instructions: the call, the lookup and the
+timer behind the others (749 instructions: the call, the lookup and the
 unlink). Each slot is kept sorted, so the walk stops at a slot's first entry
 that is not `CLOCK_SOFTTIME`; it reads at most a few entries of each of the four
 slots, whatever the armed count:
 
 | Armed timers besides the one disarmed | 1 | 16 | 128 | 1024 |
 | --- | --- | --- | --- | --- |
-| Disarm of the earliest timer | 816 | 828 | 828 | 828 |
+| Disarm of the earliest timer | 826 | 838 | 838 | 838 |
 | The walk alone | 84 | 90 | 90 | 90 |
-| Arm into the middle | 934 | 970 | 1222 | 3184 |
+| Arm into the middle | 944 | 980 | 1232 | 3194 |
 | Clock interrupt that fires a timer (lowest of 40, not gated) | 1929 | 1983 | 1961 | 1983 |
 
 The walk no longer grows with the armed count: 84 instructions with 1 other
@@ -7456,13 +7475,13 @@ measured shapes and add to a walk:
   that slot. The periodic burst pays about 98 more a fire, into a slot holding
   the burst's own timers and one far timer (11512 against 6526); into a slot
   shared with
-  1024 others an insert is up to 10145 (`timer-arm-same-slot-1024`), so 51
+  1024 others an insert is up to 10155 (`timer-arm-same-slot-1024`), so 51
   periodic fires there could add about half a million instructions with
   interrupts off.
 
 Arming is the part of the wheel that still grows with the armed count. The
 sorted insert walks one slot from both ends, so its worst case is the middle of
-a slot that holds every armed timer: 10145 instructions with 1024 in one slot
+a slot that holds every armed timer: 10155 instructions with 1024 in one slot
 (`timer-arm-same-slot-1024`), about 10 a timer passed, under the wheel lock
 with interrupts off in a kernel call. That row is the bound and the insert is
 left as it is. Every structure that keeps a slot sorted in a list walks it; one

@@ -120,6 +120,7 @@
     "exit-overlaps MIN | stall-thread-counted PID MS | "                       \
     "stall-send-lend PID MS | stall-copier PID MS | "                          \
     "stall-chan-destroy PID MS | stall-force-join PID MS | "                   \
+    "stall-join-kill PID MS | stall-exit-kill PID MS | "                       \
     "stall-block-release PID TID MS | "                                        \
     "block-release-sender PID TID [repair] | "                                 \
     "xfer-trace PID | xfer-stats N | copier-hold-info | "                      \
@@ -4419,6 +4420,9 @@ static int applet_inject(int argc, char **argv)
             [STALL_COPIER] = "copier",
             [STALL_CHAN_DESTROY] = "chan-destroy",
             [STALL_FORCE_JOIN] = "force-join",
+            [STALL_JOIN_KILL] = "join-kill",
+            [STALL_KEXIT_KILL] = "kexit-kill",
+            [STALL_FAULT_KILL] = "fault-kill",
             [STALL_IRQ_TARGET] = "irq-target",
             [STALL_IRQ_CLAIM] = "irq-claim",
             [STALL_THREAD_COUNTED] = "thread-counted",
@@ -4449,6 +4453,9 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
             [INJECT_SITE_COPIER_CANCELLED] = "copier-cancelled",
             [INJECT_SITE_FORCE_JOIN_DEAD] = "force-join-dead",
+            [INJECT_SITE_JOIN_KILL_TAKEN] = "join-kill-taken",
+            [INJECT_SITE_KILL_ESCAPED] = "kill-escaped",
+            [INJECT_SITE_KEXIT_KILL_TAKEN] = "kexit-kill-taken",
             [INJECT_SITE_IRQ_TARGET_MOVED] = "irq-target-moved",
             [INJECT_SITE_IRQ_CLAIM_MOVED] = "irq-claim-moved",
             [INJECT_SITE_IRQ_MARK_WAITED] = "irq-mark-waited",
@@ -5095,12 +5102,29 @@ static int applet_inject(int argc, char **argv)
         if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
             return 2;
         rc = inject_call(INJECT_OP_STALL_CHAN_DESTROY, pid, ms);
-    } else if (argc == 4 && !strcmp(argv[1], "stall-force-join")) {
+    } else if (argc == 4 && !strcmp(argv[1], "stall-exit-kill")) {
+        uint64_t pid, ms;
+
+        /* Both holds of one kill: the faulting hart's and its sibling's. */
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_FAULT_KILL, pid, ms);
+        if (rc == 0) {
+            rc = inject_call(INJECT_OP_STALL_KEXIT_KILL, pid, ms);
+            /* Released, the fault's hold would end as it began. */
+            if (rc != 0)
+                (void) inject_call(INJECT_OP_SITE_RELEASE, STALL_FAULT_KILL, 0);
+        }
+    } else if (argc == 4 && (!strcmp(argv[1], "stall-force-join") ||
+                             !strcmp(argv[1], "stall-join-kill"))) {
         uint64_t pid, ms;
 
         if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
             return 2;
-        rc = inject_call(INJECT_OP_STALL_FORCE_JOIN, pid, ms);
+        rc = inject_call(!strcmp(argv[1], "stall-force-join")
+                             ? INJECT_OP_STALL_FORCE_JOIN
+                             : INJECT_OP_STALL_JOIN_KILL,
+                         pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
         rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));

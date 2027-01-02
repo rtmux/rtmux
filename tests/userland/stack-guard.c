@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/procfs.h>
@@ -36,6 +37,7 @@ enum {
     GUARD_THREAD = 64,    /* the worker could not be created */
     GUARD_RETURNED = 65,  /* the recursion ended without a fault */
     GUARD_ALIAS = 66,     /* a non-canonical alias of a stack page translates */
+    GUARD_JOIN = 67,      /* a join of a worker failed */
 };
 
 #define GUARD_MAX_MAPS 256
@@ -177,7 +179,8 @@ static int stack_guard_overflow(const char *kind, int quiet)
     return GUARD_RETURNED;
 }
 
-static void *worker_overflow(void *arg)
+/* A worker that overflows its stack; arg non-NULL leaves out the guard line. */
+void *stack_guard_worker(void *arg)
 {
     return (void *) (intptr_t) stack_guard_overflow("worker", arg != NULL);
 }
@@ -187,11 +190,31 @@ static void *worker_prime(void *arg)
     return arg;
 }
 
+/* Join worker tid and return what it returned, or GUARD_JOIN, saying why. A
+ * worker that overflows never returns: its fault ends the process, this thread
+ * with it.
+ */
+static int stack_guard_join(pthread_t tid, const char *what)
+{
+    void *ret = NULL;
+    int rc = pthread_join(tid, &ret);
+
+    if (rc != EOK) {
+        printf("stack-guard kind=worker pid=%d join of the %s worker failed: %s\n",
+               (int) getpid(), what, strerror(rc));
+        return GUARD_JOIN;
+    }
+    if (ret != NULL)
+        printf("stack-guard kind=worker pid=%d the %s worker returned %d\n", (int) getpid(),
+               what, (int) (intptr_t) ret);
+    return (int) (intptr_t) ret;
+}
+
 /* quiet: leave out the guard line, for a storm that runs the child many times. */
 int stack_guard_child(int worker, int quiet)
 {
     pthread_t tid;
-    void *ret = NULL;
+    int rc;
 
     if (!worker)
         return stack_guard_overflow("main", quiet);
@@ -201,11 +224,12 @@ int stack_guard_child(int worker, int quiet)
      */
     if (pthread_create(&tid, NULL, worker_prime, NULL) != EOK)
         return GUARD_THREAD;
-    (void) pthread_join(tid, NULL);
+    rc = stack_guard_join(tid, "priming");
+    if (rc != 0)
+        return rc;
 
     /* Default attributes: the guard is the one pthread_attr_init sets. */
-    if (pthread_create(&tid, NULL, worker_overflow, quiet ? &tid : NULL) != EOK)
+    if (pthread_create(&tid, NULL, stack_guard_worker, quiet ? &tid : NULL) != EOK)
         return GUARD_THREAD;
-    (void) pthread_join(tid, &ret);
-    return (int) (intptr_t) ret;
+    return stack_guard_join(tid, "overflowing");
 }

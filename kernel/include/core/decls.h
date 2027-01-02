@@ -622,6 +622,11 @@ bool inject_cred_alloc_fails(const process_t *prp);
 void inject_keydata_window(const process_t *prp);
 void inject_soul_grow_check(process_t *prp, soul_t *soulp);
 void inject_force_join_window(const thread_t *thp);
+void inject_join_kill_window(thread_t *act);
+void inject_note_user_return(const thread_t *act);
+void inject_kexit_kill_window(thread_t *thp);
+void inject_fault_kill_begin(const thread_t *thp);
+void inject_fault_kill_window(const thread_t *thp);
 void inject_exit_begin(const process_t *prp);
 void inject_exit_handed_over(const process_t *prp, const thread_t *thp);
 void inject_vector_grow_window(const vector_t *vec);
@@ -1089,6 +1094,26 @@ static inline bool inject_cred_alloc_fails(const process_t *prp)
     return false;
 }
 static inline void inject_force_join_window(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_join_kill_window(thread_t *act)
+{
+    (void) act;
+}
+static inline void inject_note_user_return(const thread_t *act)
+{
+    (void) act;
+}
+static inline void inject_kexit_kill_window(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_fault_kill_begin(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_fault_kill_window(const thread_t *thp)
 {
     (void) thp;
 }

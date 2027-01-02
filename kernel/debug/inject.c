@@ -1116,6 +1116,7 @@ static bool inject_stall_args_valid(uint64_t pid, uint64_t ms)
 }
 
 static atomic_uint *inject_arm_tid(unsigned site);
+static void inject_kill_watch_open(int pid);
 static connect_t *_Atomic block_release_cop;
 static atomic_uint stall_arm_tid, stall_arm_site; /* the STALL_ARM hold */
 
@@ -1184,6 +1185,9 @@ static void inject_arm_commit(enum inject_site site,
         atomic_store_explicit(&timer_fire_hold_in, 0, memory_order_relaxed);
         atomic_store_explicit(&timer_fire_hold_out, 0, memory_order_relaxed);
     }
+    /* A new hold opens a new watch: only once the arm is valid and begun. */
+    if (site == STALL_JOIN_KILL || site == STALL_KEXIT_KILL)
+        inject_kill_watch_open((int) pid);
     atomic_store_explicit(&stall_site[site].taken, false, memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].release, false,
                           memory_order_relaxed);
@@ -2072,6 +2076,185 @@ void inject_sync_probed_window(const thread_t *act)
 {
     interrupt_enable_unnested();
     inject_stall_once(STALL_SYNC_PROBED, act->process, NULL);
+}
+
+/* STALL_JOIN_KILL's end test: the kill's IPI was taken in this call, so only
+ * its marks are left for the return to find. thread_destroy sets ONLYME on a
+ * thread active on another hart, sends it IPI_RESCHED and then drops its
+ * destroy claim: once ONLYME is set and the claim is dropped, that IPI has been
+ * posted, and once this hart has no IPI_RESCHED pending and the thread has the
+ * resched mark, it has been taken here (an earlier one may have set the mark,
+ * but not left the kill's pending).
+ */
+static bool inject_join_killed(void *arg)
+{
+    const thread_t *act = arg;
+
+    return (__atomic_load_n(&act->flags, __ATOMIC_ACQUIRE) &
+            RTMUX_FLG_THR_ONLYME) &&
+           !__atomic_load_n(&act->destroy_claim, __ATOMIC_ACQUIRE) &&
+           !(atomic_load_explicit(&pcpu_array[get_cpunum()].pc_ipicmds,
+                                  memory_order_acquire) &
+             IPI_RESCHED) &&
+           (atomic_load_explicit(&act->async_flags, memory_order_acquire) &
+            RTMUX_ATF_SMP_RESCHED);
+}
+
+/* The process whose thread STALL_JOIN_KILL or STALL_KEXIT_KILL last held, and
+ * whether a thread of it has since returned to U-mode with a kill pending
+ * (INJECT_SITE_KILL_ESCAPED). An arm for a pid opens the watch for that pid
+ * (KILL_WATCH_OPEN), the hold's end installs its pid only into a watch open for
+ * it, and a release closes it (KILL_WATCH_CLOSED), so a hold that ends after
+ * the release, or a hold of an arm for another pid since replaced, installs
+ * nothing. An open or closed watch matches no pid.
+ */
+#define KILL_WATCH_OPEN(pid) ((1LL << 32) | (long long) (pid))
+#define KILL_WATCH_CLOSED (-1LL)
+static atomic_llong kill_watch_pid = KILL_WATCH_CLOSED;
+static atomic_bool kill_escaped;
+
+static void inject_kill_watch(int pid)
+{
+    long long open = KILL_WATCH_OPEN(pid);
+
+    (void) atomic_compare_exchange_strong_explicit(&kill_watch_pid, &open, pid,
+                                                   memory_order_acq_rel,
+                                                   memory_order_relaxed);
+}
+
+/* From the arm's commit, before its pid is published. */
+static void inject_kill_watch_open(int pid)
+{
+    atomic_store_explicit(&kill_escaped, false, memory_order_relaxed);
+    atomic_store_explicit(&kill_watch_pid, KILL_WATCH_OPEN(pid),
+                          memory_order_release);
+}
+
+/* A join kcall, before its vec_slock. Interrupts are still off from the trap:
+ * on, the kill's IPI is taken here, in the call, as it is once the call lets go
+ * of a lock. Only an armed pid's join turns them on.
+ */
+void inject_join_kill_window(thread_t *act)
+{
+    if (atomic_load_explicit(&stall_site[STALL_JOIN_KILL].pid,
+                             memory_order_relaxed) != act->process->pid)
+        return;
+    interrupt_enable_unnested();
+    if (inject_stall_pred(STALL_JOIN_KILL, act->process->pid, NULL, NULL,
+                          inject_join_killed, act))
+        inject_kill_watch(act->process->pid);
+}
+
+/* A thread returns to U-mode, from a kernel call's fast return or from
+ * kernel_exit.
+ */
+void inject_note_user_return(const thread_t *act)
+{
+    if ((__atomic_load_n(&act->flags, __ATOMIC_ACQUIRE) &
+         RTMUX_FLG_THR_KILLSELF) &&
+        act->process &&
+        act->process->pid ==
+            atomic_load_explicit(&kill_watch_pid, memory_order_acquire))
+        atomic_store_explicit(&kill_escaped, true, memory_order_release);
+}
+
+/* STALL_KEXIT_KILL's end test: the thread has been marked for the kill. Its
+ * first test inside the hold stores whether the thread was marked before the
+ * hold was published (kexit_kill_late), so the store comes before the hold's
+ * done_seen that INJECT_SITE_KEXIT_KILL_TAKEN reads with it.
+ */
+struct kexit_kill_hold {
+    const thread_t *thp;
+    bool late, begun;
+};
+static atomic_bool kexit_kill_late;
+
+static bool inject_kexit_marked(const thread_t *thp)
+{
+    return (__atomic_load_n(&thp->flags, __ATOMIC_ACQUIRE) &
+            RTMUX_FLG_THR_KILLSELF) != 0;
+}
+
+static bool inject_kexit_killed(void *arg)
+{
+    struct kexit_kill_hold *hold = arg;
+
+    if (!hold->begun) {
+        hold->begun = true;
+        atomic_store_explicit(&kexit_kill_late, hold->late,
+                              memory_order_relaxed);
+    }
+    return inject_kexit_marked(hold->thp);
+}
+
+/* kernel_exit, past its special-return check, with interrupts on: a thread of
+ * the armed pid whose last kernel call was the null call.
+ */
+void inject_kexit_kill_window(thread_t *thp)
+{
+    struct kexit_kill_hold hold = {.thp = thp};
+
+    if (!thp->process ||
+        atomic_load_explicit(&stall_site[STALL_KEXIT_KILL].pid,
+                             memory_order_relaxed) != thp->process->pid ||
+        thp->syscall != 0)
+        return;
+
+    /* Read before the hold is published (its holding store is a release), so a
+     * fault that waited to see the hold marks the thread after this; kept by
+     * the thread that took the hold only.
+     */
+    hold.late = inject_kexit_marked(thp);
+    if (inject_stall_pred(STALL_KEXIT_KILL, thp->process->pid, NULL, NULL,
+                          inject_kexit_killed, &hold))
+        inject_kill_watch(thp->process->pid);
+}
+
+/* STALL_FAULT_KILL's end test: a watched thread returned to U-mode with the
+ * kill pending, so there is nothing more to hold for.
+ */
+static bool inject_fault_kill_escaped(void *arg)
+{
+    (void) arg;
+    return atomic_load_explicit(&kill_escaped, memory_order_acquire);
+}
+
+/* deliver_fault, before it marks the siblings for the kill: wait, for the
+ * STALL_FAULT_KILL hold's ms at most and without claiming it, until a sibling
+ * is held by STALL_KEXIT_KILL, so the mark comes inside that hold.
+ */
+void inject_fault_kill_begin(const thread_t *thp)
+{
+    int pid = thp->process->pid;
+    uint64_t end;
+
+    if (atomic_load_explicit(&stall_site[STALL_FAULT_KILL].pid,
+                             memory_order_acquire) != pid)
+        return;
+    end = r_time() + atomic_load_explicit(&stall_site[STALL_FAULT_KILL].ms,
+                                          memory_order_relaxed) *
+                         (qtimeptr->cycles_per_sec / 1000);
+    /* A release, or an arm's replacement, ends the wait as it ends the hold. */
+    while (atomic_load_explicit(&stall_site[STALL_KEXIT_KILL].holding,
+                                memory_order_acquire) != pid + 1 &&
+           !atomic_load_explicit(&stall_site[STALL_FAULT_KILL].release,
+                                 memory_order_acquire) &&
+           atomic_load_explicit(&stall_site[STALL_FAULT_KILL].pid,
+                                memory_order_relaxed) == pid &&
+           inject_time_after_reads() < end)
+        ;
+}
+
+/* deliver_fault, between marking the siblings for the kill and sending them the
+ * kill's IPIs (thread_destroy).
+ */
+void inject_fault_kill_window(const thread_t *thp)
+{
+    if (atomic_load_explicit(&stall_site[STALL_FAULT_KILL].pid,
+                             memory_order_relaxed) != thp->process->pid)
+        return;
+    (void) inject_stall_pred(STALL_FAULT_KILL, thp->process->pid, NULL, NULL,
+                             inject_fault_kill_escaped, NULL);
 }
 
 /* HOLD_REAP: the pid armed, and the time at which its hold ends. */
@@ -3512,6 +3695,9 @@ static const uint8_t arm_op[] = {
     [INJECT_OP_STALL_PI_CYCLE_CONFIRM] = STALL_PI_CYCLE_CONFIRM + 1,
     [INJECT_OP_STALL_SYNC_KEYED] = STALL_SYNC_KEYED + 1,
     [INJECT_OP_STALL_SYNC_PROBED] = STALL_SYNC_PROBED + 1,
+    [INJECT_OP_STALL_JOIN_KILL] = STALL_JOIN_KILL + 1,
+    [INJECT_OP_STALL_KEXIT_KILL] = STALL_KEXIT_KILL + 1,
+    [INJECT_OP_STALL_FAULT_KILL] = STALL_FAULT_KILL + 1,
     [INJECT_OP_STALL_KEYDATA] = STALL_KEYDATA + 1,
     [INJECT_OP_STALL_IMTO_BOUNCE] = STALL_IMTO_BOUNCE + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_BLOCK_RECHECK] = STALL_BLOCK_RECHECK + 1 + ARM_OP_TID,
@@ -4252,6 +4438,15 @@ void kext_debug_inject(void *data)
                                        memory_order_acquire);
         else if (arg0 == INJECT_SITE_COPIER_CANCELLED)
             ret = inject_copier_was_cancelled();
+        else if (arg0 == INJECT_SITE_KILL_ESCAPED)
+            ret = atomic_load_explicit(&kill_escaped, memory_order_acquire);
+        else if (arg0 == INJECT_SITE_KEXIT_KILL_TAKEN)
+            ret = atomic_load_explicit(&stall_site[STALL_KEXIT_KILL].done_seen,
+                                       memory_order_acquire) &&
+                  !atomic_load_explicit(&kexit_kill_late, memory_order_relaxed);
+        else if (arg0 == INJECT_SITE_JOIN_KILL_TAKEN)
+            ret = atomic_load_explicit(&stall_site[STALL_JOIN_KILL].done_seen,
+                                       memory_order_acquire);
         else if (arg0 == INJECT_SITE_FORCE_JOIN_DEAD)
             ret = atomic_load_explicit(&stall_site[STALL_FORCE_JOIN].finished,
                                        memory_order_acquire);
@@ -4310,6 +4505,10 @@ void kext_debug_inject(void *data)
                                      HOLD_RELEASED, memory_order_acq_rel);
             atomic_store_explicit(&stall_site[arg0].release, true,
                                   memory_order_release);
+            /* The watch ends with the hold; what it saw stays readable. */
+            if (arg0 == STALL_JOIN_KILL || arg0 == STALL_KEXIT_KILL)
+                atomic_store_explicit(&kill_watch_pid, KILL_WATCH_CLOSED,
+                                      memory_order_release);
         }
         break;
     case INJECT_OP_DISARM_IMTO:

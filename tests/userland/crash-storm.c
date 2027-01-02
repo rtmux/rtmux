@@ -12,6 +12,9 @@
  * console side (rate-limited fault reports carrying a suppressed count, no
  * FATAL) is checked from the log by scripts/crash-storm-check.sh.
  *
+ * It also holds the debug-inject case for one crash kind, the faulting worker,
+ * whose fault's kill meets its main thread inside a join.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -28,8 +31,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/calls.h>
+#include <sys/states.h>
 #include <sys/wait.h>
 
+#include "test-util.h"
 #include "test.h"
 
 enum {
@@ -236,4 +243,270 @@ int crash_storm(int iterations)
          hb.priority == HEARTBEAT_PRIORITY && hb.max_gap_ns / 1000 <= HEARTBEAT_MAX_GAP_US;
     printf("RTMux crash-storm verdict: %s\n", rc ? "PASS" : "FAIL");
     return rc ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+/* The page the join-kill child reports in: where its main thread got to. */
+#define JOIN_KILL_SHM "/crash-storm-join-kill"
+#define JOIN_KILL_HOLD_MS "5000"
+#define JOIN_KILL_WAIT_MS 4000
+
+enum { JOIN_KILL_JOINING = 1, JOIN_KILL_ESCAPED };
+
+struct join_kill_page {
+    atomic_int state;   /* JOIN_KILL_*, 0 before the join */
+    atomic_int join_rc; /* pthread_join's return, once escaped */
+};
+
+/* The harts the two threads run on: the last two, off the boot hart, whose
+ * timers would stop while the main thread is held there.
+ */
+static unsigned join_kill_hart(int which)
+{
+    return (unsigned) (sysconf(_SC_NPROCESSORS_ONLN) - 1 - which);
+}
+
+/* The worker, on a hart of its own (pinned at its creation): it overflows once the main thread is in
+ * its held join (its current kernel call, running), so the fault's kill meets
+ * the join inside the hold. It asks /proc without sleeping between looks, and
+ * not /bin/inject: reaping that helper waits for a grace period, which the held
+ * hart delays until the hold ends. If the join is never seen held, the worker
+ * returns and the case fails.
+ */
+static void *join_kill_worker(void *arg)
+{
+    int fd = test_proc_open(getpid());
+    uint64_t end = test_mono_ns() + JOIN_KILL_WAIT_MS * 1000000ULL;
+    procfs_status st;
+
+    if (fd < 0)
+        return (void *) (intptr_t) EXIT_FAILURE;
+    while (test_mono_ns() < end) {
+        if (test_tid_status(fd, 1, &st) == EOK && st.syscall == __KSYS_THREAD_JOIN &&
+            st.state == STATE_RUNNING) {
+            (void) close(fd);
+            return stack_guard_worker(arg);
+        }
+        (void) sched_yield();
+    }
+    (void) close(fd);
+    return (void *) (intptr_t) EXIT_FAILURE;
+}
+
+/* --fault-worker-join-kill: as --fault-worker-stack-overflow, with the join
+ * held (STALL_JOIN_KILL) until the worker's fault has marked this thread for
+ * the kill and an IPI was taken inside the join, which the fault's kill then
+ * refuses. The thread must die there. One that returns only stores to the
+ * shared page and returns: a kernel call would take the pending kill and hide
+ * the escape.
+ */
+int stack_guard_join_kill_child(void)
+{
+    struct join_kill_page *pg = test_shm_page(JOIN_KILL_SHM, 0);
+    char pid[16];
+    pthread_t tid;
+    int rc;
+
+    /* The worker inherits the mask in force at its creation: the worker's hart,
+     * not this thread's, whose held join would leave it no hart to run on.
+     */
+    (void) snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (!pg || test_pin_mask(1U << join_kill_hart(1)) != 0 ||
+        inject_run("stall-join-kill", pid, JOIN_KILL_HOLD_MS) != 0)
+        return EXIT_FAILURE;
+    if (pthread_create(&tid, NULL, join_kill_worker, &tid) != EOK ||
+        test_pin_mask(1U << join_kill_hart(0)) != 0)
+        return EXIT_FAILURE;
+    atomic_store(&pg->state, JOIN_KILL_JOINING);
+    rc = pthread_join(tid, NULL);
+    atomic_store(&pg->join_rc, rc);
+    atomic_store(&pg->state, JOIN_KILL_ESCAPED);
+    return rc;
+}
+
+/* A process whose worker faults while its main thread is in a join that the
+ * kill refuses is reaped with SIGSEGV, and the main thread never returns from
+ * that join. Without the check at the kernel call's return, the main thread
+ * returned to user mode with the kill still pending, and the process could
+ * exit on its own.
+ */
+void test_worker_fault_join_kill(void)
+{
+    const char *name = "worker_fault_refused_join";
+    char *argv[] = {"syscall_testing", "--fault-worker-join-kill", NULL};
+    struct join_kill_page *pg;
+    char detail[192];
+    pid_t pid;
+    int status = 0, state;
+    int escaped;
+    bool taken;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0) {
+        test_skip(name, "fault injection unavailable");
+        return;
+    }
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
+        test_skip(name, "needs two harts besides the boot hart");
+        return;
+    }
+    pg = test_shm_page(JOIN_KILL_SHM, 1);
+    if (!pg) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "spawn failed");
+        goto out;
+    }
+    if (test_waitpid(pid, &status) != pid) {
+        test_fail(name, "the child was not reaped");
+        goto out;
+    }
+    taken = inject_run("site-status", "join-kill-taken", NULL) == 0;
+    /* 3: the flag is clear; 0 is set, and anything else a probe that failed. */
+    escaped = inject_run("site-status", "kill-escaped", NULL);
+    state = atomic_load(&pg->state);
+    (void) snprintf(detail, sizeof detail,
+                    "status %#x, joined %s, kill taken in the join %s, returned to user mode "
+                    "with the kill pending %s, join returned %s (%d)",
+                    status, state >= JOIN_KILL_JOINING ? "yes" : "no", taken ? "yes" : "no",
+                    escaped == 3 ? "no" : escaped == 0 ? "yes" : "unknown", state == JOIN_KILL_ESCAPED ? "yes" : "no",
+                    atomic_load(&pg->join_rc));
+    printf("  INFO  %s: %s\n", name, detail);
+    check(taken && escaped == 3 && state == JOIN_KILL_JOINING && WIFSIGNALED(status) &&
+              WTERMSIG(status) == SIGSEGV,
+          name, detail);
+out:
+    (void) inject_run("site-release", "join-kill", NULL);
+    (void) munmap(pg, __PAGESIZE);
+    (void) shm_unlink(JOIN_KILL_SHM);
+}
+
+/* The kernel's null call (slot 0), which does nothing and returns through
+ * kernel_exit. No library function makes it, so STALL_KEXIT_KILL can pick out
+ * the main thread's return by it.
+ */
+static inline long exit_kill_null_call(void)
+{
+    register long a7 __asm__("a7") = 0;
+    register long a0 __asm__("a0");
+
+    __asm__ volatile("ecall" : "=r"(a0) : "r"(a7) : "memory");
+    return a0;
+}
+
+enum { EXIT_KILL_CALLING = 1, EXIT_KILL_SURVIVED };
+
+/* As join_kill_worker, once the main thread's last kernel call is the null
+ * call, which means it has left for the null-call loop on its own hart. That
+ * is only a hint of where it is: the fault itself waits in the kernel until the
+ * main thread is held (STALL_FAULT_KILL waits for STALL_KEXIT_KILL's hold).
+ */
+static void *exit_kill_worker(void *arg)
+{
+    int fd = test_proc_open(getpid());
+    uint64_t end = test_mono_ns() + JOIN_KILL_WAIT_MS * 1000000ULL;
+    procfs_status st;
+
+    if (fd < 0)
+        return (void *) (intptr_t) EXIT_FAILURE;
+    while (test_mono_ns() < end) {
+        if (test_tid_status(fd, 1, &st) == EOK && st.syscall == 0) {
+            (void) close(fd);
+            return stack_guard_worker(arg);
+        }
+        (void) sched_yield();
+    }
+    (void) close(fd);
+    return (void *) (intptr_t) EXIT_FAILURE;
+}
+
+/* --fault-worker-exit-kill: the main thread makes null calls while its worker
+ * overflows. Its first return from one is held in kernel_exit, past the
+ * special-return check, until the fault has marked it for the kill
+ * (STALL_KEXIT_KILL). The fault waits for that hold before it marks the
+ * thread, and holds the kill's IPIs until a marked thread returns to user mode
+ * (STALL_FAULT_KILL). The thread must die in that return.
+ */
+int stack_guard_exit_kill_child(void)
+{
+    struct join_kill_page *pg = test_shm_page(JOIN_KILL_SHM, 0);
+    char pid[16];
+    pthread_t tid;
+    uint64_t end;
+
+    (void) snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (!pg || test_pin_mask(1U << join_kill_hart(1)) != 0 ||
+        inject_run("stall-exit-kill", pid, JOIN_KILL_HOLD_MS) != 0)
+        return EXIT_FAILURE;
+    if (pthread_create(&tid, NULL, exit_kill_worker, &tid) != EOK ||
+        test_pin_mask(1U << join_kill_hart(0)) != 0)
+        return EXIT_FAILURE;
+    atomic_store(&pg->state, EXIT_KILL_CALLING);
+    end = test_mono_ns() + 2ULL * JOIN_KILL_WAIT_MS * 1000000ULL;
+    for (unsigned n = 1;; n++) {
+        (void) exit_kill_null_call();
+        if (!(n & 1023) && test_mono_ns() >= end)
+            break;
+    }
+    atomic_store(&pg->state, EXIT_KILL_SURVIVED);
+    return EXIT_FAILURE;
+}
+
+/* A fault marks every sibling for the kill before it sends them the kill's
+ * IPIs. A sibling in kernel_exit that passed its special-return check before
+ * the mark must not resume in user mode with the kill pending: without the
+ * look at the common exit it did, and ran on until the IPI landed.
+ */
+void test_worker_fault_exit_kill(void)
+{
+    const char *name = "worker_fault_kill_before_ipi";
+    char *argv[] = {"syscall_testing", "--fault-worker-exit-kill", NULL};
+    struct join_kill_page *pg;
+    char detail[160];
+    pid_t pid;
+    int status = 0, state, escaped;
+    bool taken;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0) {
+        test_skip(name, "fault injection unavailable");
+        return;
+    }
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
+        test_skip(name, "needs two harts besides the boot hart");
+        return;
+    }
+    pg = test_shm_page(JOIN_KILL_SHM, 1);
+    if (!pg) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "spawn failed");
+        goto out;
+    }
+    if (test_waitpid(pid, &status) != pid) {
+        test_fail(name, "the child was not reaped");
+        goto out;
+    }
+    taken = inject_run("site-status", "kexit-kill-taken", NULL) == 0;
+    /* 3: the flag is clear; 0 is set, and anything else a probe that failed. */
+    escaped = inject_run("site-status", "kill-escaped", NULL);
+    state = atomic_load(&pg->state);
+    (void) snprintf(detail, sizeof detail,
+                    "status %#x, calling %s, marked in the hold %s, returned to user mode with "
+                    "the kill pending %s, survived %s",
+                    status, state >= EXIT_KILL_CALLING ? "yes" : "no", taken ? "yes" : "no",
+                    escaped == 3   ? "no"
+                    : escaped == 0 ? "yes"
+                                   : "unknown",
+                    state == EXIT_KILL_SURVIVED ? "yes" : "no");
+    printf("  INFO  %s: %s\n", name, detail);
+    check(taken && escaped == 3 && state == EXIT_KILL_CALLING && WIFSIGNALED(status) &&
+              WTERMSIG(status) == SIGSEGV,
+          name, detail);
+out:
+    (void) inject_run("site-release", "kexit-kill", NULL);
+    (void) inject_run("site-release", "fault-kill", NULL);
+    (void) munmap(pg, __PAGESIZE);
+    (void) shm_unlink(JOIN_KILL_SHM);
 }
