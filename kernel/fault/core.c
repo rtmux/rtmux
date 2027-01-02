@@ -49,9 +49,11 @@ void rdecl deliver_fault(thread_t *thp, siginfo_t *info)
     /* thread_destroyall marks every thread DETACHED | KILLSELF; blocked ones
      * must also be destroyed explicitly so the KILLSELF is processed.
      */
+    inject_fault_kill_begin(thp);
     kspinlock_lock(&prp->vec_slock);
     thread_destroyall(thp);
     kspinlock_unlock(&prp->vec_slock);
+    inject_fault_kill_window(thp);
 
     /* Read each slot under vec_slock (a grow frees the old buffer), but do not
      * hold it across thread_destroy, which takes it. t stays valid after the

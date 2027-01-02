@@ -879,6 +879,32 @@ enum {
  */
 #define INJECT_OP_STALL_SYNC_PROBED 271
 
+/* STALL_JOIN_KILL(pid, ms): the next join by a pid thread turns interrupts on
+ * and spins before taking vec_slock, until a kill of the caller (thread_destroy
+ * on another hart) has posted its IPI_RESCHED and the caller has taken it in
+ * the call, or ms. SITE_STATUS(INJECT_SITE_JOIN_KILL_TAKEN): ended that way;
+ * SITE_STATUS(INJECT_SITE_KILL_ESCAPED): a thread of that process has since
+ * returned to U-mode while a kill was pending.
+ */
+#define INJECT_OP_STALL_JOIN_KILL 272
+
+/* STALL_KEXIT_KILL(pid, ms): the next kernel_exit of a pid thread whose last
+ * kernel call was the null call spins, past its special-return check and with
+ * interrupts on, until the thread is marked for the kill, or ms.
+ * SITE_STATUS(INJECT_SITE_KEXIT_KILL_TAKEN): marked during the hold, not before
+ * it. SITE_STATUS(INJECT_SITE_KILL_ESCAPED) as for STALL_JOIN_KILL. An armed
+ * STALL_FAULT_KILL's fault waits, up to its ms, for this hold to begin before
+ * it marks the siblings.
+ */
+#define INJECT_OP_STALL_KEXIT_KILL 273
+
+/* STALL_FAULT_KILL(pid, ms): the next fault delivered to pid spins after it has
+ * marked the siblings for the kill and before it sends them the kill's IPIs,
+ * until a watched thread returns to U-mode with the kill pending
+ * (INJECT_SITE_KILL_ESCAPED), or ms.
+ */
+#define INJECT_OP_STALL_FAULT_KILL 274
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -958,6 +984,9 @@ enum inject_site {
     STALL_PI_CYCLE_CONFIRM,
     STALL_SYNC_KEYED,
     STALL_SYNC_PROBED,
+    STALL_JOIN_KILL,
+    STALL_KEXIT_KILL,
+    STALL_FAULT_KILL,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -984,7 +1013,10 @@ enum inject_site {
     INJECT_SITE_SS_DROP_DONE,
     INJECT_SITE_SS_RESTORE_DONE,
     INJECT_SITE_SCHED_SET_FREE_YIELD,
-    INJECT_SITE_UNBLOCK_FAILED
+    INJECT_SITE_UNBLOCK_FAILED,
+    INJECT_SITE_JOIN_KILL_TAKEN,
+    INJECT_SITE_KILL_ESCAPED,
+    INJECT_SITE_KEXIT_KILL_TAKEN
 };
 
 /* DEFER_EXIT: retire the caller's siblings and return the active thread count,

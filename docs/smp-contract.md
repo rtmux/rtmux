@@ -750,6 +750,25 @@ IPI bits are defined in `kernel/include/smpswitch.h` and handled in
 If a caller depends on data written before the command, it must provide the
 appropriate barrier before or through the atomic operation it uses.
 
+An `IPI_RESCHED` taken in S-mode, inside a kernel call once a spinlock unlock
+has turned interrupts on, only marks the thread (`RTMUX_ATF_SMP_RESCHED`; a
+kill sets `RTMUX_FLG_THR_KILLSELF` before it sends). A tick taken there only
+re-arms the timer, and on the boot hart leaves an overdue deadline to
+`clock_catch_up`; it posts no `RTMUX_ATF_TIMESLICE`, which only a tick taken
+outside a kernel call does. The return acts on the mark. Every
+kernel call's return to U-mode looks, with interrupts off until the `sret`, at
+what `kernel_exit` settles (`kexit_work_pending`: special-return flags, async
+marks, a pending preemption, a departure, a boot-hart timer) and runs
+`kernel_exit` if any is set, a call that fails or names no call included. A
+`kernel_exit` pass
+whose exchange of the async marks found work turns interrupts on to do it, and
+ends with the same look, leaving out a timeslice mark alone and a due timer,
+which the re-armed timer expires. A pass whose exchange found none still loops
+on a special-return flag, since a fault marks its siblings for the kill before
+it sends them the kill's IPIs, and on a pending preemption raised by an inline
+wake that leaves no async mark. An interrupt taken after the look is taken in
+U-mode and dispatched there.
+
 | IPI | Writer stores | Release before trigger | Receiver acquire | Notes |
 | --- | --- | --- | --- | --- |
 | `IPI_RESCHED` / `IPI_TIMESLICE` | runqueue links, priority bitmap, preemption request | scheduler unlock or `fence w, w` before SBI send | scheduler lock acquire or `fence r, rw` at IPI entry | `__cpu_membarrier()` is load-bearing when no lock acquire pairs with the sender. |

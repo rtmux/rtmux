@@ -3098,6 +3098,8 @@ static const struct mode modes[] = {
     CHILD0("--fault-sigsegv", fault_sigsegv),
     CHILDV("--fault-main-stack-overflow", 2, 3, mode_stack_overflow),
     CHILDV("--fault-worker-stack-overflow", 2, 3, mode_stack_overflow),
+    CHILD0("--fault-worker-join-kill", stack_guard_join_kill_child),
+    CHILD0("--fault-worker-exit-kill", stack_guard_exit_kill_child),
     CHILD0("--fault-abort", fault_abort),
     CHILD0("--fault-illegal", fault_illegal),
     CHILDV("--crash-storm", 3, 3, mode_crash_storm),
@@ -3158,6 +3160,8 @@ static const struct mode modes[] = {
     CASE("--exec-abandon", "[exec_abandon]\n", test_exec_abandon),
     CASE("--create-kill", "[kill_during_thread_create]\n", test_kill_create),
     CASE("--create-kill-join", "[kill_during_thread_create_join]\n", test_kill_create_join),
+    CASE("--worker-fault-join", "[worker_fault_refused_join]\n", test_worker_fault_join_kill),
+    CASE("--worker-fault-exit", "[worker_fault_kill_before_ipi]\n", test_worker_fault_exit_kill),
     /* Opt-in: the gauge regressions alone, and two reproducers (leak.c). */
     CASE("--gauges", "=== RTMux gauge regressions ===\n\n[gauges]\n", test_gauges),
     CHILDV("--detach-race", 3, 3, mode_detach_race),

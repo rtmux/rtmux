@@ -306,6 +306,7 @@ int kdecl ksys_thread_join(thread_t *act, struct kcall_args_thread_join *kap)
      * WAIT_PENDING bridges the block after the unlock: detach and destroy
      * wakers spin until blocked_on is set.
      */
+    inject_join_kill_window(act);
 retry:
     kspinlock_lock(&prp->vec_slock);
     thp = vector_lookup2(&prp->threads, (unsigned) (kap->tid - 1));

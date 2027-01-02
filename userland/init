@@ -591,6 +591,13 @@ if test "$rtmux_run" = "debug-inject"; then
     # A kill's wake of that creator, held until another waker has readied it
     # and it has started to reap itself, must not ready it again.
     stage suite --create-kill-join
+    # A worker's fault that kills the process while its main thread is in a
+    # join the kill refuses must end that thread there: the process is reaped
+    # with SIGSEGV, not left to exit on its own.
+    stage suite --worker-fault-join
+    # A sibling the fault marks for the kill after kernel_exit's special-return
+    # check, and before the kill's IPI, must not resume in user mode.
+    stage suite --worker-fault-exit
     # An exec given up in its first step must leave the caller able to start
     # threads and exec.
     stage suite --exec-abandon

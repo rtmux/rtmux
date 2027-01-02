@@ -13,6 +13,7 @@
 #include <cpu-inline.h>
 #include <sys/storage.h>
 #include <sbi.h>
+#include <kexit-work.h>
 
 /* __kernel_restore (entry.S) checks: each reports and crashes before sret, so
  * the post-mortem names the dispatch site, not where the bad context lands.
@@ -361,6 +362,7 @@ void __attribute__((noreturn)) kernel_exit(void)
             continue;
         }
 
+        inject_kexit_kill_window(thp);
         interrupt_disable();
 
         /* The last look, with interrupts off: a departure delivered since the
@@ -411,8 +413,28 @@ void __attribute__((noreturn)) kernel_exit(void)
             if (aflags &
                 ~(unsigned) (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED))
                 continue;
+            /* Interrupts have been on since the exchange, and one taken
+             * meanwhile left only its marks: look again with them off, which
+             * they stay until the sret. A timeslice mark alone does not loop,
+             * as the tick re-arms it, nor a due boot-hart timer: each catch-up
+             * can leave the next deadline due, and looping on it would hold
+             * the thread here for as long as timers keep falling due; the
+             * re-armed timer expires it.
+             */
+            interrupt_disable();
+            if (kexit_work_pending(thp, cpu, RTMUX_ATF_TIMESLICE, false))
+                continue;
+        } else if ((thp->flags & RTMUX_FLG_THR_SPECRET_MASK) ||
+                   pcpu_array[cpu].pc_pending_preempt_prio > thp->priority) {
+            /* The common exit, with interrupts off since the exchange: a kill
+             * marked since the special-return check before its IPI (a fault
+             * marks every sibling, then sends the IPIs), or an inline wake's
+             * preemption since the preemption check, raised by an interrupt
+             * that left no async mark. A due boot-hart timer waits for its
+             * re-armed interrupt.
+             */
+            continue;
         }
-
         break;
     }
 
@@ -446,6 +468,7 @@ void __attribute__((noreturn)) kernel_exit(void)
      */
     if (!(thp->reg.sstatus & SSTATUS_SPP)) {
         thp->reg.gpr[RISCV_REG_TP] = (uint64_t) thp->un.lcl.tls;
+        inject_note_user_return(thp);
     } else {
         unsigned cpu = get_cpunum();
         thp->reg.gpr[RISCV_REG_TP] = (uint64_t) &pcpu_array[cpu];
