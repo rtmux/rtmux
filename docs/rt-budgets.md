@@ -6294,10 +6294,12 @@ The rows below are the segments gated so far:
   each slot's head), 1 fire; an anchor timer 400 us after the sleep's deadline,
   disarmed as soon as the probe wakes, keeps that slot occupied, so the earliest
   timer is found in the first slot the rebuild reads. The periodic rows are the
-  burst with a one-second interval on each of the 51 timers, so each fire also
-  puts its timer back on the wheel inside the walk (`timer_rearm`, a sorted
-  insert into the slot a second on, which holds the timers that fire put back
-  before it and the row's far timer of that slot): 1 slot, 51 timers, 51 fires,
+  burst with an interval of about a second on each of the 51 timers, so each
+  fire also puts its timer back on the wheel inside the walk (`timer_rearm`, a
+  sorted insert into the slot a second on, which holds the timers that fire put
+  back before it and the row's far timer of that slot; a system timer due later
+  in that slot adds about 17 a fire, 12400 in all, so the samples take the three
+  slots with a far timer in turn): 1 slot, 51 timers, 51 fires,
   and a walk of 11512 against 6526, about 98 more a fire. The rebuild reads
   every slot of every queue with timers, and its count moves with the slots
   occupied, the `CLOCK_SOFTTIME` timers at their heads it reads past and how

@@ -1543,8 +1543,12 @@ static int expiry_rows(const char *row, uint64_t v[SEGS][ATTEMPTS],
 #define EXPIRY_BURST_ANCHOR_NS ((uint64_t) 50000) /* before the slot's end */
 
 /* The periodic burst's interval: each fire puts its timer back on the wheel
- * (timer_rearm) inside the walk, a second on, so all 51 land in one slot that
- * holds no other timer of the probe's but that slot's far timer.
+ * (timer_rearm) inside the walk, about a second on, so all 51 land in one slot
+ * that holds no other timer of the probe's but that slot's far timer. A system
+ * timer due later than they are can stand in that slot too, and each insert
+ * steps over it; which slot has one moves with the boot time. So the samples
+ * take the three slots with a far timer in turn, and the row is judged on the
+ * lowest count, from those with no such timer.
  */
 #define EXPIRY_PERIOD_NS ((uint64_t) 1000000000)
 
@@ -1609,6 +1613,10 @@ static int row_expiry_burst(uint64_t interval, const char *row)
             failed = 1;
             break;
         }
+        if (interval)
+            burst.interval_nsec = wheel_period_up(interval) +
+                                  (uint64_t) (1 + (s + WARMUP) % 3) *
+                                      wheel_slot_ns;
         pace.nsec = now + EXPIRY_PACE_AFTER_NS;
         burst.nsec = pace.nsec + EXPIRY_BURST_GAP_NS;
         /* As late in the burst's slot as the margin allows, so that the record
