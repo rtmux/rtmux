@@ -565,7 +565,11 @@ static bool sc_unlimited(void)
 }
 
 /* Map anonymous chunks of size bytes until a mapping fails, into fill from *n.
- * Returns the errno of the mapping that failed.
+ * Returns the errno of the mapping that failed. A process has 1 GiB of user
+ * address space (CPU_USER_VADDR_END), so on a machine with more free memory
+ * than that the fill ends with ENOMEM for want of addresses while memory is
+ * left over, and nothing then needs another process's kept stacks:
+ * sc_fill_probe() tells such a fill from one that ran out of memory.
  */
 #define SC_FILL_MAX 8192
 static void *sc_fill[SC_FILL_MAX];
@@ -585,7 +589,32 @@ static int sc_fill_up(size_t size, unsigned *n)
     return 0;
 }
 
+/* The fill of the first n chunks, in bytes. */
+static size_t sc_filled(unsigned n)
+{
+    size_t bytes = 0;
+
+    for (unsigned i = 0; i < n; i++)
+        bytes += sc_fill_size[i];
+    return bytes;
+}
+
 #define SC_SHM_NAME "/stack-cache-reclaim"
+
+/* A new, empty shared-memory object, or -1. Its name is unlinked at once: only
+ * the descriptor is used after, and an unlinked object stays usable while it is
+ * open, so no cleanup has to unlink it while the fill holds the memory.
+ */
+static int sc_shm_new(void)
+{
+    int fd;
+
+    (void) shm_unlink(SC_SHM_NAME);
+    fd = shm_open(SC_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0)
+        (void) shm_unlink(SC_SHM_NAME);
+    return fd;
+}
 
 /* Grow (F_ALLOCSP) or shrink (F_FREESP) the object fd to len bytes. */
 static int sc_shm_size(int fd, int cmd, off_t len)
@@ -597,6 +626,49 @@ static int sc_shm_size(int fd, int cmd, off_t len)
     space.l_start = cmd == F_FREESP ? len : 0;
     space.l_len = cmd == F_FREESP ? 0 : len;
     return fcntl(fd, cmd, &space);
+}
+
+/* How a fill of *n chunks that ended with ENOMEM ran out: of addresses
+ * (SC_FILL_VA), of memory (SC_FILL_MEM), or not known (SC_FILL_UNKNOWN).
+ * Growing the empty object fd by SC_WANT needs memory but no address in this
+ * process, so it fails with ENOMEM once memory has run out, unless a reclaim
+ * finds SC_WANT in kept stacks or memory was freed after the fill, such as by a
+ * child that roottask unmaps late. So when the growth succeeds, fd is emptied
+ * again and the fill goes on: a new chunk means memory was freed, and the probe
+ * runs again, up to SC_PROBE_TRIES times; no new chunk, with a second growth of
+ * SC_WANT still succeeding, means the fill is out of addresses, and a second
+ * growth that fails with ENOMEM means the memory was taken again. It is unknown
+ * when the tries run out, when a growth or the fill fails with another error,
+ * which says nothing of memory, or when a shrink fails, since the object would
+ * keep its backing and a growth within its size allocates nothing. Call it
+ * before the child is told to keep its stacks, so that the reclaim cannot take
+ * them. A fill whose addresses and memory run out within SC_WANT of each other
+ * is not told apart: its case may run and fail, or skip.
+ */
+enum sc_fill_end { SC_FILL_MEM, SC_FILL_VA, SC_FILL_UNKNOWN };
+#define SC_PROBE_TRIES 4
+static enum sc_fill_end sc_fill_probe(int fd, unsigned *n)
+{
+    for (int i = 0; i < SC_PROBE_TRIES; i++) {
+        unsigned before = *n;
+        int err = sc_shm_size(fd, F_ALLOCSP, SC_WANT) == 0 ? 0 : errno;
+
+        if (sc_shm_size(fd, F_FREESP, 0) != 0 || (err && err != ENOMEM))
+            return SC_FILL_UNKNOWN;
+        if (err)
+            return SC_FILL_MEM;
+        /* 0 is SC_FILL_MAX reached, which the caller takes as memory left. */
+        err = sc_fill_up(64 * 1024, n);
+        if (err != ENOMEM)
+            return err ? SC_FILL_UNKNOWN : SC_FILL_MEM;
+        if (*n == before) {
+            err = sc_shm_size(fd, F_ALLOCSP, SC_WANT) == 0 ? 0 : errno;
+            if (sc_shm_size(fd, F_FREESP, 0) != 0 || (err && err != ENOMEM))
+                return SC_FILL_UNKNOWN;
+            return err ? SC_FILL_MEM : SC_FILL_VA;
+        }
+    }
+    return SC_FILL_UNKNOWN;
 }
 
 /* How long a child has for each answer: one that hangs fails its case instead
@@ -714,6 +786,9 @@ static void sc_reclaim(enum sc_need need)
     const char *name = names[need];
     struct sc_child a;
     int status, err1 = 0, err2 = 0, err = 0, fd = -1;
+    size_t filled = 0;
+    long left = -1;
+    enum sc_fill_end fill = SC_FILL_MEM;
     unsigned n = 0;
     unsigned char got[2] = {0xfe, 0}, own[2] = {0, 0};
     char c = 0;
@@ -724,13 +799,18 @@ static void sc_reclaim(enum sc_need need)
         test_skip(name, "RLIMIT_AS or RLIMIT_DATA is set");
         return;
     }
-    if (need == SC_NEED_SHM) {
-        (void) shm_unlink(SC_SHM_NAME);
-        fd = shm_open(SC_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd < 0) {
+    /* Every case probes with the object. Without it the shm case cannot run,
+     * and the others could not tell a fill out of addresses from one out of
+     * memory: on a large machine they would fail, or the churn case pass,
+     * without any reclaim.
+     */
+    fd = sc_shm_new();
+    if (fd < 0) {
+        if (need == SC_NEED_SHM)
             test_fail(name, "shm_open failed");
-            return;
-        }
+        else
+            test_skip(name, "no shared-memory object to probe the fill with");
+        return;
     }
     if (!sc_child_start(&a, "--stack-cache-hold-child")) {
         test_fail(name, "holder child did not start its threads");
@@ -739,6 +819,13 @@ static void sc_reclaim(enum sc_need need)
 
     err1 = sc_fill_up(1 << 20, &n);
     err2 = sc_fill_up(64 * 1024, &n);
+    if (err2 == ENOMEM)
+        fill = sc_fill_probe(fd, &n);
+    /* The probe's refill can reach SC_FILL_MAX: memory never ran out. */
+    if (n == SC_FILL_MAX)
+        err2 = 0;
+    filled = sc_filled(n);
+    left = kstats_value("pa.free_bytes");
     if (!sc_ask(&a, 'J', &c, 1) || c != 'K') {
         test_fail(name, "holder child did not keep its stacks");
         goto out;
@@ -760,8 +847,9 @@ static void sc_reclaim(enum sc_need need)
         (void) sc_shm_size(fd, F_FREESP, 0);
     for (unsigned i = 0; i < n; i++)
         (void) munmap(sc_fill[i], sc_fill_size[i]);
-    printf("stack-cache: filled %u chunks (%d, %d); %u KiB %s %s (%d)\n", n,
-           err1, err2, SC_WANT / 1024,
+    printf("stack-cache: filled %u chunks, %zu MiB (%d, %d), %ld bytes "
+           "free; %u KiB %s %s (%d)\n",
+           n, filled >> 20, err1, err2, left, SC_WANT / 1024,
            need == SC_NEED_OWN ? "holder's shared map"
                                : need == SC_NEED_SHM ? "shm growth" : "map",
            ok ? "ok" : "failed", err);
@@ -772,17 +860,26 @@ static void sc_reclaim(enum sc_need need)
     }
     printf("stack-cache: holder keeps %d stacks after, new thread %d\n",
            got[0], got[1]);
+    /* Holds with or without a reclaim, so it runs before the skips. */
+    check(got[1] == 1 || (got[0] > 0 && got[1] == 2),
+          "stack cache holder runs threads after the reclaim",
+          got[1] == 2 ? "it ran on a kept stack" : "thread failed");
     if (err2 != ENOMEM) {
         /* More memory than SC_FILL_MAX chunks. */
         test_skip(name, "the fill did not run out of memory");
         goto out;
     }
+    if (fill == SC_FILL_VA) {
+        test_skip(name, "the fill reached the end of the address space");
+        goto out;
+    }
+    if (fill == SC_FILL_UNKNOWN) {
+        test_skip(name, "the probe could not tell how the fill ended");
+        goto out;
+    }
     check(ok, name, "the allocation failed while A kept its stacks");
     check(got[0] == 0, "stack cache of the holder emptied by the reclaim",
           "the holder still keeps stacks");
-    check(got[1] == 1 || (got[0] > 0 && got[1] == 2),
-          "stack cache holder runs threads after the reclaim",
-          got[1] == 2 ? "it ran on a kept stack" : "thread failed");
 out:
     for (unsigned i = 0; i < n; i++)
         (void) munmap(sc_fill[i], sc_fill_size[i]);
@@ -790,10 +887,8 @@ out:
     if (a.pid != -1)
         check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "stack cache holder child exits cleanly", "holder child failed");
-    if (fd >= 0) {
+    if (fd >= 0)
         (void) close(fd);
-        (void) shm_unlink(SC_SHM_NAME);
-    }
 }
 
 /* A shared anonymous mapping no object can back fails for its size alone, and
@@ -858,21 +953,38 @@ static void sc_reclaim_churn(void)
 {
     const char *name = "stack cache reclaim beside creates and joins";
     struct sc_child a;
-    int status = -1, maps = 0, tries = 0;
+    int status = -1, maps = 0, tries = 0, fd;
+    size_t filled;
+    long left;
     unsigned n = 0;
     bool reaped = false, full;
+    enum sc_fill_end fill = SC_FILL_MEM;
 
     if (!sc_unlimited()) {
         test_skip(name, "RLIMIT_AS or RLIMIT_DATA is set");
         return;
     }
+    /* As in sc_reclaim, the fill cannot be told apart without the object. */
+    fd = sc_shm_new();
+    if (fd < 0) {
+        test_skip(name, "no shared-memory object to probe the fill with");
+        return;
+    }
     if (!sc_child_start(&a, "--stack-cache-churn-child")) {
         (void) sc_child_end(&a);
+        (void) close(fd);
         test_fail(name, "churn child did not start its workers");
         return;
     }
     (void) sc_fill_up(1 << 20, &n);
     full = sc_fill_up(64 * 1024, &n) == ENOMEM;
+    /* Before G, while the child's workers still hold their stacks. */
+    if (full)
+        fill = sc_fill_probe(fd, &n);
+    full = full && n < SC_FILL_MAX;
+    (void) close(fd);
+    filled = sc_filled(n);
+    left = kstats_value("pa.free_bytes");
     /* Room for a few stacks, so that the child's creates and these maps
      * contend for it and the maps find the child's kept stacks to take.
      */
@@ -905,11 +1017,20 @@ static void sc_reclaim_churn(void)
     } else {
         status = sc_child_end(&a);
     }
-    printf("stack-cache: churn with %u chunks held: %d of %d maps ok\n", n,
-           maps, tries);
-    if (!full && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        /* Memory never ran out, so no map needed the child's stacks. */
-        test_skip(name, "the fill did not run out of memory");
+    printf("stack-cache: churn after a fill of %zu MiB, %ld bytes free, %u "
+           "chunks held: %d of %d maps ok\n",
+           filled >> 20, left, n, maps, tries);
+    if ((!full || fill != SC_FILL_MEM) && WIFEXITED(status) &&
+        WEXITSTATUS(status) == 0) {
+        /* Memory never ran out, the fill ran out of addresses instead, or the
+         * probe could not tell, so no map may have needed the child's stacks.
+         */
+        if (!full)
+            test_skip(name, "the fill did not run out of memory");
+        else if (fill == SC_FILL_VA)
+            test_skip(name, "the fill reached the end of the address space");
+        else
+            test_skip(name, "the probe could not tell how the fill ended");
         return;
     }
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0, name,
