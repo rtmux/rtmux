@@ -68,17 +68,22 @@ EOF
 # crypt(3) output.
 #   root    -> RTMux
 #   rtmuxuser -> rtmux
+#   sigprobe  -> rtmux; its shell, tests/userland/sigdisp.c, reports the
+#                dispositions it starts with and exits (tty-jobctl-test.py)
 cat > "$root/conf/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
 rtmuxuser:x:1000:1000:RTMux default user:/home/rtmuxuser:/bin/sh
+sigprobe:x:1001:1001:signal disposition probe:/:/bin/sigdisp
 EOF
 cat > "$root/conf/shadow" <<'EOF'
 root:$6$rtmuxtest1$Y9rQ.8S6PpteL5Hq1H2pCsyW5HcfMZB7bhQUG4wBa7rikBXOvQhY5gAUOBgC4Qs0AzS9nGxW2B8Mk0wxjQs7E.:::::::
 rtmuxuser:$6$rtmuxtest2$v0STB0rbO2isO/Se.Beh5t2V7vxpLykb6moB5vN8hwqYUWVevhXsaAGIVuf4agv69sbgVHi1XnppWNUlnrlff.:::::::
+sigprobe:$6$rtmuxtest2$v0STB0rbO2isO/Se.Beh5t2V7vxpLykb6moB5vN8hwqYUWVevhXsaAGIVuf4agv69sbgVHi1XnppWNUlnrlff.:::::::
 EOF
 cat > "$root/conf/group" <<'EOF'
 root:x:0:
 rtmuxuser:x:1000:
+sigprobe:x:1001:
 EOF
 
 # The commands that cannot run as they are, for the exec status cases of

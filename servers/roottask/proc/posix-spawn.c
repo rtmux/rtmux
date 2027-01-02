@@ -81,6 +81,32 @@ static bool pspawn_region_aligned(const void *p)
     return align == 0 || align == 4;
 }
 
+/* What the child inherits from the sender's signal state `sent` (the
+ * PSPAWN_EXT_SIGSTATE part, unaligned): what it ignores, less the attribute's
+ * sigdefault under POSIX_SPAWN_SETSIGDEF, and its mask, unless
+ * POSIX_SPAWN_SETSIGMASK gave the attribute's. Neither set may hold SIGKILL or
+ * SIGSTOP. Both reach the child as auxiliary vector entries
+ * (loader_signal_aux).
+ */
+static void inherit_sigstate(struct inheritance *inherit, const void *sent)
+{
+    struct pspawn_sigstate st;
+
+    memcpy(&st, sent, sizeof st);
+    inherit->sigignore = st.ignored;
+    if (inherit->flags & SPAWN_SETSIGDEF)
+        for (size_t i = 0;
+             i < sizeof st.ignored.bits / sizeof st.ignored.bits[0]; i++)
+            inherit->sigignore.bits[i] &= ~inherit->sigdefault.bits[i];
+    if (!(inherit->flags & SPAWN_SETSIGMASK))
+        inherit->sigmask = st.mask;
+    sigdelset(&inherit->sigignore, SIGKILL);
+    sigdelset(&inherit->sigignore, SIGSTOP);
+    sigdelset(&inherit->sigmask, SIGKILL);
+    sigdelset(&inherit->sigmask, SIGSTOP);
+    inherit->flags |= SPAWN_SETSIGIGN | SPAWN_SETSIGMASK;
+}
+
 /** fill_struct_inheritance
  *
  * Populate a struct inheritance from a posix_spawnattr_t by extracting each
@@ -449,6 +475,9 @@ static int parse_pspawn_msg(const ioserv_context_t *ctp,
         free(new_msg);
         return r;
     }
+    if (msg->i.reserved[1] & PSPAWN_EXT_SIGSTATE)
+        inherit_sigstate(&new_msg->i.parms,
+                         (const char *) p + sizeof(_posix_spawnattr_t));
     new_msg->i.parms.flags |= SPAWN_FD_SCAN_TAIL;
     *spawn_msg = new_msg;
     return EOK;
@@ -608,7 +637,17 @@ int proc_pspawn(ioserv_context_t *ctp, void *vmsg)
         return EMSGSIZE;
     if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
         return ENOTSUP; /* before the header's fields are believed */
-    /* ARG_MAX first: an oversized argument list is E2BIG whether or not the
+
+    /* A tagged attribute region is exactly the attribute and the parts its tag
+     * names, whatever the rest of the request; an untagged one is read as
+     * before, the attribute and whatever follows it up to attr_bytes.
+     */
+    if (msg->i.reserved[1] &&
+        ((msg->i.reserved[1] & ~PSPAWN_EXT_KNOWN) ||
+         msg->i.attr_bytes != pspawn_attr_bytes(msg->i.reserved[1])))
+        return EINVAL;
+
+    /* Then ARG_MAX: an oversized argument list is E2BIG whether or not the
      * sender went on to send it, and nothing is allocated for it.
      */
     if (!spawn_args_fit(msg->i.argenv_bytes, msg->i.nargv, msg->i.narge))
@@ -620,9 +659,10 @@ int proc_pspawn(ioserv_context_t *ctp, void *vmsg)
         (uint64_t) msg->i.filact_bytes + msg->i.filact_obytes >
             PSPAWN_ACTIONS_MAX)
         return E2BIG;
-    if (msg->i.reserved[1] || msg->i.reserved[0] > PSPAWN_CHILD_ACTIONS ||
+    if (msg->i.reserved[0] > PSPAWN_CHILD_ACTIONS ||
         (msg->i.reserved[0] && (msg->i.cwdlen || msg->i.filact_obytes)))
         return EINVAL;
+
     if (msg->i.subtype != _PROC_SPAWN_START) {
         proc_reject_note(ctp, msg->i.type, msg->i.subtype);
         return ENOSYS;

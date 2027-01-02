@@ -49,6 +49,10 @@ The kernel remains unaware of POSIX path strings.
 - file actions close, duplicate, or open named fds before the child commits;
 - cwd/root namespace state is inherited after any monotonic narrowing;
 - environment and argv are copied as data;
+- ignored signals and the calling thread's mask are inherited, less what
+  `POSIX_SPAWN_SETSIGDEF` and `POSIX_SPAWN_SETSIGMASK` replace; libc sends
+  them after the attribute, as the part the request's `reserved[1]` names
+  (`internal/include/sys/spawn-action-wire.h`);
 - wait authority is returned as process/wait state, not as pid ownership.
 
 The loader opens paths with the child’s effective IDs. RESETIDS selects its real IDs before any file action and before the executable is looked up, with or without file actions. An fchdir action queries the directory service for the inherited handle’s path.

@@ -14,7 +14,8 @@
 # It avoids the unimplemented corners: multi-stage pipes, `;` inside $(),
 # `case` over multi-line values, here-docs feeding applets, `{ ...; }` groups,
 # backslash escapes inside quotes, and writing files to /dev/shmem. Inputs are
-# therefore drawn from /etc/passwd (root + rtmuxuser) and literal arguments.
+# therefore drawn from /etc/passwd (root, rtmuxuser, sigprobe) and literal
+# arguments.
 #
 # Applets intentionally NOT exercised here, with the reason:
 #   crash, shutdown          - terminate the guest
@@ -35,6 +36,7 @@
 #
 ROOTLINE="root:x:0:0:root:/root:/bin/sh"
 USERLINE="rtmuxuser:x:1000:1000:RTMux default user:/home/rtmuxuser:/bin/sh"
+PROBELINE="sigprobe:x:1001:1001:signal disposition probe:/:/bin/sigdisp"
 res=""
 ok() { echo "  ok $1"; }
 no() { res="${res}$1 "; echo "  FAIL $1"; }
@@ -55,9 +57,9 @@ test "$(echo -n hi)" = hi && ok echo-n || no echo-n
 # --- cat / head / tail / wc (input: /etc/passwd) ----------------------------
 cat /etc/passwd | grep -q rtmuxuser && ok cat || no cat
 test "$(head -n 1 /etc/passwd)" = "$ROOTLINE" && ok head || no head
-test "$(tail -n 1 /etc/passwd)" = "$USERLINE" && ok tail || no tail
+test "$(tail -n 1 /etc/passwd)" = "$PROBELINE" && ok tail || no tail
 set -- $(wc /etc/passwd)
-test "$1" = 2 && ok wc || no "wc=[$1]"
+test "$1" = 3 && ok wc || no "wc=[$1]"
 
 # --- tee (passthrough; file write-back is not observable) -------------------
 test "$(echo teed | tee /dev/null)" = teed && ok tee || no tee
@@ -69,8 +71,9 @@ test "$(seq 1 3 | xargs)" = "1 2 3" && ok seq || no seq
 
 # --- grep -------------------------------------------------------------------
 test "$(grep root /etc/passwd)" = "$ROOTLINE" && ok grep || no grep
-test "$(grep -v root /etc/passwd)" = "$USERLINE" && ok grep-v || no grep-v
-test "$(grep -c : /etc/passwd)" = 2 && ok grep-c || no grep-c
+set -- $(grep -v root /etc/passwd | cut -d : -f 1)
+test "$*" = "rtmuxuser sigprobe" && ok grep-v || no "grep-v=[$*]"
+test "$(grep -c : /etc/passwd)" = 3 && ok grep-c || no grep-c
 test "$(grep -i ROOT /etc/passwd)" = "$ROOTLINE" && ok grep-i || no grep-i
 test "$(grep -n rtmuxuser /etc/passwd)" = "2:$USERLINE" && ok grep-n || no grep-n
 grep -q root /etc/passwd && ok grep-q || no grep-q
@@ -89,7 +92,7 @@ test "$(echo abcdef | cut -c 2-4)" = bcd && ok cut-c || no cut-c
 
 # --- sort / uniq (limited to what single-pipe inputs allow) -----------------
 test "$(sort /etc/passwd | head -n 1)" = "$ROOTLINE" && ok sort || no sort
-test "$(sort -r /etc/passwd | head -n 1)" = "$USERLINE" && ok sort-r || no sort-r
+test "$(sort -r /etc/passwd | head -n 1)" = "$PROBELINE" && ok sort-r || no sort-r
 sort -n /etc/passwd | grep -q root && ok sort-n || no sort-n
 test "$(sort -u /etc/passwd | head -n 1)" = "$ROOTLINE" && ok sort-u || no sort-u
 uniq /etc/passwd | grep -q rtmuxuser && ok uniq || no uniq

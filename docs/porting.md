@@ -14,6 +14,14 @@ There is no `fork`. Start a child with `posix_spawn`, or `posix_spawnp` for a
 `PATH` search; `exec*` replace the calling process. `posix_spawn` file actions
 (`adddup2`, `addclose`, `addopen`) set up the child's descriptors, and the
 spawn attributes set its scheduling policy, process group, and signal masks.
+As POSIX asks, the child keeps the signals the caller ignores ignored, less
+those in the attribute's sigdefault under `POSIX_SPAWN_SETSIGDEF`, starts a
+caught signal at `SIG_DFL`, and inherits the calling thread's mask unless
+`POSIX_SPAWN_SETSIGMASK` gives the attribute's. `SIGKILL` and `SIGSTOP` are
+never ignored or blocked in the child, whatever either set names. A program that ignores
+`SIGINT` or the job-control signals for itself resets them with
+`POSIX_SPAWN_SETSIGDEF` for the children that should have them, as `sh` and
+`login` do.
 Descriptors without `FD_CLOEXEC` are inherited. libc lists them and roottask
 validates the list afterwards, so a thread in another part of the program that
 closes one of them during the call can make the spawn fail with `EBADF`. Create

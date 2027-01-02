@@ -13,14 +13,14 @@ SRCS = main.c timers.c sync.c prio-loan.c printf-test.c stdio-exit.c setjmp-test
        notifications.c vfs.c loader-fd-baseline.c timer-overdue.c posix-options.c capgate.c debug-lifetime.c trace-negative.c \
        user-ptr-negative.c sync-gone.c serial-unblock.c leak.c native-io-boundaries.c io-reply-count.c \
        qsort-test.c report.c test-util.c getopt-test.c env-test.c sysconf-test.c malloc-stats-test.c \
-       pte-partial.c pgrp-races.c exec-swap.c exec-signal.c kill-busy.c kill-slow-reap.c exit-unmap.c query-reap.c syschan-fail.c exit-reap.c reply-claim.c xfer-resume.c cap-step.c rcvid-reuse.c remote-ipc.c reply-fault.c shm-past-end.c sticky-reload.c object-release.c msync-fail.c write-undo.c dup-reopen.c loader-exit.c slot-chunk.c thread-exit.c conn-teardown.c tty-owner.c stack-guard.c stack-cache.c map-churn.c exec-path-max.c orphan-hup.c pipe-churn.c crash-storm.c rt-abuse.c shared-text.c soak.c memcap-contend.c yield-steal.c perm.c vi-save-shm.c \
+       pte-partial.c pgrp-races.c exec-swap.c exec-signal.c kill-busy.c kill-slow-reap.c exit-unmap.c query-reap.c syschan-fail.c exit-reap.c reply-claim.c xfer-resume.c cap-step.c rcvid-reuse.c remote-ipc.c reply-fault.c shm-past-end.c sticky-reload.c object-release.c msync-fail.c write-undo.c dup-reopen.c loader-exit.c slot-chunk.c thread-exit.c conn-teardown.c tty-owner.c stack-guard.c stack-cache.c map-churn.c exec-path-max.c orphan-hup.c pipe-churn.c crash-storm.c rt-abuse.c shared-text.c soak.c memcap-contend.c yield-steal.c perm.c vi-save-shm.c spawn-signal.c \
        pci-owner.c name-owner.c
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 # Single-file helper programs built by the rules below, outside the main binary.
 PROBE_OBJS = $(addprefix $(OBJDIR)/, crypttest.o setuid-probe.o preload-probe.o \
                                      sync-ignore.o slow-server.o no-syschan.o \
                                      auxv-probe.o vi-save-reset.o own-malloc.o \
-                                     stack-note.o)
+                                     stack-note.o sigdisp.o)
 PROG = $(BUILD_BASE)/syscall_testing
 CRYPTTEST = $(BUILD_BASE)/crypttest
 
@@ -49,6 +49,7 @@ NO_SYSCHAN = $(BUILD_BASE)/no-syschan
 VI_SAVE_RESET = $(BUILD_BASE)/vi-save-reset
 OWN_MALLOC = $(BUILD_BASE)/own-malloc
 STACK_NOTE = $(BUILD_BASE)/stack-note
+SIGDISP = $(BUILD_BASE)/sigdisp
 AUXV_PROBE = $(BUILD_BASE)/auxv-probe
 AUXV_PROBE_STATIC = $(BUILD_BASE)/auxv-probe-static
 
@@ -59,7 +60,7 @@ PRELOAD_PROBE = $(BUILD_BASE)/preload-probe.so
 
 all: $(PROG) $(CRYPTTEST) $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID) $(PRELOAD_PROBE) \
      $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) $(AUXV_PROBE) $(AUXV_PROBE_STATIC) \
-     $(VI_SAVE_RESET) $(OWN_MALLOC) $(STACK_NOTE) $(RT_LATENCY_TARGETS) \
+     $(VI_SAVE_RESET) $(OWN_MALLOC) $(STACK_NOTE) $(SIGDISP) $(RT_LATENCY_TARGETS) \
      $(LOCK_RANK_STRESS_TARGETS) $(NAMESPACE_ROUNDTRIP_TARGETS)
 
 $(OBJDIR)/%.o: %.c test.h test-util.h inject-reap.h
@@ -117,6 +118,11 @@ $(OWN_MALLOC): $(OBJDIR)/own-malloc.o $(CRT0_O) $(LIBC_SO)
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/own-malloc.o $(LIBC_SO)
 
+$(SIGDISP): $(OBJDIR)/sigdisp.o $(CRT0_O) $(LIBC_SO)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/sigdisp.o $(LIBC_SO)
+
 # The overflow of stack-guard.c on the stack its own note asks for.
 $(STACK_NOTE): $(OBJDIR)/stack-note.o $(OBJDIR)/stack-guard.o $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
@@ -154,6 +160,7 @@ INSTALL_BIN = syscall_testing \
               vi-save-reset \
               own-malloc \
               stack-note \
+              sigdisp \
               auxv-probe \
               auxv-probe-static \
               rt-latency/rt-latency \

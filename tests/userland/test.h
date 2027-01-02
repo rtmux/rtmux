@@ -434,6 +434,7 @@ int pgrp_tty_leave(void);
 int pgrp_exec_hold(void);
 void pgrp_exec_eacces(void);
 void test_exec(void);
+void test_spawn_signal_inherit(void);
 int exec_swap_child(const char *what);
 int exec_swap_report(const char *arg);
 int exec_swap_chain(const char *count);

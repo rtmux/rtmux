@@ -2098,6 +2098,21 @@ void __libc_signal_own_mask(sigset_t *set)
     pthread_mutex_unlock(&state.lock);
 }
 
+/* What a posix_spawn child inherits: the signals ignored now, read under the
+ * lock that guards the dispositions, and the calling thread's mask, as
+ * sigprocmask reports it. Nothing is held: unlike an exec, the caller goes on.
+ */
+void __libc_signal_spawn_state(sigset_t *ignored, sigset_t *mask)
+{
+    sigemptyset(ignored);
+    pthread_mutex_lock(&state.lock);
+    for (int signo = 1; signo <= LIBC_NSIG; signo++)
+        if (state.handlers[signo].sa_handler == SIG_IGN)
+            sigset_set(ignored, signo);
+    mask_of(mask, 1);
+    pthread_mutex_unlock(&state.lock);
+}
+
 /* The jump's hold left by a cancel while the scopes are being left. */
 static void jump_hold_drop(void *arg)
 {

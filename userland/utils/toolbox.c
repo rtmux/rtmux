@@ -1031,6 +1031,37 @@ static int login_tcsetsid(int fd)
     }
 }
 
+/* Start the user's shell, the first program of the session, with the terminal's
+ * signals at their defaults, whatever getty and login ignored on the way.
+ *
+ * Returns 0 or an errno, as posix_spawn.
+ */
+static int login_spawn_shell(pid_t *pid,
+                             const char *shell,
+                             char *const argv[],
+                             char *const envp[])
+{
+    posix_spawnattr_t attr;
+    sigset_t dflt;
+    int err;
+
+    sigemptyset(&dflt);
+    sigaddset(&dflt, SIGINT);
+    sigaddset(&dflt, SIGQUIT);
+    sigaddset(&dflt, SIGTSTP);
+    sigaddset(&dflt, SIGTTIN);
+    sigaddset(&dflt, SIGTTOU);
+    if ((err = posix_spawnattr_init(&attr)) != 0)
+        return err;
+    err = posix_spawnattr_setsigdefault(&attr, &dflt);
+    if (!err)
+        err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    if (!err)
+        err = posix_spawn(pid, shell, NULL, &attr, argv, envp);
+    (void) posix_spawnattr_destroy(&attr);
+    return err;
+}
+
 static int applet_login(int argc, char **argv)
 {
     char name[LOGIN_NAME_MAX + 1] = "";
@@ -1157,7 +1188,7 @@ static int applet_login(int argc, char **argv)
             snprintf(envp[i], n, "%s=%s", vars[i].name, vars[i].value);
         }
         err = i == sizeof(vars) / sizeof(vars[0])
-                  ? posix_spawn(&pid, shell, NULL, NULL, spawn_argv, envp)
+                  ? login_spawn_shell(&pid, shell, spawn_argv, envp)
                   : ENOMEM;
         while (i)
             free(envp[--i]);

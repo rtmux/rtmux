@@ -45,39 +45,9 @@
                   ? (uintptr_t) (a) & MIN_KEY_MASK                      \
                   : KEY_MASK)
 
-/* _posix_spawnattr_t
- *
- * Internal representation of the opaque posix_spawnattr_t. A posix_spawnattr_t
- * is simply a 'void *'. The static initializer POSIX_SPAWNATTR_INIT as well as
- * the posix_spawnattr_init() function will set the contents of the user
- * allocated posix_spawnattr_t object to NULL. An attributes object initialized
- * this way will have the same effect as NULL for the posix_spawnattr_t
- * parameter to posix_spawn() ... that is to use default attributes.
- *
- * Setting non default values for the posix_spawnattr_t object will cause memory
- * to be allocated on the very first _setxxx() call. The address of this
- * allocated memory will be stuffed into the caller provided posix_spawnattr_t
- * object for use in other set calls. This has the effect of making the
- * 'posix_spawnattr_t' object completely opaque to user application as well as
- * requiring only 4 bytes for the 'posix_spawnattr_t' object if default values
- * will be used.
+/* _posix_spawnattr_t, the internal form of the opaque posix_spawnattr_t, is
+ * defined in <sys/posix-spawn.h>: roottask reads it from the spawn request.
  */
-typedef struct {
-    /* the following fields are POSIX mandated */
-    uint32_t flags;
-    pid_t pgrp; /* POSIX */
-
-    struct {
-        sigset_t dflt; /* POSIX */
-        sigset_t mask; /* POSIX */
-    } sig;
-
-    struct {
-        struct sched_param param; /* POSIX */
-        int32_t policy;           /* POSIX */
-    } sched;
-
-} _posix_spawnattr_t;
 
 
 /* internal prototypes */

@@ -1163,7 +1163,9 @@ void *loader_load(void *parm)
     (void) thread_ctl(RTMUX_TCTL_ALIGN_FAULT, &status);
 
     /* SPAWN_SETSIGMASK and SPAWN_SETSIGIGN reach the new image as auxiliary
-     * vector entries (loader_signal_aux); nothing here acts on SPAWN_SETSIGDEF.
+     * vector entries (loader_signal_aux). SPAWN_SETSIGDEF needs nothing here:
+     * the new image starts with every signal at SIG_DFL but those in sigignore,
+     * from which posix_spawn has already taken sigdefault.
      */
 
     if ((fd = connect_attach(0, ROOTTASK_PID, ROOTTASK_CHID, ROOTTASK_COID,
