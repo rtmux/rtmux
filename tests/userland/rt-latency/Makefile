@@ -26,7 +26,7 @@ SPAWN_BSS = spawn-bss-0 spawn-bss-8m
 PROGS = $(BUILD_BASE)/rt-latency $(PROBES:%=$(BUILD_BASE)/%) \
         $(SPAWN_BSS:%=$(BUILD_BASE)/%)
 SRCS = latency.c $(PROBES:%=%.c)
-OBJS = $(SRCS:%.c=$(OBJDIR)/%.o) $(SPAWN_BSS:%=$(OBJDIR)/%.o)
+OBJS = $(SRCS:%.c=$(OBJDIR)/%.o) $(SPAWN_BSS:%=$(OBJDIR)/%.o) $(OBJDIR)/inject-serve.o
 
 all: $(PROGS)
 
@@ -41,7 +41,7 @@ $(SPAWN_BSS:%=$(OBJDIR)/%.o): $(OBJDIR)/%.o: spawn-bss.c
 define probe-ld
 	@mkdir -p $(@D)
 	$(msg) LD $@
-	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(filter $(OBJDIR)/%.o,$^) $(LIBC_SO)
 endef
 
 $(BUILD_BASE)/rt-latency: $(OBJDIR)/latency.o $(CRT0_O) $(LIBC_SO)
@@ -52,6 +52,11 @@ $(PROBES:%=$(BUILD_BASE)/%): $(BUILD_BASE)/%: $(OBJDIR)/%.o $(CRT0_O) $(LIBC_SO)
 
 $(SPAWN_BSS:%=$(BUILD_BASE)/%): $(BUILD_BASE)/%: $(OBJDIR)/%.o $(CRT0_O) $(LIBC_SO)
 	$(probe-ld)
+
+$(OBJDIR)/inject-serve.o: ../inject-serve.c
+	$(rtmux-cc)
+
+$(BUILD_BASE)/irq-latency: $(OBJDIR)/inject-serve.o
 
 clean:
 	$(Q)rm -rf $(BUILD_BASE)
