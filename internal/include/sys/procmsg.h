@@ -635,6 +635,7 @@ enum {
  *   MSYNC_PAGE       a write-back: after a page's write
  *   MSYNC_MERGE      a new size: page looked at, not changed
  *   FILE_POS         a read at the offset: offset read, not stored
+ *   MAP_FD_OBJECT    a MAP of an fd: object found, not yet held
  *   PRIVATIZE_FREES  compare and clear caller's count
  *   UNDO_SPLIT       1: fail next undo isolate, 0: clear
  *
@@ -732,6 +733,7 @@ enum {
     W(PGRP_WINDOW_MSYNC_MERGE, 230)   \
     W(PGRP_WINDOW_FILE_POS, 231)      \
     W(PGRP_WINDOW_OBJECT_DROP, 232)   \
+    W(PGRP_WINDOW_MAP_FD_OBJECT, 233) \
     S(PGRP_DEBUG_FDMEM_RELOCKED, 191) \
     S(PGRP_DEBUG_MAP_HOLD, 192)       \
     S(PGRP_DEBUG_MAP_HELD, 193)       \

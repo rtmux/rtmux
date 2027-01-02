@@ -132,6 +132,11 @@ static unsigned memcap_prot_from_rights(unsigned rights)
     return prot;
 }
 
+/* The object behind fd, for a handle: EOK with a reference on it in *obpp. The
+ * fd's open is found and that reference taken under mem_ocb_lock, so that a
+ * close of the fd meanwhile cannot free the object under the lookup
+ * (vm_find_object).
+ */
 static int memcap_find_fd_object(ioserv_context_t *ctp,
                                  int fd,
                                  unsigned rights,
@@ -150,10 +155,11 @@ static int memcap_find_fd_object(ioserv_context_t *ctp,
 
     info = ctp->info;
     info.coid = fd;
-    funcs = ioserv_binding_funcs(ctp, &info);
-    if (!funcs)
+    mem_ocb_lock();
+    if (ioserv_binding_find(&info, &funcs, &handle) != 0) {
+        mem_ocb_unlock();
         return EBADF;
-    handle = ioserv_ocb(ctp, &info);
+    }
 
     memset(&probe, 0, sizeof(probe));
     probe.i.type = _MEM_MAP;
@@ -164,12 +170,13 @@ static int memcap_find_fd_object(ioserv_context_t *ctp,
     status = devmem_check(funcs, &probe, handle, &object);
     if (status == -1)
         status = devzero_check(funcs, &probe, handle, &object);
-    if (status == -1)
-        return ENODEV;
+    if (status == -1 || (status == EOK && !object))
+        status = ENODEV;
+    if (status == EOK)
+        path_object_clone(object);
+    mem_ocb_unlock();
     if (status != EOK)
         return status;
-    if (!object)
-        return ENODEV;
 
     *obpp = object;
     if (flagsp)
@@ -203,9 +210,10 @@ int vm_handle(ioserv_context_t *ctp,
         if (status != EOK)
             return status;
         status = memcap_ensure(prp_pid);
-        if (status != EOK)
+        if (status != EOK) {
+            path_object_done(object);
             return status;
-        path_object_clone(object);
+        }
         status = ESRCH;
         if ((tmp = memcap_lock(prp_pid)) != NULL) {
             status = rtmux_cap_alloc_context(&tmp->mem_caps, object, flags,

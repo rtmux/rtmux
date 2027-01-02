@@ -104,17 +104,35 @@ static unsigned process_clear_as_bindings(process_t *target)
     return visited;
 }
 
-/* Every process holds one notification_souls reservation for its termination
+/* Every process holds PROC_NOTICE_RESERVES notification_souls reservations, for
+ * two notices that may not be lost for want of a soul. One is its termination
  * notice (PROC_CODE_TERM), which drives roottask's cleanup. Each sender of it
  * goes through sigevent_notification_roottask_reserved, which coalesces to one
- * queued entry per pid, so the one reservation covers them all and none can be
- * lost for want of a soul. The reservation goes with the soul.
+ * queued entry per pid. The other is the kept-signal notice on its system
+ * channel (kext_signal_deliver), of which there is at most one queued too. The
+ * reservations go with the soul.
  */
+#define PROC_NOTICE_RESERVES 2
+
 static void process_soul_free(process_t *prp)
 {
     cred_drop(prp, &prp->cred); /* a create that fails after taking it */
     object_free(NULL, &process_souls, prp);
-    object_unreserve(&notification_souls);
+    object_unreserve_n(&notification_souls, PROC_NOTICE_RESERVES);
+}
+
+/* Take the PROC_NOTICE_RESERVES reservations a new process holds: all of them,
+ * or none.
+ */
+static bool process_notice_reserve(void)
+{
+    for (unsigned i = 0; i < PROC_NOTICE_RESERVES; i++) {
+        if (!object_reserve(&notification_souls)) {
+            object_unreserve_n(&notification_souls, i);
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Allocate a process, create its address space, inherit the parent's
@@ -152,10 +170,10 @@ void kext_process_create(void *data)
     kspinlock_unlock(&process_vector_slock);
 
     status = ENOMEM;
-    if (!object_reserve(&notification_souls))
+    if (!process_notice_reserve())
         goto fail_parent;
     if (!(prp = object_alloc(NULL, &process_souls))) {
-        object_unreserve(&notification_souls);
+        object_unreserve_n(&notification_souls, PROC_NOTICE_RESERVES);
         goto fail_parent;
     }
 
@@ -593,7 +611,8 @@ void kext_process_destroy(void *data)
     cap_revoke_object_all_tables(prp);
     if (!inject_process_soul_hold(prp, pid))
         object_free(NULL, &process_souls, prp);
-    object_unreserve(&notification_souls); /* see process_soul_free */
+    /* See process_soul_free. */
+    object_unreserve_n(&notification_souls, PROC_NOTICE_RESERVES);
     SETKSTATUS(act, 1);
 }
 
@@ -1458,7 +1477,20 @@ void kext_reparent(void *data)
  * found from the pid in one connobj_rcu section with the delivery: a process
  * may destroy its system channel at any moment. Status: EOK delivered or
  * queued, ESRCH no process or a channel being destroyed, ENXIO no system
- * channel, EAGAIN no notification free; the caller keeps an undelivered signal.
+ * channel, EAGAIN not queued for want of a soul; the caller keeps the signal.
+ *
+ * A signal that cannot be queued is replaced by the process's kept-signal
+ * notice, a signal notification for signal 0 drawn from the reservation the
+ * process holds for it (process_notice_reserve) and folded into one entry while
+ * it waits. Its libc asks roottask for the kept signals when the notice comes
+ * (_PROC_SYSCHAN again). The one reservation covers it because the notice is
+ * only ever queued on the registered system channel, which cannot be replaced
+ * while registered (kext_proc_register_syschan): detaching the channel frees it
+ * with the queued signals, and destroying the channel drains it; roottask makes
+ * the delivery and the detach under one lock, the process's. A notice that
+ * cannot be queued either, which the reservation rules out, gives ENOMEM, and
+ * the signal is not kept: kept with no notice, it would hold every later signal
+ * back until an exec.
  */
 void kext_signal_deliver(void *arg)
 {
@@ -1494,6 +1526,27 @@ void kext_signal_deliver(void *arg)
     status = chp ? notification_deliver(chp, prio, _NOTIFICATION_CODE_SIGNAL,
                                         (uintptr_t) value, 0, 0, NULL)
                  : ENXIO;
+    if (status == EAGAIN) {
+        /* At the ordinary signals' priority, whatever signo's: the notice
+         * stands for every signal kept from here on, and at a terminal signal's
+         * priority it would be taken ahead of ordinary signals queued before it
+         * (a SIGCONT kept behind it ahead of a queued SIGSTOP). A terminal
+         * signal kept this way so loses its raised priority.
+         */
+        status = notification_deliver(chp, RTMUX_PRIO_SERVER,
+                                      _NOTIFICATION_CODE_SIGNAL,
+                                      _NOTIFICATION_SIGNAL_KEPT, 0,
+                                      NOTIFICATION_DELIVER_RESERVED_FLAG, NULL);
+
+        /* A channel whose destroy began since the first try (ESRCH) leaves the
+         * process with none, so the signal is kept as one sent a moment later
+         * would be (ENXIO), for the next channel registered.
+         */
+        if (status == EOK || status == ESRCH)
+            status = EAGAIN;
+        else if (status == EAGAIN)
+            status = ENOMEM;
+    }
     rcu_read_unlock(&connobj_rcu);
     process_unpin(prp);
     if (status == EOK)

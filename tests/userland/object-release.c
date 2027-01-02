@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -36,6 +37,7 @@
 
 #define OR_CTL "/object-release-ctl"
 #define OR_SHM "/object-release-shm"
+#define MC_SHM "/map-close-shm"
 /* A file of the boot image, which is there before romfs is mounted, and which
  * is read-only, so that private mappings of a file share one object. No program
  * maps this one.
@@ -192,4 +194,89 @@ int test_object_release(void)
     int ret = object_release_case(false);
 
     return ret ? ret : object_release_case(true);
+}
+
+/* map_close: a MAP of a descriptor while another thread of the caller closes
+ * it. roottask found the descriptor's object from its open and only then took a
+ * reference on it. Held between the two (PGRP_WINDOW_MAP_FD_OBJECT), the close
+ * dropped the open's reference, the last one of an unlinked object, and freed
+ * it, and the MAP went on with freed memory: a CONFIG_DEBUG_INJECT roottask
+ * halts in object_done. A SIGKILL of a process in its MAP closes the
+ * descriptor the same way. The close now waits until the MAP holds the object,
+ * so the mapping is made, and the object goes with it.
+ */
+struct mc_map {
+    int fd;
+    void *p;
+    int err;
+};
+
+static void *mc_map_thread(void *arg)
+{
+    struct mc_map *m = arg;
+
+    m->p = mmap(NULL, OR_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, m->fd, 0);
+    m->err = m->p == MAP_FAILED ? errno : 0;
+    return NULL;
+}
+
+int test_map_close(void)
+{
+    const char *name = "map_close";
+    struct mc_map m = {.fd = -1, .p = MAP_FAILED};
+    char detail[128];
+    pthread_t t;
+    bool inside, used = false;
+    int rc, ret = 0;
+
+    (void) shm_unlink(MC_SHM);
+    m.fd = shm_open(MC_SHM, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (m.fd == -1 || or_size(m.fd) == -1 || shm_unlink(MC_SHM) != 0) {
+        snprintf(detail, sizeof detail, "fixture: fd %d: %s", m.fd, strerror(errno));
+        test_fail(name, detail);
+        goto out;
+    }
+    if (!test_window_arm(PGRP_WINDOW_MAP_FD_OBJECT, OR_HOLD_MS)) {
+        ret = TC_EXIT_SKIP;
+        goto out;
+    }
+    if (pthread_create(&t, NULL, mc_map_thread, &m) != 0) {
+        test_fail(name, "pthread_create failed");
+        goto out;
+    }
+    if (!test_window_held(PGRP_WINDOW_MAP_FD_OBJECT, OR_WAIT_MS / 5)) {
+        (void) pthread_join(t, NULL);
+        test_fail(name, "the MAP never reached the window");
+        goto out;
+    }
+
+    /* Sent while the MAP is held: without the MAP's reference, its open's was
+     * the object's last, and the close freed it inside the hold.
+     */
+    inside = test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_MAP_FD_OBJECT);
+    rc = close(m.fd);
+    m.fd = -1;
+    snprintf(detail, sizeof detail, "window open at the close %d, close returned %d: %s", inside, rc,
+             rc ? strerror(errno) : "");
+    check(inside && rc == 0, "map_close: the descriptor closed during the held MAP", detail);
+
+    (void) pthread_join(t, NULL);
+    if (m.p != MAP_FAILED) {
+        volatile unsigned char *v = m.p;
+
+        v[0] = 1;
+        v[OR_PAGE - 1] = 2;
+        used = v[0] == 1 && v[OR_PAGE - 1] == 2 && munmap(m.p, OR_PAGE) == 0;
+        m.p = MAP_FAILED;
+    }
+    snprintf(detail, sizeof detail, "mmap errno %d, page used and unmapped %d", m.err, used);
+    check(m.err == 0 && used, name, detail);
+out:
+    (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    if (m.p != MAP_FAILED)
+        (void) munmap(m.p, OR_PAGE);
+    if (m.fd != -1)
+        (void) close(m.fd);
+    (void) shm_unlink(MC_SHM);
+    return ret;
 }

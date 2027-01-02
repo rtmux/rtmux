@@ -95,6 +95,16 @@ int ioserv_check_perm(ioserv_context_t *ctp,
                       gid_t gid,
                       unsigned want);
 void *ioserv_ocb(ioserv_context_t *ctp, struct _msg_info *info);
+/* The functions (*funcs) and ocb (*ocb) of the binding info names, from one
+ * lookup: 0, or -1 if there is none. Nothing keeps the ocb once the lookup
+ * returns: a caller that is not handling a message on that binding, such as one
+ * that works on a descriptor a request names, must exclude the binding's close
+ * by a lock of its own while it uses the ocb. Not exported by libc.so: roottask
+ * links libc.a.
+ */
+int ioserv_binding_find(struct _msg_info *info,
+                        const ioserv_ops_t **funcs,
+                        void **ocb);
 const ioserv_ops_t *ioserv_binding_funcs(ioserv_context_t *ctp,
                                                  struct _msg_info *info);
 int ioserv_unbind(struct _msg_info *rep);

@@ -50,6 +50,9 @@ __hidden int ioserv_backend_msgreadv(ioserv_context_t *ctp,
                                      int offset);
 
 __hidden void *_ioserv_ocb(ioserv_context_t *ctp, struct _msg_info *info);
+__hidden int _ioserv_binding_find(struct _msg_info *info,
+                                  const ioserv_ops_t **funcs,
+                                  void **ocb);
 __hidden const ioserv_ops_t *_ioserv_binding_funcs(ioserv_context_t *ctp,
                                                    struct _msg_info *info);
 __hidden int _ioserv_unbind(struct _msg_info *rep);

@@ -57,11 +57,14 @@ void *_ioserv_handle(struct _msg_info *rep,
     int scoid, tmp;
     int lidx;
     int lock, check_cap;
+    struct _ioserv_binding_copy *copy;
     struct _ioserv_handle_entry **newlists;
 
     lock = type & _IOSERV_HANDLE_LOCK;
     check_cap = type & _IOSERV_HANDLE_CHECK_CAP;
-    type &= ~(_IOSERV_HANDLE_LOCK | _IOSERV_HANDLE_CHECK_CAP);
+    copy = (type & _IOSERV_HANDLE_COPY) ? handle : NULL;
+    type &=
+        ~(_IOSERV_HANDLE_LOCK | _IOSERV_HANDLE_CHECK_CAP | _IOSERV_HANDLE_COPY);
 
     if (type == _IOSERV_HANDLE_SET && handle == (void *) -1) {
         errno = EINVAL;
@@ -340,6 +343,10 @@ void *_ioserv_handle(struct _msg_info *rep,
     }
 
     handle = p->handle;
+    if (copy && type == _IOSERV_HANDLE_FIND) {
+        copy->funcs = ((struct binding *) handle)->funcs;
+        copy->ocb = ((struct binding *) handle)->ocb;
+    }
     __mutex_unlock(&_ioserv_io_table.mutex);
     return handle;
 }

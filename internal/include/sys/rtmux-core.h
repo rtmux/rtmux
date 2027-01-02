@@ -198,9 +198,12 @@ struct _sched_info {
 #define _NOTIFICATION_CODE_NET_DETACH (-38)  /* value - coid */
 #define _NOTIFICATION_CODE_PROC_TERMINATED \
     (-39) /* value - terminated process pid */
-#define _NOTIFICATION_CODE_SIGNAL               \
-    (-40) /* value - signo | (sender_pid << 16) \
-           */
+/* value - signo | (sender_pid << 32); signo 0 (_NOTIFICATION_SIGNAL_KEPT) is
+ * the kept-signal notice: signals that could not be queued wait in roottask,
+ * which hands them over to a second _PROC_SYSCHAN of the same channel.
+ */
+#define _NOTIFICATION_CODE_SIGNAL (-40)
+#define _NOTIFICATION_SIGNAL_KEPT 0
 
 #define _NOTIFICATION_CODE_MINAVAIL 0 /* RTMux never uses this range */
 #define _NOTIFICATION_CODE_MAXAVAIL 127

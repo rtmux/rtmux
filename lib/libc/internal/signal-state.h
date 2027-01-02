@@ -85,6 +85,12 @@ void __libc_signal_thread_exit(void) __hidden;
  */
 void __libc_signal_notification_recv(int signo, pid_t sender) __hidden;
 
+/* Called by the system thread with the signals roottask kept for want of room
+ * on the system channel (signal n at bit n, one sender for all), which it takes
+ * on the kept-signal notice; each is received as by the call above.
+ */
+void __libc_signal_kept(uint64_t sigs, pid_t sender) __hidden;
+
 /* Synchronous in-thread dispatch. Used by kill() of the caller and
  * pthread_kill() of another thread: runs the registered handler from the
  * calling thread, under the standard POSIX semantics (block sig during the

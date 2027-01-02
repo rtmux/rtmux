@@ -17,6 +17,14 @@
  * failure of the helper's next allocation from the channel or the thread pool,
  * which the new image's start-up is the next to make. A start-up that ignored
  * the failure would run main and exit 0.
+ *
+ * signal_kept_when_full: a signal whose notification the system channel has no
+ * room for is kept, not lost, and reaches the process once it takes signals
+ * again. A helper's SIGUSR1 handler holds its system thread, the one receiver
+ * of its channel; the failure of the helper's next notification allocation is
+ * armed and SIGUSR2 sent, which then has no receiver waiting and no soul to be
+ * queued with. Once the handler is let go, the helper's SIGUSR2 handler must
+ * run. A roottask that drops the signal gives no SIGUSR2 at all.
  */
 
 #include <errno.h>
@@ -51,12 +59,44 @@ int syschan_exec_child(void)
     return 126;
 }
 
-/* Spawn the helper with its standard input reading *gate and its standard error
- * writing *err: 0, or the error that stopped it.
+/* --signal-full-child: SIGUSR1's handler says 'h' and waits for the parent's
+ * byte, holding the system thread; SIGUSR2's says '2'. Main says 'r' once both
+ * are installed and waits for the parent to end it.
  */
-static int syschan_spawn(pid_t *pid, int *gate, int *err)
+static void signal_full_hold(int signo)
 {
-    char *argv[] = {"syscall_testing", "--syschan-exec", NULL};
+    char c;
+
+    (void) signo;
+    if (write(STDERR_FILENO, "h", 1) == 1)
+        (void) read(STDIN_FILENO, &c, 1);
+}
+
+static void signal_full_second(int signo)
+{
+    (void) signo;
+    (void) write(STDERR_FILENO, "2", 1);
+}
+
+int signal_full_child(void)
+{
+    struct sigaction hold = {.sa_handler = signal_full_hold};
+    struct sigaction second = {.sa_handler = signal_full_second};
+
+    if (sigaction(SIGUSR1, &hold, NULL) != 0 ||
+        sigaction(SIGUSR2, &second, NULL) != 0 ||
+        write(STDERR_FILENO, "r", 1) != 1)
+        return 125;
+    for (;;)
+        (void) pause();
+}
+
+/* Spawn the helper run as mode with its standard input reading *gate and its
+ * standard error writing *err: 0, or the error that stopped it.
+ */
+static int syschan_spawn(const char *mode, pid_t *pid, int *gate, int *err)
+{
+    char *argv[] = {"syscall_testing", (char *) mode, NULL};
     posix_spawn_file_actions_t fa;
     int in[2], out[2], rc;
 
@@ -144,7 +184,7 @@ int syschan_start_failure(void)
         snprintf(name, sizeof name,
                  "an image whose start-up %s exits 127 before main",
                  steps[i].step);
-        if ((rc = syschan_spawn(&pid, &gate, &errfd)) != 0) {
+        if ((rc = syschan_spawn("--syschan-exec", &pid, &gate, &errfd)) != 0) {
             snprintf(detail, sizeof detail, "the helper did not spawn: %s",
                      strerror(rc));
             test_fail(name, detail);
@@ -178,5 +218,50 @@ int syschan_start_failure(void)
                   !strcmp(err, steps[i].line),
               name, detail);
     }
+    return 0;
+}
+
+int signal_kept_when_full(void)
+{
+    static const char name[] =
+        "a signal the system channel has no room for is delivered later";
+    int gate = -1, errfd = -1, rc, armed = -1, consumed = 0, st;
+    bool held = false, sent = false, released = false, got = false;
+    char pidarg[16], detail[256], c = 0;
+    pid_t pid;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if ((rc = syschan_spawn("--signal-full-child", &pid, &gate, &errfd)) != 0) {
+        snprintf(detail, sizeof detail, "the helper did not spawn: %s",
+                 strerror(rc));
+        test_fail(name, detail);
+        return 0;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
+
+    /* Hold the system thread in SIGUSR1's handler, then have the next
+     * notification for the helper fail to allocate: SIGUSR2's.
+     */
+    if (test_read_full(errfd, &c, 1, SYSCHAN_WAIT_MS) && c == 'r' &&
+        kill(pid, SIGUSR1) == 0 &&
+        test_read_full(errfd, &c, 1, SYSCHAN_WAIT_MS) && c == 'h') {
+        held = true;
+        armed = inject_run("fail-alloc", "notification", pidarg);
+        sent = armed == 0 && kill(pid, SIGUSR2) == 0;
+        consumed = inject_run("alloc-status", "consumed", NULL) == 0;
+        (void) inject_run("fail-alloc", "notification", INJECT_PID_NONE);
+        released = write(gate, "x", 1) == 1;
+        got = released && test_read_full(errfd, &c, 1, SYSCHAN_WAIT_MS) &&
+              c == '2';
+    }
+    (void) close(gate);
+    (void) test_kill_reap_ms(pid, &st, SYSCHAN_WAIT_MS);
+    (void) close(errfd);
+    snprintf(detail, sizeof detail,
+             "handler held %d, arm %d, kill sent %d, failure delivered %d, "
+             "released %d, SIGUSR2 handled %d (last byte '%c')",
+             held, armed, sent, consumed, released, got, c ? c : '-');
+    check(held && sent && consumed && got, name, detail);
     return 0;
 }

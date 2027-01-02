@@ -1472,6 +1472,21 @@ static void drain_sync(int sync, int own)
     }
 }
 
+/* Mark signo pending, from sender. A stop signal discards a pending SIGCONT,
+ * and a SIGCONT the stops staged or pending (POSIX 2.4.1, 2.4.3). Caller holds
+ * state.lock.
+ */
+static void pending_add_locked(int signo, pid_t sender)
+{
+    if (signo == SIGCONT) {
+        discard_stops_locked();
+    } else if (default_is_stop(signo)) {
+        sigset_clr(&state.pending, SIGCONT);
+    }
+    sigset_set(&state.pending, signo);
+    state.pending_pid[signo] = sender;
+}
+
 /* Notification from the system thread. Marks the signal pending and either
  * delivers immediately (unblocked) or leaves it for a future sigprocmask()
  * unblock.
@@ -1512,20 +1527,25 @@ void __libc_signal_notification_recv(int signo, pid_t sender)
     }
 
     pthread_mutex_lock(&state.lock);
-
-    /* A stop signal discards a pending SIGCONT and the reverse (POSIX 2.4.3).
-     */
-    if (signo == SIGCONT) {
-        discard_stops_locked();
-    } else if (default_is_stop(signo)) {
-        sigset_clr(&state.pending, SIGCONT);
-    }
-    sigset_set(&state.pending, signo);
-    state.pending_pid[signo] = sender;
+    pending_add_locked(signo, sender);
     drain();
     if (take_stop_req_locked())
         return;
     pthread_mutex_unlock(&state.lock);
+}
+
+/* A set of signals roottask kept, signal n at bit n, less the stops a SIGCONT
+ * among them cancels. A stop and a SIGCONT both in it came in one set whose
+ * order is not known (roottask discards the older of the two whenever it knows
+ * which). SIGCONT wins: delivered in turn, the stop would stop the process and
+ * the SIGCONT would find nothing to continue, leaving it stopped for good.
+ */
+static uint64_t kept_resolve(uint64_t sigs)
+{
+    if (sigs & (1ULL << SIGCONT))
+        sigs &= ~((1ULL << SIGSTOP) | (1ULL << SIGTSTP) | (1ULL << SIGTTIN) |
+                  (1ULL << SIGTTOU));
+    return sigs;
 }
 
 /* The signals sent to this image before it had a system channel, among them
@@ -1547,21 +1567,11 @@ int __libc_signal_carried(uint64_t sigs, pid_t sender)
 
     if (!sigs)
         return 0;
-
-    /* A stop and a SIGCONT both here came in one set whose order is not known
-     * (roottask discards the older of the two whenever it knows which). SIGCONT
-     * wins: delivered in turn, the stop would stop the process and the SIGCONT
-     * would find nothing to continue, leaving it stopped for good.
-     */
-    if (sigs & (1ULL << SIGCONT))
-        sigs &= ~((1ULL << SIGSTOP) | (1ULL << SIGTSTP) | (1ULL << SIGTTIN) |
-                  (1ULL << SIGTTOU));
+    sigs = kept_resolve(sigs);
     pthread_mutex_lock(&state.lock);
     for (int signo = 1; signo < NSIG; signo++) {
-        if (!(sigs & (1ULL << signo)))
-            continue;
-        sigset_set(&state.pending, signo);
-        state.pending_pid[signo] = sender;
+        if (sigs & (1ULL << signo))
+            pending_add_locked(signo, sender);
     }
     state.carrying = 1;
     drain();
@@ -1569,6 +1579,52 @@ int __libc_signal_carried(uint64_t sigs, pid_t sender)
     stop = state.stop_req != 0;
     pthread_mutex_unlock(&state.lock);
     return stop;
+}
+
+/* The signals roottask kept while this image's system channel had no room for
+ * them, taken on the kept-signal notice by the system thread, as if they had
+ * come on the channel in the notice's place. All but a SIGSTOP are marked
+ * pending before any handler runs: roottask no longer holds them, and a handler
+ * that execs (or runs while another thread does) must find them in the pending
+ * set the exec carries. A SIGSTOP stops the process at once, as when received,
+ * with the others pending. A stopped process runs no handler, so there each is
+ * received in turn, a SIGCONT last, which continues the process and delivers
+ * the others.
+ */
+void __libc_signal_kept(uint64_t sigs, pid_t sender)
+{
+    int stop = 0;
+
+    sigs = kept_resolve(sigs);
+    if (state.stopped) {
+        for (int signo = 1; signo < NSIG; signo++) {
+            if (signo != SIGCONT && (sigs & (1ULL << signo)))
+                __libc_signal_notification_recv(signo, sender);
+        }
+        if (sigs & (1ULL << SIGCONT))
+            __libc_signal_notification_recv(SIGCONT, sender);
+        return;
+    }
+
+    pthread_mutex_lock(&state.lock);
+    for (int signo = 1; signo < NSIG; signo++) {
+        if (!(sigs & (1ULL << signo)))
+            continue;
+        if (signo == SIGSTOP)
+            stop = 1; /* it acts whatever the mask says, as received */
+        else
+            pending_add_locked(signo, sender);
+    }
+
+    /* A SIGSTOP stops the process with the others pending, delivered once it is
+     * continued.
+     */
+    if (stop && jobctl_stop_locked(SIGSTOP))
+        return;
+    drain();
+    if (take_stop_req_locked())
+        return;
+    pthread_mutex_unlock(&state.lock);
 }
 
 /* Wait until a stop __libc_signal_carried left has taken effect, now that the
