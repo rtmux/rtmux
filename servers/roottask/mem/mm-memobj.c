@@ -257,8 +257,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
     pq = index_seek(obp, qstart);
 
     while (pq) {
-        struct pa_quantum *advance_pq; /* default: pq for next iter */
-
         pa_pq_node(pq, &nd);
         if (!(nd.flags & PAQ_FLAG_INUSE)) {
             log_stale_pmem(obp, pq, "del_end");
@@ -286,15 +284,9 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
         }
         this_start = max_uint(run_start, qstart);
         this_end = min_uint(run_end, qend);
-
-        /* Default: after this iteration, advance prev_pq=pq, pq=next. Some
-         * branches below may "stay in place" by setting advance_pq=NULL
-         * (handled via flag below).
-         */
-        advance_pq = pq;
+        next = (struct pa_quantum *) nd.next;
 
         if (this_start < this_end) {
-            next = (struct pa_quantum *) nd.next;
             skip = this_start - run_start;
             num = this_end - this_start;
             if (nd.blk == PAQ_BLK_FAKE) {
@@ -353,7 +345,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     index_drop(obp, run_start);
                     index_add(obp, tmp, this_end);
                     pa_free_fake(pq);
-                    advance_pq = NULL; /* prev_pq unchanged; resume at tmp */
                 } else if (skip == 0) {
                     /* Freeing the whole thing — unlink before the free so a
                      * later walker never sees a freed chain head (matches the
@@ -362,7 +353,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     chain_link_after(obp, prev_pq, next);
                     index_drop(obp, run_start);
                     pa_free_fake(pq);
-                    advance_pq = NULL; /* stay (prev_pq doesn't move) */
                 } else {
                     /* Keeping a bit at the start. */
                     pa_pq_set_run(pq, (int) skip);
@@ -390,7 +380,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                      */
                     chain_link_after(obp, prev_pq, next);
                     pa_free(pq, num, 0);
-                    advance_pq = NULL;
                     goto freed;
                 }
                 pa_free(pq + skip, num, 0);
@@ -403,42 +392,35 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                     pa_pq_set_inuse_qpos(tmp, this_end);
                     index_add(obp, tmp, this_end);
                 } else if (this_end < run_end) {
-                    /* Keeping a bit at the end: the original pq run head was
-                     * just pa_free()'d, and the kept tail moves to tmp = pq +
-                     * num (linked after prev_pq above). The advance MUST NOT
-                     * use the freed original pq: advance_pq still points at it
-                     * (captured before the free), and `pq = tmp` is dead
-                     * because the advance block below reads advance_pq, not pq.
-                     * Reading pa_pq_inuse_next(freed pq) returns garbage and
-                     * walks del_end off into freed/recycled memory — the
-                     * stale-pmem UAF. advance_pq = NULL resumes from prev_pq,
-                     * whose next is tmp.
+                    /* Keeping a bit at the end: the head of the run was just
+                     * freed, and the kept tail takes its place on the list.
                      */
                     chain_link_after(obp, prev_pq, pq + num);
                     pa_pq_set_inuse_next(pq + num, next);
                     pa_pq_set_inuse_qpos(pq + num, this_end);
                     index_add(obp, pq + num, this_end);
-                    advance_pq = NULL;
                 }
 
                 /* Keep-start (skip != 0, this_end >= run_end) needs no fix-up
                  * here: for a real quantum _pa_free() already shrank pq's run
                  * to the kept front and made the freed tail its own run, and pq
-                 * stays the run head with its next intact, so the default
-                 * advance (advance_pq = pq) is correct. (The fake-quantum
+                 * stays the run head with its next intact. (The fake-quantum
                  * branch must do the shrink itself because pa_free_fake() does
                  * not.)
                  */
             }
         }
     freed:
-        if (advance_pq) {
-            prev_pq = advance_pq;
-            pq = pa_pq_inuse_next(advance_pq);
-        } else {
-            /* prev_pq stays; pq advances to whatever's now linked after it. */
-            pq = (prev_pq) ? pa_pq_inuse_next(prev_pq) : obp->mem.mm.pmem;
-        }
+        /* The runs are in offset order: one that reaches the end of the range
+         * is the last to hold any of it. So no run that was split goes on from
+         * here, and next, read under this hold of the object lock, is still
+         * what follows. pq itself may be freed: it is not read again.
+         */
+        if (run_end >= qend)
+            break;
+        if (run_start < qstart)
+            prev_pq = pq; /* its front is kept */
+        pq = next;
     }
 
     if (!obp->mem.mm.pmem) {
@@ -464,7 +446,7 @@ static int pq_insert(path_object_t *obp,
     struct pa_quantum *prev;    /* used inside the run-chain build below */
     struct pa_quantum *new;
     struct pa_pq_node ins_nd = {0}; /* the fields of ins */
-    struct pa_pq_node nd;           /* the fields of the new run's quantum */
+    struct pa_pq_node nd;           /* the fields of the new run */
     unsigned hole_start;
     unsigned hole_end;
     unsigned this_start;
@@ -511,12 +493,12 @@ static int pq_insert(path_object_t *obp,
             new = func(obp, this_end - this_start, d);
             if (!new)
                 return ENOMEM;
-            pa_pq_node(new, &nd);
-            CRASHCHECK(!(nd.flags & PAQ_FLAG_INUSE));
             chain_link_after(obp, prev_pq, new);
             nruns = 0;
             do {
-                pa_pq_set_inuse_qpos(new, this_start);
+                /* The last of the new runs is linked to ins. */
+                pa_pq_place(new, this_start, ins, &nd);
+                CRASHCHECK(!(nd.flags & PAQ_FLAG_INUSE));
                 /* A run alone on the list, as in most objects, is its head. */
                 if (nruns % PMEM_INDEX_STRIDE == 0 && (nruns || prev_pq || ins))
                     index_add(obp, new, this_start);
@@ -524,10 +506,7 @@ static int pq_insert(path_object_t *obp,
                 this_start += (unsigned) nd.run;
                 prev = new;
                 new = (struct pa_quantum *) nd.next;
-                if (new)
-                    pa_pq_node(new, &nd);
             } while (new);
-            pa_pq_set_inuse_next(prev, ins);
             seen = NULL; /* func ran: read ins again before following it */
             /* prev is now the last quantum in the inserted run. */
             prev_pq = prev;
@@ -667,7 +646,7 @@ int memobj_pmem_walk(
     size_t start;
     size_t end;
     unsigned steps = 0;
-    bool called; /* func ran, and may have split pq or linked a run after it */
+    bool called; /* func ran */
     int r;
 
     /* Pre-U-mode-flip this loop walked a "pa_quantum **owner" chain ("pq =
@@ -754,7 +733,11 @@ int memobj_pmem_walk(
         }
         if (qnext <= qstart)
             index_passed(obp, pq, nd.qpos, ++steps);
-        pq = called ? pa_pq_inuse_next(pq) : (struct pa_quantum *) nd.next;
+        if (qnext > qend)
+            break; /* the next run is past the range: do not ask for it */
+        /* func may have split pq or linked a run after it. */
+        pq = called && !(flags & MPW_KEEPS) ? pa_pq_inuse_next(pq)
+                                            : (struct pa_quantum *) nd.next;
         qpos = qnext;
     }
     return EOK;

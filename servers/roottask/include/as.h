@@ -314,6 +314,8 @@ extern int memobj_offset_check(path_object_t *, off64_t, uint64_t);
 #define MPW_HOLES 0x01
 #define MPW_PHYS 0x02
 #define MPW_SYSRAM 0x04
+/* The function neither changes the list nor lets go of the object lock. */
+#define MPW_KEEPS 0x08
 
 extern int memobj_pmem_walk(
     int,

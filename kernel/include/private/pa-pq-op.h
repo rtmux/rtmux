@@ -61,6 +61,11 @@ static inline int pa_pq_range_in_array(uintptr_t base,
  */
 #define PA_PQ_RANGE_MAX 256u
 
+/* ... and of one that both gives the flags and changes them, which does twice
+ * the work for each.
+ */
+#define PA_PQ_RANGE_BOTH_MAX (PA_PQ_RANGE_MAX / 2)
+
 /* One quantum's fields a chain walk reads, in one call (PA_PQ_GET_NODE). */
 struct pa_pq_node {
     uintptr_t next; /* u.inuse.next */
@@ -77,7 +82,10 @@ enum pa_pq_op_code {
     PA_PQ_GET_RUN,      /* result = (int32_t) pq->run  (sign-extended) */
     PA_PQ_SET_RUN,      /* pq->run = (int32_t) set */
     PA_PQ_GET_INUSE_QPOS, /* result = pq->u.inuse.qpos */
-    PA_PQ_SET_INUSE_QPOS, /* pq->u.inuse.qpos = (uint32_t) set */
+    PA_PQ_SET_INUSE_QPOS, /* node = the fields before the write, as GET_NODE;
+                             pq->u.inuse.qpos = (uint32_t) set; when clr is not
+                             0 and u.inuse.next is NULL, u.inuse.next = clr
+                             */
     PA_PQ_GET_INUSE_NEXT, /* result = (uintptr_t) pq->u.inuse.next */
     PA_PQ_SET_INUSE_NEXT, /* pq->u.inuse.next = (struct pa_quantum *) set */
     PA_PQ_GET_FAKE_PADDR, /* result = ((pa_quantum_fake *) pq)->paddr (only when
@@ -99,7 +107,10 @@ enum pa_pq_op_code {
     PA_PQ_MODIFY_FLAGS_RANGE, /* for each pq[i] whose flags have (flags & tmask)
                                  == tval: flags = (flags & ~clr) | set;
                                  result = how many matched the test and
-                                 were written
+                                 were written. With a buf (and n at most
+                                 PA_PQ_RANGE_BOTH_MAX), buf[i] = flags of
+                                 pq[i] before the change; EFAULT, and nothing
+                                 changed, if it is not all writable
                                  */
 };
 
@@ -107,14 +118,14 @@ struct kcall_args_pa_pq_op {
     struct pa_quantum *pq;
     unsigned op;      /* enum pa_pq_op_code */
     uintptr_t set;    /* in: bits to set / value to write */
-    uintptr_t clr;    /* in: bits to clear (MODIFY ops only) */
+    uintptr_t clr;    /* in: bits to clear (MODIFY), next (SET_INUSE_QPOS) */
     uintptr_t result; /* out */
 
-    struct pa_pq_node node; /* out: GET_NODE only */
+    struct pa_pq_node node; /* out: GET_NODE and SET_INUSE_QPOS */
 
     /* Range ops only; the ops above neither read nor write them. */
     size_t n;        /* in: quanta from pq */
-    uint16_t *buf;   /* in: GET_FLAGS_RANGE destination */
+    uint16_t *buf;   /* in: where flags go, or NULL (MODIFY_FLAGS_RANGE) */
     uintptr_t tmask; /* in: MODIFY_FLAGS_RANGE: flag bits that are tested */
     uintptr_t tval;  /* in: ... and the value they must have */
 };

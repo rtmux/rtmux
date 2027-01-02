@@ -1130,6 +1130,46 @@ static unsigned pqt_flags(char *pq, size_t i)
                                                        : ~0u;
 }
 
+/* One single-quantum op on pq; *node takes the fields it gives back. */
+static long pqt_one(void *pq,
+                    unsigned op,
+                    uintptr_t set,
+                    uintptr_t clr,
+                    struct pa_pq_node *node)
+{
+    struct kcall_args_pa_pq_op k;
+    long rc;
+
+    memset(&k, 0, sizeof k);
+    k.pq = (struct pa_quantum *) pq;
+    k.op = op;
+    k.set = set;
+    k.clr = clr;
+    rc = syscall_priv(__KSYS_PRIV_PA_PQ_OP, &k);
+    *node = k.node;
+    return pqt_err(rc);
+}
+
+/* Setting the position of quantum pq (its next is NULL and its run is run)
+ * gives the fields from before, and links it to the quantum named with it only
+ * while it has no next. Leaves its next NULL.
+ */
+static bool pqt_place_ok(void *pq, int run, uintptr_t link)
+{
+    struct pa_pq_node nd;
+
+    return pqt_one(pq, PA_PQ_SET_INUSE_QPOS, 7, 0, &nd) == 0 && nd.next == 0 &&
+           nd.run == run && pqt_one(pq, PA_PQ_GET_NODE, 0, 0, &nd) == 0 &&
+           nd.next == 0 && nd.qpos == 7 &&
+           pqt_one(pq, PA_PQ_SET_INUSE_QPOS, 8, link, &nd) == 0 &&
+           nd.next == 0 && nd.qpos == 7 && nd.run == run &&
+           pqt_one(pq, PA_PQ_SET_INUSE_QPOS, 9, link + PQT_SIZE, &nd) == 0 &&
+           nd.next == link && nd.qpos == 8 &&
+           pqt_one(pq, PA_PQ_GET_NODE, 0, 0, &nd) == 0 && nd.next == link &&
+           nd.qpos == 9 && nd.run == run &&
+           pqt_one(pq, PA_PQ_SET_INUSE_NEXT, 0, 0, &nd) == 0;
+}
+
 int capgate_child_pa_pq_range(void)
 {
     enum { N = PA_PQ_RANGE_MAX };
@@ -1207,6 +1247,36 @@ int capgate_child_pa_pq_range(void)
         goto out;
     }
 
+    /* A change with a buffer gives the flags from before it, for the quanta the
+     * test leaves alone too: only 5 and 9 have the other flag.
+     */
+    memset(got, 0xa5, sizeof got);
+    if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, 16, got, 0, PQT_FLAG_ALT,
+                  PQT_FLAG_ALT, PQT_FLAG_ALT, &res) != 0 ||
+        res != 2 || got[16] != 0xa5a5) {
+        ret = 20;
+        goto out;
+    }
+    for (i = 0; i < 16; i++) {
+        unsigned was =
+            before[i] | (i == 5 || i == 9 ? PQT_FLAG_ALT : PQT_FLAG);
+
+        if (got[i] != was || pqt_flags(pq, i) != (was & ~PQT_FLAG_ALT)) {
+            ret = 21;
+            goto out;
+        }
+    }
+    /* That does twice the work for each quantum, so its cap is lower. */
+    if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, PA_PQ_RANGE_BOTH_MAX, got, 0, 0,
+                  0, 0, &res) != 0 ||
+        res != PA_PQ_RANGE_BOTH_MAX ||
+        pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, PA_PQ_RANGE_BOTH_MAX + 1, got,
+                  PQT_FLAG, 0, 0, 0, &res) != EINVAL ||
+        res != 0) {
+        ret = 23;
+        goto out;
+    }
+
     /* Restore, and put the run in the state the refusals below must leave. */
     if (pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, N, NULL, 0,
                   PQT_FLAG | PQT_FLAG_ALT, 0, 0, NULL) != 0) {
@@ -1280,6 +1350,8 @@ int capgate_child_pa_pq_range(void)
                   0, 0, 0, 0, NULL) != EFAULT ||
         pqt_range(pq, PA_PQ_GET_FLAGS_RANGE, 4, edge, 0, 0, 0, 0, NULL) !=
             EFAULT ||
+        pqt_range(pq, PA_PQ_MODIFY_FLAGS_RANGE, 4, edge, PQT_FLAG, 0, 0, 0,
+                  NULL) != EFAULT ||
         (unsigned char) edge[0] != 0x5a || (unsigned char) edge[1] != 0x5a) {
         ret = 16;
         munmap(map, (size_t) getpagesize());
@@ -1300,6 +1372,23 @@ int capgate_child_pa_pq_range(void)
             ret = 18;
             goto out;
         }
+
+    /* A quantum of the array, and a fake one in this process's memory. */
+    {
+        struct {
+            uintptr_t next;
+            uint32_t qpos;
+            int32_t pad, run;
+            uint16_t blk, flags;
+        } fake = {.run = 3};
+        _Static_assert(sizeof fake == PA_PQ_SIZE, "struct pa_quantum changed");
+
+        if (!pqt_place_ok(pq, (int) N, (uintptr_t) (pq + PQT_SIZE)) ||
+            !pqt_place_ok(&fake, 3, (uintptr_t) pq)) {
+            ret = 22;
+            goto out;
+        }
+    }
 
     /* An unknown op is refused. */
     if (pqt_range(pq, 0x7fff, 1, NULL, 0, 0, 0, 0, NULL) != EINVAL) {

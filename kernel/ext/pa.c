@@ -1358,9 +1358,10 @@ _Static_assert(sizeof(struct pa_quantum) == PA_PQ_SIZE,
                "PA_PQ_SIZE disagrees with struct pa_quantum");
 
 /* The range ops of kext_pa_pq_op: flags of up to PA_PQ_RANGE_MAX consecutive
- * quanta of the kernel's array, read into a user array or changed in place. The
- * whole range is checked before the first quantum is touched, and the one user
- * write is the last step, so a refused call has changed nothing.
+ * quanta of the kernel's array, read into a user array, changed in place, or
+ * both. The whole range is checked before the first quantum is touched, and the
+ * one user write comes before the first change, so a refused call has changed
+ * nothing.
  */
 static void pa_pq_range_op(struct kcall_args_pa_pq_op *kap,
                            thread_t *act,
@@ -1368,27 +1369,32 @@ static void pa_pq_range_op(struct kcall_args_pa_pq_op *kap,
                            struct pa_quantum *pq)
 {
     size_t n = kap->n;
+    uint16_t *buf = kap->buf;
+    size_t max = op == PA_PQ_MODIFY_FLAGS_RANGE && buf ? PA_PQ_RANGE_BOTH_MAX
+                                                       : PA_PQ_RANGE_MAX;
+    /* Read before the user write, which may reach the arguments themselves. */
+    uint16_t set = (uint16_t) kap->set, clr = (uint16_t) kap->clr;
+    uint16_t tmask = (uint16_t) kap->tmask, tval = (uint16_t) kap->tval;
     uint16_t tmp[PA_PQ_RANGE_MAX];
     size_t i;
 
     kap->result = 0;
-    if (n == 0 || n > PA_PQ_RANGE_MAX ||
+    if (n == 0 || n > max ||
         !pa_pq_range_in_array((uintptr_t) quanta_base, quanta_count,
                               sizeof(*pq), (uintptr_t) pq, n)) {
         SETKSTATUS(act, EINVAL);
         return;
     }
 
-    if (op == PA_PQ_GET_FLAGS_RANGE) {
+    if (op == PA_PQ_GET_FLAGS_RANGE || buf) {
         for (i = 0; i < n; i++)
             tmp[i] = pq[i].flags;
-        if (user_slice_put(act, kap->buf, tmp, n * sizeof(tmp[0])) != EOK) {
+        if (user_slice_put(act, buf, tmp, n * sizeof(tmp[0])) != EOK) {
             SETKSTATUS(act, EFAULT);
             return;
         }
-    } else {
-        uint16_t set = (uint16_t) kap->set, clr = (uint16_t) kap->clr;
-        uint16_t tmask = (uint16_t) kap->tmask, tval = (uint16_t) kap->tval;
+    }
+    if (op == PA_PQ_MODIFY_FLAGS_RANGE) {
         size_t changed = 0;
 
         for (i = 0; i < n; i++) {
@@ -1402,6 +1408,17 @@ static void pa_pq_range_op(struct kcall_args_pa_pq_op *kap,
         kap->result = changed;
     }
     SETKSTATUS(act, EOK);
+}
+
+/* The fields of pq a chain walk reads, into roottask's node. */
+static inline void pa_pq_node_out(struct pa_pq_node *node,
+                                  const struct pa_quantum *pq)
+{
+    node->next = (uintptr_t) pq->u.inuse.next;
+    node->qpos = pq->u.inuse.qpos;
+    node->run = pq->run;
+    node->flags = pq->flags;
+    node->blk = pq->blk;
 }
 
 /* Get or set one pa_quantum field for roottask, which cannot read the kernel
@@ -1470,11 +1487,21 @@ void kext_pa_pq_op(void *data)
     case PA_PQ_GET_INUSE_QPOS:
         result = pq->u.inuse.qpos;
         break;
-    case PA_PQ_SET_INUSE_QPOS:
+    case PA_PQ_SET_INUSE_QPOS: {
+        struct pa_quantum *link = (struct pa_quantum *) kap->clr;
+
+        pa_pq_node_out(&kap->node, pq);
         pq->u.inuse.qpos = (uint32_t) kap->set;
+        if (link && !pq->u.inuse.next) {
+            pq->u.inuse.next = link;
+            field = offsetof(struct pa_quantum, u.inuse);
+            field_len = sizeof(pq->u.inuse);
+            break;
+        }
         field = offsetof(struct pa_quantum, u.inuse.qpos);
         field_len = sizeof(pq->u.inuse.qpos);
         break;
+    }
     case PA_PQ_GET_INUSE_NEXT:
         result = (uintptr_t) pq->u.inuse.next;
         break;
@@ -1484,11 +1511,7 @@ void kext_pa_pq_op(void *data)
         field_len = sizeof(pq->u.inuse.next);
         break;
     case PA_PQ_GET_NODE:
-        kap->node.next = (uintptr_t) pq->u.inuse.next;
-        kap->node.qpos = pq->u.inuse.qpos;
-        kap->node.run = pq->run;
-        kap->node.flags = pq->flags;
-        kap->node.blk = pq->blk;
+        pa_pq_node_out(&kap->node, pq);
         break;
     case PA_PQ_GET_FAKE_PADDR:
         if (pq->blk == PAQ_BLK_FAKE) {
