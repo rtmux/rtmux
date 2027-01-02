@@ -2726,6 +2726,28 @@ p99-ns: 25900
 histogram-artifact: artifacts/rt/mutex-uncontended.txt
 ```
 
+### Thread-specific data
+
+`pthread_setspecific` on a slot the thread already has and
+`pthread_getspecific` take no lock: each key index carries a 64-bit generation,
+odd while a key lives there and advanced at create and at delete (`_key_gen`),
+and a thread's slot keeps the generation its value was stored under, in the
+same block as its values (`tls->__keydata`). A value whose generation is not
+the key's reads as NULL and reaches no destructor, so `pthread_key_delete`
+publishes the dead generation in O(1) and visits no thread; an index whose
+generation would wrap is retired. `pthread_key_create` and `pthread_key_delete`
+still take the process-wide `_key_mutex`, and so does `pthread_exit`, once for
+each non-empty slot of its own still of its key's generation, to pair it with
+the key's destructor (an older value is dropped without the lock); it never
+holds the lock across the destructor. A thread's first store beyond its slots
+takes `keymutex` to grow its block. Before, every store took `_key_mutex`, and
+a delete walked the slots of every thread that had used TSD under both locks,
+so a realtime thread storing its own slot could wait behind O(threads) work.
+Check: the syscall-testing cases "TSD fast path" (10 000 set and get pairs with
+1 and with 64 TSD users, against a thread creating and deleting keys, take
+neither lock; the last delete of 64 keys visits no thread slot) and "TSD key
+reuse" (a value of a deleted key never reaches a key created at its index).
+
 ### Memory-pressure OOM policy: admission failure, no reclaim
 
 RTMux resolves memory pressure by refusing the new allocation, never by picking
@@ -6027,7 +6049,11 @@ The rows below are the segments gated so far:
   cleanups and after its destructors (two calls that return at once when no
   signal mask scope is open and no thread is leaving). It rose by
   31, to 31673, when roottask came to keep its process slots in chunks, as each
-  lookup of a slot now loads the address of its chunk first.
+  lookup of a slot now loads the address of its chunk first. It fell by 12,
+  from 31580 to 31568, when `pthread_exit` came to run thread-specific data
+  destructors in a function of their own, called only for a thread that has
+  stored a value: the probe's thread never has, and its exit no longer saves
+  and restores the registers of the destructor loop.
   Each sample allocates three kernel objects, the thread and its timeout timer
   among them, and frees them again. A freed object stays in its type's pool
   unless the pool holds more than the most in use over the type's last 100
@@ -6690,9 +6716,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 31580
-p99-count: 31580
-budget-count: 31580
+max-count: 31568
+p99-count: 31568
+budget-count: 31568
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

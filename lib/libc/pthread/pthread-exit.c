@@ -15,10 +15,65 @@
 #include "cpucfg.h"
 #include "signal-state.h"
 
+/* Call the thread_specific_data destructor functions. The loop is bounded by
+ * this thread's own slots; a destructor that stores past them grows the block,
+ * and the next pass reads the new count. Out of line, so that a thread that
+ * never used TSD does not pay for it in pthread_exit.
+ */
+static __attribute__((__noinline__)) void key_run_destructors(
+    volatile struct _thread_local_storage *tls)
+{
+    int loop, again;
+
+    for (loop = 0, again = 1; again && loop < PTHREAD_DESTRUCTOR_ITERATIONS;
+         loop++) {
+        again = 0;
+        for (unsigned i = 0; i < tls->__numkeys; i++) {
+            void **block = tls->__keydata;
+            uint64_t *gens = _key_gens(block, tls->__numkeys);
+            void *data = block[i];
+            void (*destructor)(void *) = NULL;
+
+            /* An empty slot has no destructor to run. A slot stored under an
+             * earlier generation of index i belongs to a deleted key: it never
+             * matches again (generations only advance), so it is cleared
+             * without the lock and no destructor receives it. Only this thread
+             * writes its slots.
+             */
+            if (!data)
+                continue;
+            if (gens[i] != __atomic_load_n(&_key_gen[i], __ATOMIC_ACQUIRE)) {
+                block[i] = NULL;
+                continue;
+            }
+
+            /* Under _key_mutex the generation and the destructor are a pair: a
+             * slot still of the key's generation takes the key's destructor. A
+             * live value whose key has no destructor stays, for other
+             * destructors to read. The lock never spans the call, which is user
+             * code that may re-enter the key API. A one-shot mutex timeout the
+             * thread left armed ends the first try; a slot whose lock cannot be
+             * had keeps its value and runs no destructor.
+             */
+            if (_key_lock(&_key_mutex, _KEY_TEST_KEY_MUTEX) != EOK &&
+                _key_lock(&_key_mutex, _KEY_TEST_KEY_MUTEX) != EOK)
+                continue;
+            if (gens[i] == _key_gen[i] &&
+                (destructor = _key_destructor[i]) != NULL)
+                block[i] = NULL; /* clear before running, under the lock */
+            pthread_mutex_unlock(&_key_mutex);
+
+            if (destructor) {
+                destructor(data);
+                again = 1;
+            }
+        }
+    }
+}
+
 void pthread_exit(void *value_ptr)
 {
     struct __cleanup_handler *handler;
-    int loop, again;
     volatile struct _thread_local_storage *tls = LIBC_TLS();
 
     /* Disable pthread_cancel and set cancel type to deferred */
@@ -41,51 +96,8 @@ void pthread_exit(void *value_ptr)
         handler->__routine(handler->__save);
     }
 
-    /* Call the thread_specific_data destructor functions */
-    for (loop = 0, again = 1; again && loop < PTHREAD_DESTRUCTOR_ITERATIONS;
-         loop++) {
-        unsigned i;
-        unsigned num;
-
-        again = 0;
-        num = tls->__numkeys;
-        for (i = 0; i < num; i++) {
-            void *data;
-            void (*destructor)(void *);
-
-            /* Fast path: an empty slot has no destructor to run, so skip it
-             * without touching the global lock. The authoritative read below
-             * re-checks under the lock, so a value set concurrently isn't lost
-             * to this race (and a thread setting its own key while exiting is
-             * already undefined).
-             */
-            if (!tls->__keydata[i])
-                continue;
-
-            /* Pair the destructor with this slot's value atomically under
-             * _key_mutex — the same lock pthread_setspecific and _key_delete
-             * take when writing __keydata[i]. Without it, pthread_key_delete +
-             * pthread_key_create could retire and reuse slot i between the two
-             * reads, making us run a recreated destructor on stale data (type
-             * confusion). _key_count is published under the same lock. The lock
-             * never spans the destructor call: that's user code which may
-             * re-enter the key API.
-             */
-            pthread_mutex_lock(&_key_mutex);
-            destructor =
-                (i < (unsigned) _key_count) ? _key_destructor[i] : _KEY_NONE;
-            data = tls->__keydata[i];
-            if (data && destructor != _KEY_NONE && destructor)
-                tls->__keydata[i] =
-                    0; /* clear before running, under the lock */
-            pthread_mutex_unlock(&_key_mutex);
-
-            if (data && destructor != _KEY_NONE && destructor) {
-                destructor(data);
-                again = 1;
-            }
-        }
-    }
+    if (tls->__numkeys)
+        key_run_destructors(tls);
 
     __libc_signal_thread_exit();
     __ulock_debug_thread_exit();
