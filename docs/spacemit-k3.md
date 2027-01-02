@@ -91,6 +91,79 @@ The suite ends with `RTMux syscall-testing: PASS` or `FAIL`, then prints
 shut down through SBI SRST. Nothing more follows: the console no longer
 answers, so the next boot needs a power cycle.
 
+### Board check
+
+`scripts/board-check.sh k3 /dev/ttyUSB0` reads the console at 115200 baud,
+as the Console row says, and compares the run with
+`build/board/k3/qemu-tests.txt`, the `syscall-testing` cases that pass in
+QEMU. The list is made as "Board test list" in [building](building.md)
+describes, with four changes.
+`scripts/qemu-regress.sh --mode syscall-testing` cannot boot the K3 build,
+whose image is linked at `0x102200000` and which, before QEMU 9.1, finds its
+initramfs through 32-bit cells; only the `no-plic-k3` mode boots it, with
+QEMU's generic loader and a patched device tree (`EMU_INITRD_ADDR` in
+`scripts/emu.sh`). So the list comes from `configs/spacemit-k3.config`
+without `CONFIG_MACHINE_SPACEMIT_K3=y`.
+QEMU runs with `EMU_QEMU_MACHINE_OPTS=,aia=aplic-imsic`, so that it has no
+PLIC either and the kernel takes the board's path (PB-INTC-ABSENT). It keeps
+its default 256 MiB instead of the board's 16 GiB, which this QEMU build
+could not take anyway: without the machine line its RAM bounds stop at 2
+GiB. Cases that need memory to run out before a process's 1 GiB of address
+space does, such as the `stack-cache` reclaim cases, can therefore pass here
+and not on the board (see [exclusions](board-k3-exclusions.md)). The two
+NVMe setups fail in QEMU too, so the suite ends with `FAIL`, and the
+commands below take a run that reaches the end of the suite with only those
+two failures, instead of a passing one:
+
+```bash
+(
+set -o pipefail
+list=build/board/k3/qemu-tests.txt
+log=${QEMU_REGRESS_LOG_DIR:-build/lkl-logs}/syscall-testing-1.log
+clean() { LC_ALL=C tr -d '\000-\011\013-\037\177' < "$log"; }
+rev=$(git rev-parse --short HEAD) &&
+mkdir -p build/board/k3 &&
+grep -v '^CONFIG_MACHINE_SPACEMIT_K3=' configs/spacemit-k3.config > build/board/k3/qemu.config &&
+DEFCONFIG=build/board/k3/qemu.config make defconfig && make &&
+rm -f "$log" &&
+{ EMU_QEMU_MACHINE_OPTS=,aia=aplic-imsic scripts/qemu-regress.sh \
+      --mode syscall-testing --keep-logs --timeout 900 -mainfs=/usr.romfs || :; } &&
+clean | grep -x 'RTMux syscall-testing: \(PASS\|FAIL\)' >/dev/null &&
+others=$(clean | LC_ALL=C sed -n 's/^  FAIL  //p' |
+    grep -vx -e 'nvme lseek setup: No such file or directory' \
+        -e 'errno-corner nvme setup: No such file or directory' || :) &&
+[ -z "$others" ] &&
+{
+    echo "# build/board/k3/qemu.config, rtmux $rev;" \
+        "EMU_QEMU_MACHINE_OPTS=,aia=aplic-imsic" \
+        "scripts/qemu-regress.sh --mode syscall-testing --keep-logs --timeout 900" \
+        "-mainfs=/usr.romfs"
+    clean | LC_ALL=C sed -n 's/^  PASS  //p'
+} > "$list.new" &&
+[ "$(clean | LC_ALL=C sed -n 's/^  FAIL  //p' | grep -Fxc 'nvme lseek setup: No such file or directory')" -eq 1 ] &&
+[ "$(clean | LC_ALL=C sed -n 's/^  FAIL  //p' | grep -Fxc 'errno-corner nvme setup: No such file or directory')" -eq 1 ] &&
+want=$(clean | LC_ALL=C sed -n 's/^=== Results: [0-9]* tests, \([0-9]*\) passed, 2 failed,.*/\1/p') &&
+[ "$want" -gt 0 ] && [ "$(sed 1d "$list.new" | wc -l)" -eq "$want" ] &&
+mv "$list.new" "$list"
+)
+```
+
+These commands leave the QEMU build in `build/`, so build the board's again
+before loading it: `DEFCONFIG=configs/spacemit-k3.config make defconfig &&
+make`.
+
+The script needs the serial port to itself, so the U-Boot commands are typed
+in a terminal program first, up to the `booti`, and the terminal program is
+closed without resetting the port (in picocom, C-a C-q). With `--send`, the
+script then sends the `booti` line itself once it listens:
+
+```sh
+scripts/board-check.sh --send 'booti ${kernel_addr_r} ${ramdisk_addr_r}:${initrd_size} ${fdt_addr_r}' k3 /dev/ttyUSB0
+```
+
+The run takes under 3 minutes from the `booti`, within the default
+`--timeout` of 600 s.
+
 ### Manual steps
 
 - U-Boot stops at its prompt only on `s` during the reset (`bootdelay` is 0

@@ -5,19 +5,23 @@
 # See "Board test list" in docs/building.md.
 set -eu
 
-# Seconds to wait for the suite's marker, power cycle included.
+# Seconds to wait for the suite's marker, including the power-cycle wait,
+# or after sending the --send line.
 timeout=600
 
 usage()
 {
     [ "${1:-2}" = 0 ] || exec >&2
     cat <<EOF
-usage: $0 [--timeout <seconds>] duo <tty>
+usage: $0 [--timeout <seconds>] [--send <line>] duo|k3 <tty>
 
   --timeout   seconds to wait for the end of the suite (default: $timeout)
+  --send      a line to send once the port is open, such as the final U-Boot
+              command on the K3 (see "Board check" in docs/spacemit-k3.md)
   <tty>       device node of the board's UART adapter, such as /dev/ttyUSB0
 
-Start it first, then power-cycle the board. With <b> for the board, reads
+Start it first, then power-cycle the board, or give the board's last boot
+command with --send. With <b> for the board, reads
 build/board/<b>/qemu-tests.txt and docs/board-<b>-exclusions.md, writes
 build/board/<b>/check.log and build/board/<b>/summary.txt.
 
@@ -28,6 +32,7 @@ EOF
 
 board=
 tty=
+send=
 bad=
 while [ $# -gt 0 ]; do
     case $1 in
@@ -35,6 +40,17 @@ while [ $# -gt 0 ]; do
         if [ $# -ge 2 ]; then timeout=$2; shift 2
         else bad=1; shift
         fi
+        ;;
+    --send)
+        # An empty line would be no --send at all, one that starts with - is
+        # likely the next option, and a control character would end the line
+        # early (CR, LF) or act on U-Boot's line editing (^C, ESC): refuse
+        # them, and take the value off too, so that a refused -h is not then
+        # read as a request for help.
+        case ${2-} in
+        '' | -* | *[[:cntrl:]]*) bad=1; shift; [ $# -gt 0 ] && shift ;;
+        *) send=$2; shift 2 ;;
+        esac
         ;;
     -h | --help) usage 0 ;;
     -*) bad=1; shift ;;
@@ -49,7 +65,7 @@ while [ $# -gt 0 ]; do
 done
 
 case $board in
-duo) baud=115200 ;;
+duo | k3) baud=115200 ;;
 *) usage ;;
 esac
 
@@ -66,7 +82,7 @@ case $timeout in '' | *[!0-9]* | 0*) usage ;; esac
 
 command -v "${PYTHON:-python3}" >/dev/null ||
     { echo "board-check: no verdict: ${PYTHON:-python3} not found" >&2; exit 2; }
-exec "${PYTHON:-python3}" - "$board" "$tty" "$baud" "$timeout" <<'EOF'
+exec "${PYTHON:-python3}" - "$board" "$tty" "$baud" "$timeout" "$send" <<'EOF'
 import collections
 import fcntl
 import itertools
@@ -86,7 +102,8 @@ LAP = re.compile(rb"lap=\d+ BEGIN\b|laps=\d+ cumulative_failures=")
 COLUMNS = ["case", "reason", "failing output", "PB-ID"]
 
 board, tty = sys.argv[1:3]
-baud, timeout = map(int, sys.argv[3:])
+baud, timeout = map(int, sys.argv[3:5])
+send = sys.argv[5]
 out = pathlib.Path("build/board", board)
 tests = out / "qemu-tests.txt"
 exclusions = pathlib.Path(f"docs/board-{board}-exclusions.md")
@@ -158,7 +175,9 @@ def read_exclusions(listed):
 
 def open_console():
     try:
-        fd = os.open(tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        # Read-only without --send, so a plain run cannot write to the board.
+        mode = os.O_RDWR if send else os.O_RDONLY
+        fd = os.open(tty, mode | os.O_NOCTTY | os.O_NONBLOCK)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -184,11 +203,28 @@ def open_console():
 def capture(fd):
     """Log the console up to the marker; return the log and the marker."""
     data = bytearray()
-    deadline = time.monotonic() + timeout
     with open(check_log, "wb", buffering=0) as log:
         print(f"board-check: listening on {tty} at {baud} baud for up to {timeout} s; "
-              f"power-cycle the board now", flush=True)
+              + ("sending the boot command" if send else "power-cycle the board now"),
+              flush=True)
         print(f"board-check: console log in {check_log}", flush=True)
+        if send:
+            # The port is non-blocking, so a write may take only part. The
+            # send has its own bound, and the run's starts after it.
+            line = os.fsencode(send) + b"\r"
+            send_secs = 10
+            send_by = time.monotonic() + send_secs
+            try:
+                while line and time.monotonic() < send_by:
+                    try:
+                        line = line[os.write(fd, line):]
+                    except BlockingIOError:
+                        select.select([], [fd], [], 1)
+            except OSError as e:
+                die(f"{tty}: cannot send the boot command: {e.strerror}")
+            if line:
+                die(f"{tty}: the boot command was not sent in {send_secs} s")
+        deadline = time.monotonic() + timeout
         while (left := deadline - time.monotonic()) > 0:
             if not select.select([fd], [], [], left)[0]:
                 break
@@ -289,7 +325,10 @@ def main():
 
     _, *runs = BEGIN.split(log[:marker.start()])
     if not runs:
-        die(f"the suite was already running; start this before the power cycle; see {check_log}")
+        die(("the end of the suite came without its start; check that the boot command "
+             "started it" if send else
+             "the suite was already running; start this before the power cycle")
+            + f"; see {check_log}")
     if len(runs) > 1:
         die(f"the suite started {len(runs)} times, so the board rebooted during it; "
             f"see {check_log}")

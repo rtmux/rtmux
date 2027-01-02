@@ -6,6 +6,7 @@ import fcntl
 import os
 import pathlib
 import pty
+import select
 import shutil
 import signal
 import subprocess
@@ -51,20 +52,31 @@ class BoardCheckTest(unittest.TestCase):
             time.sleep(0.01)
         return False
 
-    def run_board(self, *chunks, unplug=False, timeout=20, lock=False, cwd=None, env=None):
+    def use_k3(self):
+        """Point the test at the K3's list."""
+        self.out = self.root / "build/board/k3"
+        self.out.mkdir(parents=True)
+        (self.out / "qemu-tests.txt").write_text("\n".join(["# header", *NAMES, ""]))
+        (self.out / "summary.txt").write_text("stale\n")
+
+    def run_board(self, *chunks, unplug=False, timeout=20, lock=False, cwd=None, env=None,
+                  board="duo", send=None):
         """Play chunks once the script listens; return its status and output.
         Each chunk after the first waits until the script has logged the ones
         before, so that it reads them apart; unplug waits for all of them. With
         lock, hold the port's lock as picocom does. With cwd, run there and
         name the port relative to it. env adds to the environment, which has
-        PYTHON set to this Python."""
+        PYTHON set to this Python. With send, pass it as --send, and expect
+        just that line on the port, before the first chunk: U-Boot prints
+        nothing until its booti arrives."""
         master, slave = pty.openpty()
         if lock:
             fcntl.flock(slave, fcntl.LOCK_EX)
             attr = termios.tcgetattr(slave)
         port = os.ttyname(slave)
         proc = subprocess.Popen(
-            [self.root / "scripts/board-check.sh", "--timeout", str(timeout), "duo",
+            [self.root / "scripts/board-check.sh", "--timeout", str(timeout),
+             *(["--send", send] if send is not None else []), board,
              os.path.relpath(port, cwd) if cwd else port],
             cwd=cwd, env={**os.environ, "PYTHON": sys.executable, **(env or {})},
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -73,7 +85,13 @@ class BoardCheckTest(unittest.TestCase):
         head = proc.stdout.readline()
         written = b""
         stalled = False
+        want = (send + "\r").encode() if send is not None else b""
+        sent = b""
         if "listening" in head:
+            end = time.monotonic() + 5
+            while len(sent) < len(want) and time.monotonic() < end:
+                if select.select([master], [], [], 0.1)[0]:
+                    sent += os.read(master, len(want) - len(sent))
             for chunk in chunks:
                 if written and not self.logged(written):
                     stalled = True
@@ -109,7 +127,9 @@ class BoardCheckTest(unittest.TestCase):
         self.assertFalse(stalled, f"the script did not log {written!r}: {output}")
         self.assertFalse(changed, "the script changed the settings of a locked port")
         self.assertIsNone(reopen, "the script left a locked port exclusive")
-        self.assertEqual(echo, b"", "the script echoed the console back to the board")
+        if "listening" in head:
+            self.assertEqual(sent, want, "the --send line did not come before the console output")
+        self.assertEqual(echo, b"", "the script wrote more than --send to the board")
         self.assertNotEqual(proc.returncode, -signal.SIGKILL, f"no exit within {timeout + 10} s")
         return proc.returncode, output
 
@@ -288,10 +308,34 @@ class BoardCheckTest(unittest.TestCase):
             self.assertFalse((self.out / "summary.txt").exists(), args)
 
     def test_bad_board(self):
-        proc = subprocess.run([self.root / "scripts/board-check.sh", "k3", "/dev/null"],
+        proc = subprocess.run([self.root / "scripts/board-check.sh", "vax", "/dev/null"],
                               text=True, capture_output=True, timeout=10)
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertTrue(proc.stderr.startswith("usage:"), proc.stderr)
+
+    def test_k3_rate(self):
+        self.use_k3()
+        rc, output = self.run_board(BEGIN + PASSES + END, board="k3")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("at 115200 baud", output)
+        self.assert_counts(7, 0, 0)
+
+    def test_send(self):
+        self.use_k3()
+        line = "booti ${kernel_addr_r} ${ramdisk_addr_r}:${initrd_size} ${fdt_addr_r}"
+        rc, output = self.run_board(BEGIN + PASSES + END, board="k3", send=line)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("sending the boot command", output)
+        self.assert_counts(7, 0, 0)
+
+    def test_send_refused(self):
+        for args in (["--send"], ["--send", ""], ["--send", "--timeout"], ["--send", "-h"],
+                     ["--send", "setenv a b\rbooti"], ["--send", "setenv a b\nbooti"],
+                     ["--send", "booti\x03"]):
+            proc = subprocess.run([self.root / "scripts/board-check.sh", "duo", "/dev/null",
+                                   *args], text=True, capture_output=True, timeout=10)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertTrue(proc.stderr.startswith("usage:"), proc.stderr)
 
     def test_no_python(self):
         proc = subprocess.run([self.root / "scripts/board-check.sh", "duo", "/dev/null"],
