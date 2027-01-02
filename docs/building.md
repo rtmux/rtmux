@@ -195,7 +195,7 @@ Measured latencies, such as the 100 ms Ctrl-C bound in
 
 ### Board test list
 
-`scripts/board-check.sh duo <tty>` judges a `syscall-testing` run on a board
+`scripts/board-check.sh <b> <tty>` judges a `syscall-testing` run on a board
 against the cases that pass in QEMU with the board's config. In
 `build/board/<b>/`, with `<b>` for the board, it reads `qemu-tests.txt`: one
 `#` header line, then one case per line. `make clean` removes that directory.
@@ -245,8 +245,9 @@ Boot the board with `rtmux.run=syscall-testing` on the kernel command line, and
 start the script before the power cycle, with no other program on the port. The
 script stops at once if picocom or tio has the port open, as they hold a
 flock(2) lock on it, but a program that takes none, such as minicom (UUCP lock
-files) or `picocom --nolock`, would take part of the output unnoticed. The
-script only reads, so the adapter's TX can stay unconnected:
+files) or `picocom --nolock`, would take part of the output unnoticed.
+Without `--send` (see [SpacemiT K3](spacemit-k3.md)) the script only reads,
+so the adapter's TX can stay unconnected:
 
 ```bash
 scripts/board-check.sh duo /dev/ttyUSB0
@@ -273,12 +274,13 @@ be excluded. Under each failed case the script prints its `FAIL`, `SKIP` and
 `GAP` lines. The suite's own verdict also covers cases that are not in the list,
 so it can differ. Without a verdict (no end of the suite in time, a suite that
 started twice because the board rebooted, a serial error, a port another program
-has locked, no list, an exclusion row for a case the list does not have, more
-rows for a case than its lines in the list, a row after the end of the table,
-such as one after a blank line, a `FAIL` line that more than one name fits when
-the choice changes the exit status, so many such lines that the script cannot
-try every choice, or a run with `rtmux.laps` set) the script exits 2 and leaves
-no `summary.txt`.
+has locked, a `--send` line not written within 10 s, an end of the suite without
+its start after `--send`, no list, an exclusion row for a case the list does not
+have, more rows for a case than its lines in the list, a row after the end of
+the table, such as one after a blank line, a `FAIL` line that more than one name
+fits when the choice changes the exit status, so many such lines that the script
+cannot try every choice, or a run with `rtmux.laps` set) the script exits 2 and
+leaves no `summary.txt`.
 
 ### Freed-memory poisoning
 

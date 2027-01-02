@@ -524,6 +524,7 @@ check-formal-claims:
 check-platform-boundary-contracts:
 	$(msg) CHECK "platform boundary contracts"
 	$(Q)scripts/check-platform-boundary-contracts.sh
+	$(Q)scripts/check-platform-boundary-contracts.sh docs/spacemit-k3.md
 	$(Q)scripts/check-platform-boundary-contracts.sh \
 	    --contracts tests/platform-boundary/contracts.md \
 	    tests/platform-boundary/valid-claims.md
