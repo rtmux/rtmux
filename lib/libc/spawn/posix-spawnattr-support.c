@@ -80,8 +80,8 @@ _posix_spawnattr_t *get_attrp(uintptr_t x, unsigned key_mask)
  *
  * Return non-zero iff that region is large enough for the internal
  * _posix_spawnattr_t the getters read, so proc can reject an undersized attr
- * region before reading it. (The sender always transmits
- * sizeof(_posix_spawnattr_t), so legit messages pass.)
+ * region before reading it. (libc's posix_spawn sends the attribute with the
+ * parts reserved[1] names after it, so its requests pass.)
  */
 int rtmux_spawnattr_msg_ok(uint32_t attr_bytes)
 {

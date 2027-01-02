@@ -17477,6 +17477,7 @@ void test_vfs(void)
     test_spawnp_absolute_path();
     test_spawn_search_contract();
     test_spawnattr_flags();
+    test_spawn_signal_inherit();
     test_spawn_action_credentials();
     test_spawnattr_resetids_runtime();
     test_spawnattr_setsid();

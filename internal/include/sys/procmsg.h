@@ -332,12 +332,15 @@ struct _proc_posix_spawn {
     uint16_t nargv;
     uint16_t narge;
     uint16_t cwdlen; /* bytes of the child cwd with its null, or 0 */
-    uint16_t reserved[2];
+    uint16_t reserved[2]; /* file-action format, attribute parts: see
+                           * <sys/spawn-action-wire.h>
+                           */
     uint32_t filact_bytes;  /* file-action bytes, format in reserved[0] */
     uint32_t filact_obytes; /* size of the _posix_spawn_file_actions_t.open */
     uint32_t argenv_bytes;  /* Number of bytes of argv + arge with nulls */
-    uint32_t attr_bytes;    /* size of the _posix_spawnattr_t */
-    /* _posix_spawnattr_t attr; _posix_spawn_file_actions_t filact
+    uint32_t attr_bytes;    /* the attribute and its parts, see reserved[1] */
+    /* _posix_spawnattr_t attr, then the parts reserved[1] names;
+     * _posix_spawn_file_actions_t filact
      * _posix_spawn_file_actions_open_t open[] char path[pathlen]
      * char argv[nargv][] char arge[narge][] char cwd[cwdlen]
      */

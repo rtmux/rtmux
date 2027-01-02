@@ -29,6 +29,45 @@ __BEGIN_DECLS
 #define MIN_KEY_MASK 0x3UL /* bits 0 and 1 are always set */
 
 
+/* _posix_spawnattr_t
+ *
+ * Internal representation of the opaque posix_spawnattr_t. A posix_spawnattr_t
+ * is simply a uintptr_t. The static initializer POSIX_SPAWNATTR_INITIALIZER as
+ * well as
+ * the posix_spawnattr_init() function will set the contents of the user
+ * allocated posix_spawnattr_t object to NULL. An attributes object initialized
+ * this way will have the same effect as NULL for the posix_spawnattr_t
+ * parameter to posix_spawn() ... that is to use default attributes.
+ *
+ * Setting non default values for the posix_spawnattr_t object will cause memory
+ * to be allocated on the very first _setxxx() call. The address of this
+ * allocated memory will be stuffed into the caller provided posix_spawnattr_t
+ * object for use in other set calls. This has the effect of making the
+ * 'posix_spawnattr_t' object completely opaque to user application as well as
+ * requiring only the handle itself for the 'posix_spawnattr_t' object if
+ * default values will be used.
+ *
+ * A posix_spawn request carries the object as it is, at the start of its
+ * attribute region (see <sys/spawn-action-wire.h>).
+ */
+typedef struct {
+    /* the following fields are POSIX mandated */
+    uint32_t flags;
+    pid_t pgrp; /* POSIX */
+
+    struct {
+        sigset_t dflt; /* POSIX */
+        sigset_t mask; /* POSIX */
+    } sig;
+
+    struct {
+        struct sched_param param; /* POSIX */
+        int32_t policy;           /* POSIX */
+    } sched;
+
+} _posix_spawnattr_t;
+
+
 /* posix_spawn_file_actions related types for the spawn message handoff. */
 typedef enum {
     posix_file_action_type_CLOSE = 1,

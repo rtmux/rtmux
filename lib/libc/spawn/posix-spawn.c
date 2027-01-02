@@ -17,6 +17,7 @@
 #include "env-lock.h"
 #include "spawn-args.h"
 #include "posix.h"
+#include "signal-state.h"
 
 extern char **environ;
 
@@ -91,6 +92,10 @@ int posix_spawn(pid_t *restrict pid,
                 char *const envp[restrict])
 {
     proc_posixspawn_t msg;
+    struct {
+        _posix_spawnattr_t attr;
+        struct pspawn_sigstate sig;
+    } wire;
     iov_t iov[5];
     unsigned char *packed = NULL;
     char *data = NULL;
@@ -134,13 +139,13 @@ int posix_spawn(pid_t *restrict pid,
         goto cleanup;
     }
 
-    /* The on-the-wire attr blob is the POSIX-visible spawn attribute object. */
     msg.i.type = _PROC_POSIX_SPAWN;
     msg.i.subtype = _PROC_SPAWN_START;
     msg.i.pathlen = (uint16_t) (strlen(path) + 1);
-    msg.i.attr_bytes = (uint32_t) sizeof(*_attrp);
+    msg.i.attr_bytes = pspawn_attr_bytes(PSPAWN_EXT_SIGSTATE);
     msg.i.cwdlen = 0;
     memset(msg.i.reserved, 0, sizeof(msg.i.reserved));
+    msg.i.reserved[1] = PSPAWN_EXT_SIGSTATE;
     msg.i.filact_obytes = 0;
     r = pack_actions(_factp, &packed, &msg.i.filact_bytes);
     if (r != EOK)
@@ -182,8 +187,17 @@ int posix_spawn(pid_t *restrict pid,
     __env_unlock();
     env_locked = false;
 
+    /* The attribute region is a copy of the spawn attribute object followed by
+     * this thread's signal state, which the child inherits as POSIX asks
+     * (PSPAWN_EXT_SIGSTATE), taken once nothing is left to fail before the
+     * send.
+     */
+    _Static_assert(sizeof(wire) == sizeof(wire.attr) + sizeof(wire.sig),
+                   "the parts follow the attribute with no padding");
+    wire.attr = *_attrp;
+    __libc_signal_spawn_state(&wire.sig.ignored, &wire.sig.mask);
     SETIOV(iov + 0, &msg, sizeof msg);
-    SETIOV(iov + 1, _attrp, msg.i.attr_bytes);
+    SETIOV(iov + 1, &wire, msg.i.attr_bytes);
     SETIOV(iov + 2, packed, msg.i.filact_bytes);
     SETIOV(iov + 3, path, msg.i.pathlen);
     SETIOV(iov + 4, data, msg.i.argenv_bytes);

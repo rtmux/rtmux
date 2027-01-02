@@ -7,6 +7,10 @@ console, and drives the shell with the terminal's control bytes.
   - ^Z stops it ("Stopped"), `jobs` lists it, `fg` resumes it, ^C then ends it
   - with `stty tostop`, a background writer is stopped by SIGTTOU
   - the shell itself survives ^C, ^\\ and ^Z typed at an idle prompt
+  - the terminal's signals the shell and login ignore for themselves are at
+    SIG_DFL in a login shell and in the shell's jobs (^\\ ends one with
+    SIGQUIT), but for one the user ignores with `trap ''` or the shell was
+    started with ignored, which a non-interactive shell cannot reset
   - a login gets a session of its own and the console with it: its user holds
     /dev/text, a process it leaves behind can do nothing with the console after
     logout, and the next login finds cooked settings
@@ -68,6 +72,92 @@ def log_in(q, c, user, password, prompt):
     say(q, password + b"\r")
     q.prompt = prompt
     return c.ok(q.expect(prompt, 20), "shell for " + user.decode())
+
+
+DEFAULTS = b"sigdisp INT=DFL QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL"
+
+
+def signal_resets(q, c):
+    print("== the terminal's signals are at their defaults in what is started ==")
+    say(q, "exit\r")
+    if not c.ok(q.expect(b"login: ", 20), "logout returns to getty"):
+        return
+    # sigprobe's shell is sigdisp: it reports and exits, which ends the login.
+    say(q, b"sigprobe\r")
+    if not c.ok(q.expect(b"Password:", 20), "password prompt for sigprobe"):
+        return
+    say(q, b"rtmux\r")
+    start = q.pos
+    if c.ok(q.expect(b"login: ", 20), "sigprobe's shell reports and exits"):
+        out = q.slice(start, q.pos)
+        c.ok(DEFAULTS in out,
+             "a login shell starts with all five at SIG_DFL: %r" %
+             out.replace(b"\r", b"").strip()[-80:])
+    if not log_in(q, c, b"rtmuxuser", b"rtmux", b"$ "):
+        return
+    say(q, "sleep 100\r")
+    time.sleep(2.0)
+    # A ^\ the line takes before sleep has the terminal goes to the shell,
+    # which ignores it and drops it from the input: send it again. The status
+    # check below tells the end of the job from a redraw of the line typed.
+    ended = False
+    q.pos = q.mark()
+    for _ in range(3):
+        q.send(b"\x1c")  # each try looks from the first: no prompt is skipped
+        if q.expect(b"$ ", 5):
+            ended = True
+            break
+    c.ok(ended, "^\\ ends a foreground job")
+    out = run(q, "echo status-$?")
+    c.ok(b"status-131" in out, "with SIGQUIT's status 131: %r" % out.strip())
+    out = run(q, "sigdisp")
+    c.ok(DEFAULTS in out, "a job starts with all five at SIG_DFL: %r" %
+         out.strip())
+    run(q, "trap '' INT")
+    out = run(q, "sigdisp")
+    c.ok(b"sigdisp INT=IGN QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL" in out,
+         "after trap '' INT a job inherits SIGINT ignored: %r" % out.strip())
+    # An interactive shell started with SIGINT ignored passes that on. It reads
+    # its commands from a pipe and its prompts go to /dev/null, so no second
+    # prompt reaches the terminal; the probes print on stderr.
+    run(q, "trap - INT")
+    out = run(q, "printf 'sigdisp >&2\\ntrap - INT || echo TRAPFAIL >&2\\n"
+                 "sigdisp >&2\\n' | "
+                 "sh -c \"trap '' INT; sh -i >/dev/null\"")
+    _, _, rest = out.partition(b"sigdisp INT=")
+    c.ok(rest.startswith(b"IGN QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL"),
+         "a shell started with SIGINT ignored keeps it for its jobs: %r" %
+         out.strip())
+    c.ok(b"sigdisp INT=DFL QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL" in rest and
+         b"\nTRAPFAIL\n" not in out,
+         "trap - INT there gives its jobs SIGINT back: %r" % out.strip())
+    # exec gives the new image the same terminal signals a command gets. The
+    # shell's prompts pass through tr, so none reads as this shell's, and the
+    # exec takes no redirection.
+    out = run(q, "printf 'exec sigdisp\\n' | sh -c 'sh -i' | tr '#$' '%%'")
+    c.ok(b"sigdisp INT=DFL QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL" in out,
+         "exec from an interactive shell resets its terminal signals: %r" %
+         out.strip())
+    out = run(q, "printf \"trap '' INT\\nexec sigdisp\\n\" | sh -c 'sh -i' | "
+                 "tr '#$' '%%'")
+    c.ok(b"sigdisp INT=IGN QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL" in out,
+         "exec after trap '' INT keeps SIGINT ignored: %r" % out.strip())
+    # The refused reset succeeds silently (POSIX 2.11), and a subshell
+    # inherits the refusal.
+    out = run(q, "sh -c \"trap '' INT; exec sh -c 'trap - INT && sigdisp && "
+                 "echo \\$(trap - INT && sigdisp)'\"")
+    c.ok(out.count(b"sigdisp INT=IGN QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL") == 2,
+         "a non-interactive shell started with SIGINT ignored, and its "
+         "subshell, keep it: %r" % out.strip())
+    # A signal the shell ignored itself, after it started, a subshell may reset.
+    out = run(q, "sh -c \"trap '' INT; echo \\$(trap - INT && sigdisp)\"")
+    c.ok(b"sigdisp INT=DFL QUIT=DFL TSTP=DFL TTIN=DFL TTOU=DFL" in out,
+         "a subshell resets a signal its shell ignored after it started: %r" %
+         out.strip())
+    say(q, "exit\r")
+    if not c.ok(q.expect(b"login: ", 20), "logout returns to getty"):
+        return
+    log_in(q, c, b"root", b"RTMux", PROMPT)
 
 
 def login_sessions(q, c):
@@ -234,6 +324,7 @@ def main():
         q.expect(PROMPT, 10)
 
         q.prompt = PROMPT
+        signal_resets(q, c)
         login_sessions(q, c)
         fallback_shell(q, c)
     finally:

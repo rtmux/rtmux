@@ -144,6 +144,9 @@ struct sh {
     int subst_status; /* status of the last command substitution, -1: none */
     char *traps[SH_NTRAPS]; /* trap actions, see sh_trap_sigs; NULL: none */
     bool trap_inherited[SH_NTRAPS]; /* from a parent: listed, never run */
+    bool ignores_tty_sigs; /* run_interactive ignores the terminal's signals */
+    sigset_t tty_sigs_ignored; /* of those, the ones ignored on entry to it */
+    bool ign_on_entry[SH_NTRAPS]; /* invoked with the signal ignored */
 };
 
 #define SH_JOBS 16
@@ -3385,16 +3388,25 @@ static void sh_set_trap(struct sh *sh, int i, char *action)
 {
     struct sigaction sa = {0};
 
+    /* A signal ignored on entry to a non-interactive shell can be neither
+     * trapped nor reset (POSIX 2.11); no error is reported.
+     */
+    if (i != 0 && !sh->interactive && sh->ign_on_entry[i]) {
+        free(action);
+        return;
+    }
     free(sh->traps[i]);
     sh->traps[i] = action;
     sh->trap_inherited[i] = false;
     if (i == 0)
         return;
+    /* A trap replaces what the shell was started with. */
+    sigdelset(&sh->tty_sigs_ignored, sh_trap_sigs[i].sig);
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     if (!action)
         /* An interactive shell ignores ^C itself (run_interactive). */
-        sa.sa_handler = sh->interactive && sh_trap_sigs[i].sig == SIGINT
+        sa.sa_handler = sh->ignores_tty_sigs && sh_trap_sigs[i].sig == SIGINT
                             ? SIG_IGN
                             : SIG_DFL;
     else
@@ -3984,6 +3996,67 @@ static int sh_exec_start(const char *file, char **argv, void *ctx)
     return errno;
 }
 
+/* The terminal's signals an interactive shell ignores for itself. */
+static const int sh_tty_sigs[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
+
+/* The index of signo in sh_trap_sigs[], or SH_NTRAPS when trap cannot take it.
+ */
+static int sh_trap_index_of(int signo)
+{
+    int i = 1;
+
+    while (i < SH_NTRAPS && sh_trap_sigs[i].sig != signo)
+        i++;
+    return i;
+}
+
+/* The terminal's signals a command of this shell starts with at SIG_DFL. A
+ * shell that ignores them for itself (run_interactive) gives its commands them
+ * back, but for one it was started with ignored or one the user ignores with an
+ * empty trap: as POSIX has it, a command starts with the actions the shell
+ * inherited, as traps changed them. Empty for any other shell.
+ */
+static void sh_tty_sig_dflt(const struct sh *sh, sigset_t *dflt)
+{
+    sigemptyset(dflt);
+    for (size_t k = 0;
+         sh->ignores_tty_sigs && k < sizeof sh_tty_sigs / sizeof sh_tty_sigs[0];
+         k++) {
+        int i = sh_trap_index_of(sh_tty_sigs[k]);
+
+        if (sigismember(&sh->tty_sigs_ignored, sh_tty_sigs[k]) == 1)
+            continue;
+        if (i == SH_NTRAPS || !sh->traps[i] || *sh->traps[i])
+            sigaddset(dflt, sh_tty_sigs[k]);
+    }
+}
+
+/* The attribute a command of this shell starts with. A job-control shell puts
+ * the first process of a pipeline in a group of its own and the rest in it; the
+ * terminal's signals are reset as sh_tty_sig_dflt says.
+ *
+ * Returns 0 or an errno.
+ */
+static int sh_spawn_attr(const struct sh *sh, posix_spawnattr_t *attr)
+{
+    short flags = 0;
+    sigset_t dflt;
+    int err;
+
+    if (sh_jc) {
+        flags |= POSIX_SPAWN_SETPGROUP;
+        if ((err = posix_spawnattr_setpgroup(attr, sh_jc_pgid)) != EOK)
+            return err;
+    }
+    if (sh->ignores_tty_sigs) {
+        flags |= POSIX_SPAWN_SETSIGDEF;
+        sh_tty_sig_dflt(sh, &dflt);
+        if ((err = posix_spawnattr_setsigdefault(attr, &dflt)) != EOK)
+            return err;
+    }
+    return posix_spawnattr_setflags(attr, flags);
+}
+
 /* Spawn argv with the given fds. If pid_out is non-NULL, the pid is returned
  * via *pid_out and the function returns 0 without waiting (used to assemble a
  * pipeline that is waited on collectively). Otherwise, the call blocks on
@@ -4040,16 +4113,17 @@ static int run_external(struct sh *sh,
     if (!label)
         label = argv[0];
 
-    if (sh_jc) {
-        /* The first process of a pipeline starts its group; the rest join it.
-         */
-        if (posix_spawnattr_init(&attr) == EOK) {
-            attr_p = &attr;
-            (void) posix_spawnattr_setpgroup(attr_p, sh_jc_pgid);
-            (void) posix_spawnattr_setflags(attr_p, POSIX_SPAWN_SETPGROUP);
-        }
-        snprintf(sh_jc_cmd, sizeof sh_jc_cmd, "%s", label);
+    if (sh->ignores_tty_sigs || sh_jc) {
+        err = posix_spawnattr_init(&attr);
+        if (err != EOK)
+            goto fail;
+        attr_p = &attr;
+        err = sh_spawn_attr(sh, attr_p);
+        if (err != EOK)
+            goto fail;
     }
+    if (sh_jc)
+        snprintf(sh_jc_cmd, sizeof sh_jc_cmd, "%s", label);
 
     /* Output the shell buffered so far must not land after the child's. */
     fflush(stdout);
@@ -4100,6 +4174,8 @@ static int run_external(struct sh *sh,
 fail:
     if (actions_p)
         posix_spawn_file_actions_destroy(&actions);
+    if (attr_p)
+        posix_spawnattr_destroy(attr_p);
     fprintf(stderr, "%s: %s\n", argv[0], strerror(err));
     return sh_exec_status(err);
 }
@@ -4127,6 +4203,9 @@ static int builtin_exec(struct sh *sh,
                         int out_fd,
                         int err_fd)
 {
+    const struct sigaction sa_dfl = {.sa_handler = SIG_DFL};
+    struct sigaction sa_old[sizeof sh_tty_sigs / sizeof sh_tty_sigs[0]];
+    sigset_t dflt;
     int saved[3];
     int err;
 
@@ -4151,7 +4230,18 @@ static int builtin_exec(struct sh *sh,
     exec_hide_fd(err_fd);
     for (int k = 0; k < 3; k++)
         exec_hide_fd(saved[k]);
+
+    /* The new image starts with the terminal's signals a command would (see
+     * sh_tty_sig_dflt); a failed exec puts the shell's own back.
+     */
+    sh_tty_sig_dflt(sh, &dflt);
+    for (size_t k = 0; k < sizeof sh_tty_sigs / sizeof sh_tty_sigs[0]; k++)
+        if (sigismember(&dflt, sh_tty_sigs[k]) == 1)
+            sigaction(sh_tty_sigs[k], &sa_dfl, &sa_old[k]);
     err = sh_start_command(&argv[1], sh_exec_start, NULL);
+    for (size_t k = 0; k < sizeof sh_tty_sigs / sizeof sh_tty_sigs[0]; k++)
+        if (sigismember(&dflt, sh_tty_sigs[k]) == 1)
+            sigaction(sh_tty_sigs[k], &sa_old[k], NULL);
     fprintf(stderr, "%s: %s\n", argv[1], strerror(err)); /* where 2> says */
     sh_redir_restore(saved);
     if (sh->tail_depth)
@@ -4270,6 +4360,17 @@ static char *sh_state_blob(struct sh *sh,
             blob_putn(&w, i);
             blob_put(&w, sh->traps[i]);
         }
+    }
+    /* A subshell is the same shell: what it may not trap, its subshell may not
+     * either. An interactive shell may, and so may its subshells.
+     */
+    {
+        long ign = 0;
+
+        for (int i = 1; !sh->interactive && i < SH_NTRAPS; i++)
+            if (sh->ign_on_entry[i])
+                ign |= 1L << i;
+        blob_putn(&w, ign);
     }
     blob_putn(&w, njobs);
     for (int i = 0; i < SH_JOBS; i++) {
@@ -6092,11 +6193,17 @@ static int run_interactive(struct sh *sh)
     memset(&sa_ign, 0, sizeof(sa_ign));
     sa_ign.sa_handler = SIG_IGN;
     sigemptyset(&sa_ign.sa_mask);
-    sigaction(SIGINT, &sa_ign, &sa_int_old);
-    sigaction(SIGQUIT, &sa_ign, &sa_quit_old);
-    sigaction(SIGTSTP, &sa_ign, NULL);
-    sigaction(SIGTTIN, &sa_ign, NULL);
-    sigaction(SIGTTOU, &sa_ign, NULL);
+    sigaction(SIGINT, NULL, &sa_int_old);
+    sigaction(SIGQUIT, NULL, &sa_quit_old);
+    sigemptyset(&sh->tty_sigs_ignored);
+    for (size_t k = 0; k < sizeof sh_tty_sigs / sizeof sh_tty_sigs[0]; k++) {
+        struct sigaction old;
+
+        if (sigaction(sh_tty_sigs[k], &sa_ign, &old) == 0 &&
+            old.sa_handler == SIG_IGN)
+            sigaddset(&sh->tty_sigs_ignored, sh_tty_sigs[k]);
+    }
+    sh->ignores_tty_sigs = true;
 
     /* Job control needs the terminal to be ours: take a group of our own and
      * make it the foreground. Without a controlling terminal (tcsetpgrp fails)
@@ -6160,7 +6267,12 @@ static int run_interactive(struct sh *sh)
         (void) tcsetpgrp(STDIN_FILENO, old_pgid);
         sh_jc = false;
     }
-    sigaction(SIGINT, &sa_int_old, NULL);
+
+    /* A trap the user set on SIGINT stands, for the EXIT trap and what it
+     * starts.
+     */
+    if (!sh->traps[sh_trap_index_of(SIGINT)])
+        sigaction(SIGINT, &sa_int_old, NULL);
     sigaction(SIGQUIT, &sa_quit_old, NULL);
     return rc;
 }
@@ -6297,6 +6409,9 @@ static int sh_state_run(struct sh *sh, int fd)
             goto out;
         sh->trap_inherited[t] = true;
     }
+    n = blob_getn(&b, 0, (1L << SH_NTRAPS) - 1);
+    for (int i = 1; i < SH_NTRAPS; i++)
+        sh->ign_on_entry[i] = (n >> i) & 1;
     n = blob_getn(&b, 0, SH_JOBS);
     for (long i = 0; i < n && !b.bad; i++) {
         struct sh_job *j = &sh_jobs[blob_getn(&b, 0, SH_JOBS - 1)];
@@ -6356,6 +6471,13 @@ int toolbox_sh_main(int argc, char **argv)
     }
     if (state_fd < 0 && !getenv("PATH"))
         setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+    /* A subshell (-S) is the same shell as its parent, not a new invocation. */
+    for (int i = 1; state_fd < 0 && i < SH_NTRAPS; i++) {
+        struct sigaction old;
+
+        sh.ign_on_entry[i] = sigaction(sh_trap_sigs[i].sig, NULL, &old) == 0 &&
+                             old.sa_handler == SIG_IGN;
+    }
     if (state_fd >= 0) {
         opt = sh_state_run(&sh, state_fd);
     } else if (command) {

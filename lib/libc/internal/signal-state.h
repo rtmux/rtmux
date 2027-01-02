@@ -48,6 +48,11 @@ void __libc_signal_exec_begin(sigset_t *ignored,
 void __libc_signal_exec_end(void) __hidden;
 void __libc_signal_exec_inherit(uint64_t ignored, uint64_t blocked) __hidden;
 
+/* What posix_spawn passes on (see PSPAWN_EXT_SIGSTATE): the signals whose
+ * disposition is SIG_IGN, and the calling thread's mask. No signal is held.
+ */
+void __libc_signal_spawn_state(sigset_t *ignored, sigset_t *mask) __hidden;
+
 /* Act on the signals roottask kept for this image until it registered its
  * system channel (signal n at bit n of sigs, sent last by sender), before the
  * system thread is created and before main: no handler is installed yet. A stop
