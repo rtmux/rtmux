@@ -10,6 +10,6 @@
 # that links libc.so; a linker upgrade can move libc.so, so re-baseline then.
 config sha256:3f27a1f264f0710a3a6f6f41513c6e68850a1043e6031e4478f3b7495229e89c
 kernel    2  465704  18784     102184
-roottask  2  470513   5900    2819508
+roottask  2  472361   5908    2590132
 libc.so   2  253934   5604      20848
 initramfs.cpio  5  4835328

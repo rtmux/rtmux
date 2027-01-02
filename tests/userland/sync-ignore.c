@@ -61,6 +61,9 @@ static int ignore_close_ocb(ioserv_context_t *ctp, void *reserved, void *ocb)
  */
 static int wedge;
 
+/* -x: the sync ends the server, so that its parent can tell it came. */
+static int ends;
+
 static int ignore_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
 {
     (void) ctp;
@@ -68,6 +71,8 @@ static int ignore_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     if (msg->i.devctl_cmd == DEVCTL_FS_SYNC) {
         while (wedge)
             sleep(1);
+        if (ends)
+            _exit(EXIT_SUCCESS);
         return IOSERV_NOREPLY; /* the client stays blocked in send */
     }
     return ENOSYS;
@@ -137,7 +142,10 @@ int main(int argc, char **argv)
         .maximum = 2,
     };
     thread_pool_t *pool;
+    const char *path = argc > 2 ? argv[2] : MOUNT_PATH; /* -w PATH */
 
+    if (argc > 1 && !strcmp(argv[1], "-x"))
+        ends = 1;
     if (argc > 1 && !strcmp(argv[1], "-w")) {
         wedge = 1;
         attr.hi_water = attr.maximum = 1;
@@ -147,9 +155,9 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     attr.handle = dpp;
-    if (ioserv_attach(dpp, NULL, MOUNT_PATH, _FTYPE_ANY, IOSERV_FLAG_DIR,
+    if (ioserv_attach(dpp, NULL, path, _FTYPE_ANY, IOSERV_FLAG_DIR,
                       &connect_ops, &io_ops, NULL) == -1) {
-        fprintf(stderr, "sync-ignore: attach %s: %s\n", MOUNT_PATH,
+        fprintf(stderr, "sync-ignore: attach %s: %s\n", path,
                 strerror(errno));
         return EXIT_FAILURE;
     }

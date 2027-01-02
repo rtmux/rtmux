@@ -8,6 +8,7 @@
 #include "externs.h"
 #include <pthread.h>
 #include <stdalign.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <devctl/common.h>
 #include <sys/iomsg.h>
@@ -106,21 +107,28 @@ static int sync_one(const struct sync_target *t, uint64_t deadline)
 /* sync_one() bounds itself with kernel send/reply timeouts, but the kernel
  * keeps a reply-blocked client until the server has seen the unblock request,
  * so a server with no free dispatch thread holds it past the deadline. Run each
- * mount from a short-lived detached worker and wait for it with a timed wait;
- * past the deadline plus SYNC_GRACE_MS the worker is abandoned (it frees itself
+ * mount from a short-lived worker and wait for it with a timed wait; past the
+ * deadline plus SYNC_GRACE_MS the worker is abandoned (it gives its slot back
  * if it ever returns) and the sweep moves on.
  */
 #define SYNC_GRACE_MS 250
 #define SYNC_WORKER_STACK 16384
 
-/* pthread_create() cannot get a stack from inside a roottask worker, so the
- * workers run on static (BSS) stacks as the heartbeat thread does. A slot is
- * handed out round robin and held until its worker returns, so a wedged worker
- * keeps its slot and an exiting one is not handed out again straight away.
+/* pthread_create() cannot get a stack from inside a roottask worker, so each
+ * worker gets one from here, and a slot is held until its worker has returned.
+ * One sweep runs at a time and visits one mount at a time, so only a worker
+ * stuck on a wedged server makes another slot necessary. SYNC_STATIC_STACKS are
+ * there from the start, for a sweep with no memory to be had; the others are
+ * mapped when first needed and kept.
  */
-static alignas(16) char worker_stack[SYNC_MAX_TARGETS][SYNC_WORKER_STACK];
-static unsigned char slot_busy[SYNC_MAX_TARGETS];
-static unsigned slot_next;
+#define SYNC_STATIC_STACKS 2
+static alignas(16) char static_stack[SYNC_STATIC_STACKS][SYNC_WORKER_STACK];
+
+static struct {
+    char *stack;
+    int tid; /* the worker, which has to be joined, if not 0 */
+    bool busy;
+} slots[SYNC_MAX_TARGETS];
 
 struct sync_job {
     struct sync_target target;
@@ -165,32 +173,54 @@ static void stuck_clear(const struct sync_target *t)
     pthread_mutex_unlock(&stuck_mutex);
 }
 
-static void slot_release(unsigned slot)
+/* Free a slot. tid names the worker that is about to leave its stack, 0 for
+ * none; slot_take() joins it before the stack is used again.
+ */
+static void slot_release(unsigned slot, int tid)
 {
     pthread_mutex_lock(&stuck_mutex);
-    slot_busy[slot] = 0;
+    slots[slot].tid = tid;
+    slots[slot].busy = false;
     pthread_mutex_unlock(&stuck_mutex);
 }
 
+/* Take a slot with a stack.
+ *
+ * Returns EOK, ENOMEM when one more stack cannot be mapped, or EAGAIN when
+ * stuck workers hold every slot.
+ */
 static int slot_take(unsigned *slot)
 {
-    unsigned n;
-    int ok = 0;
+    uintptr_t stack;
+    unsigned s;
+    int err = EOK;
 
     pthread_mutex_lock(&stuck_mutex);
-    for (n = 0; n < SYNC_MAX_TARGETS; n++) {
-        unsigned s = (slot_next + n) % SYNC_MAX_TARGETS;
-
-        if (!slot_busy[s]) {
-            slot_busy[s] = 1;
-            slot_next = s + 1;
-            *slot = s;
-            ok = 1;
-            break;
-        }
-    }
+    for (s = 0; s < SYNC_MAX_TARGETS && slots[s].busy; s++)
+        ;
+    if (s < SYNC_MAX_TARGETS)
+        slots[s].busy = true;
     pthread_mutex_unlock(&stuck_mutex);
-    return ok;
+    if (s == SYNC_MAX_TARGETS)
+        return EAGAIN;
+
+    if (slots[s].tid) {
+        (void) pthread_join((pthread_t) slots[s].tid, NULL);
+        slots[s].tid = 0;
+    }
+    if (s < SYNC_STATIC_STACKS) {
+        slots[s].stack = static_stack[s];
+    } else if (!slots[s].stack) {
+        err = roottask_mmap_anon_user(SYNC_WORKER_STACK, PROT_READ | PROT_WRITE,
+                                      &stack);
+        if (err != EOK) {
+            slot_release(s, 0);
+            return err;
+        }
+        slots[s].stack = (char *) stack;
+    }
+    *slot = s;
+    return EOK;
 }
 
 static void *sync_worker(void *arg)
@@ -210,15 +240,16 @@ static void *sync_worker(void *arg)
     if (abandoned) {
         stuck_clear(&j->target);
         free(j);
+        slot_release(slot, (int) pthread_self());
     }
-    slot_release(slot);
     /* A __thread_create thread has no return address: end it explicitly. */
     (void) thread_destroy_r(0, -1, NULL);
     return NULL;
 }
 
 /* Like sync_one(), but returns ETIMEDOUT by the deadline plus grace even when
- * the server never lets the blocked send go.
+ * the server never lets the blocked send go, and the error of slot_take() when
+ * there is no stack for a worker.
  */
 static int sync_one_bounded(const struct sync_target *t, uint64_t deadline)
 {
@@ -227,7 +258,7 @@ static int sync_one_bounded(const struct sync_target *t, uint64_t deadline)
     pthread_condattr_t cattr;
     struct timespec ts;
     uint64_t until = deadline + (uint64_t) SYNC_GRACE_MS * 1000000ULL;
-    int err, rc;
+    int err, rc, tid;
 
     pthread_mutex_lock(&stuck_mutex);
     rc = stuck_find(t);
@@ -238,9 +269,14 @@ static int sync_one_bounded(const struct sync_target *t, uint64_t deadline)
     j = calloc(1, sizeof *j);
     if (!j)
         return sync_one(t, deadline);
-    if (!slot_take(&j->slot)) {
+
+    /* Not inline then, as stuck workers are what takes the slots: the server
+     * could be one more that holds this thread past every deadline.
+     */
+    err = slot_take(&j->slot);
+    if (err != EOK) {
         free(j);
-        return sync_one(t, deadline);
+        return err;
     }
     j->target = *t;
     j->deadline = deadline;
@@ -249,11 +285,11 @@ static int sync_one_bounded(const struct sync_target *t, uint64_t deadline)
     (void) pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
     pthread_cond_init(&j->cond, &cattr);
     memset(&attr, 0, sizeof attr);
-    attr.stackaddr = worker_stack[j->slot];
+    attr.stackaddr = slots[j->slot].stack;
     attr.stacksize = SYNC_WORKER_STACK;
-    attr.flags = PTHREAD_CREATE_DETACHED;
-    if (__thread_create(0, sync_worker, j, &attr) < 0) {
-        slot_release(j->slot);
+    tid = __thread_create(0, sync_worker, j, &attr);
+    if (tid < 0) {
+        slot_release(j->slot, 0);
         free(j);
         return sync_one(t, deadline);
     }
@@ -266,6 +302,9 @@ static int sync_one_bounded(const struct sync_target *t, uint64_t deadline)
     if (j->state == 1) {
         err = j->err;
         pthread_mutex_unlock(&j->lock);
+        /* It has only to unlock and exit: then its stack is free again. */
+        (void) pthread_join((pthread_t) tid, NULL);
+        slot_release(j->slot, 0);
         free(j);
         return err;
     }
