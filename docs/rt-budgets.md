@@ -2781,12 +2781,12 @@ canary intact at peak pressure, realtime loop not starved.
 
 ### Allocator backing requests and the allocator lock
 
-libc's malloc (lib/libc/alloc/malloc-core.c) cuts small blocks from 256 KiB
-chunks, so one request for backing store (`__crt_morecore`, an mmap to the
-memory server with the default backing) serves many allocations, and it drops
-the allocator lock while the request is out, so a thread waiting for memory
-never makes the others wait for the lock. `__rtmux_mallocstats_morecore()`
-counts the requests, mapped blocks included.
+libc's malloc (lib/libc/alloc/malloc-core.c) cuts small blocks from chunks of
+32, 64 and 128 KiB, then of 256 KiB each, so one request for backing store
+(`__crt_morecore`, an mmap to the memory server with the default backing)
+serves many allocations, and it drops the allocator lock while the request is
+out, so a thread waiting for memory never makes the others wait for the lock.
+`__rtmux_mallocstats_morecore()` counts the requests, mapped blocks included.
 
 The malloc phase of `lock-rank-stress` (tests/userland/lock-rank-stress/malloc.c)
 gates both. Four threads each hold 2048 blocks of 16 to 2048 bytes (8192 in
@@ -2812,9 +2812,10 @@ CPUS=1 and 18 to 19 over 12 runs with CPUS=8. The host test
 within the 12 it allows after.
 
 K = 192 puts the bound at 42: above the largest count measured (33) and above
-what the workload can need with every block held at once (32 chunks, a short
-tail, and an idle chunk for each of the other three threads), and below the
-smallest count measured before the fix (64). Two deliberate regressions fail it:
+what the workload can need with every block held at once (32 chunks, three more
+for the small first ones, a short tail, and an idle chunk for each of the other
+three threads), and below the smallest count measured before the fix (64). Two
+deliberate regressions fail it:
 refill keeping the lock across `__crt_morecore` gives `held=1` on the first
 request, and 4 KiB chunks give 1890 requests.
 

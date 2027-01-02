@@ -182,10 +182,18 @@ static void test_large_cache(void)
     static struct blk held[64];
     struct blk a, b, c;
     unsigned long long failed;
-    void *small = __crt_malloc(8); /* the classes hold a chunk from here on */
-    int nheld = drain(held, 64);
+    /* These fill the chunks of 32, 64 and 128 KiB a heap starts with, so the
+     * 8 byte block comes from a fresh one of 256 KiB, which the classes hold
+     * from here on.
+     */
+    void *fill[7], *small;
+    int nheld;
     struct roottask_heap_stats st;
 
+    for (int i = 0; i < 7; i++)
+        fill[i] = __crt_malloc(32760);
+    small = __crt_malloc(8);
+    nheld = drain(held, 64);
     roottask_heap_stats(&st);
     CHECK(small && st.largest == 0, "arena drained: largest %zu", st.largest);
 
@@ -213,6 +221,8 @@ static void test_large_cache(void)
 out:
     while (nheld--)
         __crt_lesscore(held[nheld].p, held[nheld].n);
+    for (int i = 0; i < 7; i++)
+        __crt_free(fill[i]);
     __crt_free(small);
 }
 
