@@ -45,6 +45,7 @@
 #include <termios.h>
 
 #include "test.h"
+#include "test-util.h"
 #include "inject-reap.h"
 
 /* Handlers can only safely touch volatile sig_atomic_t under POSIX. */
@@ -547,7 +548,7 @@ static int kill_sender(pid_t root_pid, pid_t same_uid_pid)
 static int si_sender(pid_t target);
 static int si_prio_child(void);
 
-static int eintr_remote_child(void);
+static int eintr_remote_child(bool pin, int parent_coid);
 static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
 static int wait_many_child(void);
@@ -587,8 +588,10 @@ int kill_child(int argc, char **argv)
     }
     if (argc == 3 && !strcmp(argv[1], "--kill-eintr-one"))
         return eintr_one_child(atoi(argv[2]));
-    if (argc == 2 && !strcmp(argv[1], "--kill-eintr"))
-        return eintr_remote_child();
+    if (argc == 3 && !strcmp(argv[1], "--kill-eintr"))
+        return eintr_remote_child(false, atoi(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "--kill-eintr-pinned"))
+        return eintr_remote_child(true, atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-many"))
         return wait_many_child();
     if (argc == 2 && !strcmp(argv[1], "--kill-wait-reserve"))
@@ -4114,13 +4117,49 @@ static void *eintr_remote_reader(void *arg)
     return arg;
 }
 
-static int eintr_remote_child(void)
+static void *eintr_busy(void *arg)
+{
+    while (!__atomic_load_n(&ej.done, __ATOMIC_ACQUIRE))
+        ;
+    return arg;
+}
+
+enum { EINTR_REMOTE_PRIO = 20 };
+
+/* sem_timedwait first tries a nonblocking read on the same connection.
+ * Only the blocking read arms a reply timeout.
+ */
+static int eintr_parent_waiting(const procfs_status *st, const void *arg)
+{
+    return st->state == STATE_REPLY && st->blocked.connect.pid == ROOTTASK_PID &&
+           st->blocked.connect.coid == *(const int *) arg &&
+           (st->timeout & RTMUX_TIMEOUT_REPLY);
+}
+
+static int eintr_remote_child(bool pin, int parent_coid)
 {
     sem_t *ready = kill_sem("eready", 0, 0);
     pthread_t t;
 
     if (ready == SEM_FAILED || pipe(ej.fds) != 0)
         return 100;
+    if (pin) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+        /* An idle hart could steal the worker after it replies to the
+         * poster. Keep each other hart busy above its base (10) but
+         * below the loan (20). Each thread inherits its hart.
+         */
+        if (n < 1 || n > 32)
+            return 107;
+        for (long i = 1; i < n; i++) {
+            if (test_pin_mask(1U << i) != 0 ||
+                test_start_thread(&t, SCHED_FIFO, 15, eintr_busy, NULL) != EOK)
+                return 105;
+        }
+        if (test_pin_mask(1U) != 0)
+            return 106;
+    }
     eintr_install(0);
     if (pthread_create(&t, NULL, eintr_remote_reader, NULL) != 0)
         return 101;
@@ -4132,7 +4171,25 @@ static int eintr_remote_child(void)
      */
     if (!test_thread_blocked(t, STATE_REPLY))
         return 104;
-    (void) sem_post(ready);
+
+    /* An early post would only increment the count, bypassing both replies. */
+    int fd = test_proc_open(getppid());
+    bool waiting = fd >= 0 &&
+                   test_tid_wait(fd, 1, 3000, eintr_parent_waiting, &parent_coid);
+
+    if (fd >= 0)
+        (void) close(fd);
+    if (!waiting)
+        return 108;
+    if (pin) {
+        struct sched_param sp;
+
+        if (__sched_get(0, 0, &sp) != SCHED_FIFO ||
+            sp.sched_priority != EINTR_REMOTE_PRIO)
+            return 110;
+    }
+    if (sem_post(ready) == -1)
+        return 109;
 
     /* Spin, not sleep_ms(): a sleeping main thread would itself be a registered
      * waiter with a lower tid than the reader, and take the interrupt.
@@ -4145,34 +4202,110 @@ static int eintr_remote_child(void)
     return ej.ret == -1 && ej.err == EINTR && eintr_hits == 1 ? 0 : 103;
 }
 
-static void test_eintr_remote(void)
+static bool eintr_remote_case(const char *name, bool pin)
 {
-    char *argv[] = {"syscall_testing", "--kill-eintr", NULL};
+    char coid[16];
+    sem_t *sem = kill_sem("eready", 0, 1);
+    struct timespec dl;
     pid_t child;
+    bool ready, reaped = false;
     int status = -1;
 
-    kill_sem_create("eready", 0);
-    if (posix_spawn(&child, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
-            0 ||
-        !kill_wait_sem("eready", 0, 5000)) {
-        test_fail("eintr_remote fixture", "child did not start");
-        kill_sem_drop("eready", 0);
-        return;
+    if (sem == SEM_FAILED) {
+        test_fail(name, "could not create eready");
+        return true;
     }
+    snprintf(coid, sizeof coid, "%d", (int) sem->count);
+    child = si_spawn(pin ? "--kill-eintr-pinned" : "--kill-eintr", coid,
+                     pin ? EINTR_REMOTE_PRIO : 0);
+    if (child < 0) {
+        test_fail(name, "spawn failed");
+        reaped = true; /* no child left to share "eready" */
+        goto out;
+    }
+    (void) clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 5;
+    ready = sem_timedwait(sem, &dl) == 0;
+    if (!ready)
+        goto kill_child;
     sleep_ms(10);
-    (void) kill(child, SIGUSR1);
-    (void) waitpid(child, &status, 0);
+    if (kill(child, SIGUSR1) != 0) {
+        char why[96];
+
+        snprintf(why, sizeof why, "kill(SIGUSR1) failed: %s", strerror(errno));
+        test_fail(name, why);
+        goto kill_child;
+    }
+    if (!test_waitpid_ms(child, &status, 5000)) {
+        test_fail(name, "child did not exit after SIGUSR1");
+        goto kill_child;
+    }
+    reaped = true;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        test_ok("eintr_remote: a signal from another process interrupts the reader");
+        test_ok(name);
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 102) {
+        test_fail(name, "child exhausted its yields waiting for the reader");
     } else {
         char why[64];
 
         snprintf(why, sizeof why, "child status 0x%x (100+ = fixture step)",
                  (unsigned) status);
-        test_fail("eintr_remote: a signal from another process interrupts the reader",
-                  why);
+        test_fail(name, why);
     }
+    goto out;
+
+kill_child:
+    if (kill(child, SIGKILL) != 0 && errno != ESRCH)
+        test_fail(name, "SIGKILL failed");
+    reaped = test_waitpid_ms(child, &status, 5000);
+    if (!ready && reaped && WIFEXITED(status) && WEXITSTATUS(status) >= 100) {
+        char why[64];
+
+        snprintf(why, sizeof why, "child setup step %d failed",
+                 WEXITSTATUS(status));
+        test_fail(name, why);
+    } else if (!ready) {
+        test_fail(name, "child did not signal readiness");
+    }
+    if (!reaped)
+        test_fail(name, "child not reaped within 5 s after SIGKILL");
+out:
+    (void) sem_close(sem);
     kill_sem_drop("eready", 0);
+    return reaped;
+}
+
+static void test_eintr_remote(void)
+{
+    const char *name = "eintr_remote at FIFO 20";
+    struct sched_param saved, high = {.sched_priority = EINTR_REMOTE_PRIO};
+    int policy;
+
+    if (!eintr_remote_case("eintr_remote: a signal from another process "
+                           "interrupts the reader",
+                           false)) {
+        test_skip(name, "earlier child not reaped; it still shares \"eready\"");
+        return;
+    }
+
+    /* Guard the FIFO 21 raise in reply_post_and_waiter. With both clients
+     * at 20, the worker answers the poster first. If it drops to 10 before
+     * answering the waiter, the spinning poster can starve it.
+     */
+    policy = __sched_get(0, 0, &saved);
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &high) != EOK) {
+        test_fail(name, "could not set up scheduling");
+        return;
+    }
+    if (test_pin_mask(1U) != 0) {
+        test_fail(name, "could not pin parent");
+    } else {
+        (void) eintr_remote_case(name, true);
+        if (test_pin_mask(~0U) != 0)
+            test_fail(name, "could not restore runmask");
+    }
+    if (__sched_set(0, 0, policy, &saved) != EOK)
+        test_fail(name, "could not restore scheduling");
 }
 
 /* thread_ctl(RTMUX_TCTL_INTERRUPT) refusals: it only breaks a thread of the
