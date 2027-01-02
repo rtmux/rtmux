@@ -63,8 +63,10 @@ reports it; it finds the auxiliary vector through `environ`, so a start file
 must set `environ` to the initial envp before calling `__rtmux_syschan_init()`,
 as `crt0.S` does). The loader identifies a library already loaded by name, and
 by device and inode only when the filesystem reports a non-zero inode (the
-initramfs reports 0 for every file). `dlsym` is provided by the loader library, not libc, and shared
-objects must carry a hash table the loader understands.
+initramfs reports 0 for every file). `dlopen`, `dlsym` and the loader's other
+exports are provided by the loader library, not libc: a program or shared object
+reaches them through its ordinary undefined references. Shared objects must
+carry a hash table the loader understands.
 
 A program, or an `LD_PRELOAD` object, that defines a function libc also exports
 replaces it for the program and its other libraries, but not for libc itself:
