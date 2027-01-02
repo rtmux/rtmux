@@ -515,11 +515,21 @@ helper_users=$(
     git grep -n 'roottask_mmap_phys_user(' -- servers include 2>/dev/null |
     grep -Ev '^include/priv\.h:' |
     grep -Ev '^servers/roottask/proc/kext-wrappers\.c:' |
-    grep -Ev '^servers/roottask/path/cpiofs\.c:' || true
+    grep -Ev '^servers/roottask/path/cpiofs\.c:' |
+    grep -Ev '^servers/roottask/path/devtext-rx\.c:' || true
 )
 if test -n "$helper_users"; then
     echo "MAP_PHYS inventory: bootstrap phys-map helper gained a caller" >&2
     echo "$helper_users" >&2
+    exit 1
+fi
+
+if ! awk '
+/roottask_mmap_phys_user\(/ { calls++; if (/\(rx_uart\.phys, __PAGESIZE,/) call = NR }
+/PROT_READ \| PROT_WRITE \| PROT_NOCACHE, 0,/ && call && !prot { prot = NR }
+END { exit !(calls == 1 && call && prot && call < prot) }
+' servers/roottask/path/devtext-rx.c; then
+    echo "MAP_PHYS inventory: devtext console UART map must stay one uncached page" >&2
     exit 1
 fi
 

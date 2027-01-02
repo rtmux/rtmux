@@ -10,6 +10,7 @@
 #include <hwres.h>
 #include <sys/ioserv.h>
 #include "root-process.h"
+#include "roottask.h"
 
 #define HWRES_REQ_DESTROY (4 << 8)
 
@@ -362,6 +363,9 @@ int hwres_handler(message_context_t *mctp,
         ret = do_attach(request, msg->i.count, rsrcname, name_end, pid);
 
         if (ret == EOK) {
+            for (unsigned i = 0; i < msg->i.count; i++)
+                if ((request[i].flags & HWRES_TYPE_MASK) == HWRES_MEMORY)
+                    devtext_rx_claimed(request[i].start, request[i].end);
             SETIOV(&reply_iov[0], request, msg->i.nbytes);
             msg_replyv(ctp->rcvid, ret, reply_iov, 1);
             ret = IOSERV_NOREPLY;

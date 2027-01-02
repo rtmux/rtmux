@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <sys/poll.h>
 #include <termios.h>
 #include <sys/ioserv-tty.h>
@@ -19,12 +20,12 @@
 #include <devctl/tty.h>
 #include <sys/procmsg.h>
 #include "pinode.h"
+#include "devtext-rx.h"
 
 /* Both locks inherit priority; devtext_init() sets them up. The watcher thread
- * runs below the dispatch workers and holds text_mutex again each time its
- * timed wait ends, so with a plain mutex a preempted watcher stalls every
- * worker that closes /dev/text, and each blocked worker makes the pool start
- * another.
+ * runs below the dispatch workers and takes text_mutex each time it wakes, so
+ * with a plain mutex a preempted watcher stalls every worker that closes
+ * /dev/text, and each blocked worker makes the pool start another.
  *
  * text_mutex guards the typed-ahead ring, the armed notifications and the
  * termios state. text_out_mutex orders console output only, and no path writes
@@ -47,8 +48,9 @@ static dev_t text_devno;
 /* Terminal state for /dev/console (minimal termios support for early userland)
  */
 static struct termios text_termios;
-static pid_t text_pgrp;
-static pid_t text_sid; /* leader of the session this is the terminal of, or 0 */
+static _Atomic pid_t text_pgrp;
+/* Leader of the session this is the terminal of, or 0. */
+static _Atomic pid_t text_sid;
 static struct tty_owner text_owner; /* who may read or control it */
 
 /* A copy of the terminal state, taken under text_mutex: tcsetattr writes the
@@ -140,19 +142,98 @@ static int text_signal_char(int c)
 static struct ioserv_ldisc text_input;
 
 /* Armed readiness notifications (_IO_NOTIFY), under text_mutex like the ring.
- * The console raises no interrupt, so the watcher thread looks for input while
- * a poller is armed and wakes it once a read can return.
+ * The watcher thread moves input into the ring and wakes a poller once a read
+ * can return.
  */
 static ioserv_notify_t text_notify_lists[IOSERV_NOTIFY_COUNT];
 
-/* Signalled when a poller arms, so the watcher starts looking at once. */
-static pthread_cond_t text_watch_cond;
+/* Posted by the console RX interrupt thread when input arrives and when it
+ * stops, when hwres hands the UART to a driver, by a flush with the RX
+ * interrupt, by a read or termios change that makes room for a stalled pump,
+ * and, while the console is polled, when a poller arms.
+ */
+static sync_t text_watch_sem;
 
 /* Static stack: the watcher is made with __thread_create before the message
  * pool runs, as pthread_create cannot get a stack from a roottask worker.
  */
 #define TEXT_WATCHER_STACK 8192
 static alignas(16) char text_watcher_stack[TEXT_WATCHER_STACK];
+
+/* The next byte typed, or -1, under text_mutex. While the RX interrupt thread
+ * reads the UART, nothing else may.
+ */
+static int text_getc(void)
+{
+    int c = devtext_rx_getc();
+
+    if (c < 0 && !devtext_rx_irq())
+        c = root_console_getchar();
+    return c;
+}
+
+/* Set under text_mutex when text_pump() stopped on a full ring. With the RX
+ * interrupt only the watcher takes what is left in the FIFO, so the reader that
+ * makes room posts it.
+ */
+static bool text_pump_stalled;
+
+static bool text_input_full(void)
+{
+    return text_input.head - text_input.tail > TTY_QUEUE - TTY_LINE;
+}
+
+static inline void text_watch_post(void)
+{
+    (void) sync_sem_post_r(&text_watch_sem);
+}
+
+/* Wait for a post, at most ms milliseconds unless ms is 0. */
+static void text_watch_wait(long ms)
+{
+    uint64_t to = (uint64_t) ms * 1000000ULL;
+    int ret;
+
+    /* The thread was created with its timeout timer, so arming cannot fail;
+     * waiting without the timeout could last forever.
+     */
+    if (ms && __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEM, NULL, &to,
+                                NULL) < 0)
+        crash();
+    ret = sync_sem_wait_r(&text_watch_sem, 0);
+
+    /* A wait that did not block leaves the timeout armed. */
+    if (ms)
+        (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    if (ret != EOK && ret != -ETIMEDOUT && ret != -EINTR)
+        crash();
+}
+
+/* Under text_mutex, after the ring shrinks. */
+static void text_pump_resume(void)
+{
+    if (text_pump_stalled && !text_input_full()) {
+        text_pump_stalled = false;
+        text_watch_post();
+    }
+}
+
+/* Drop the bytes typed and not yet taken, under text_mutex, after emptying the
+ * ring. With the RX interrupt thread this misses bytes still in the UART's FIFO
+ * and the one the IST holds, which it queues after the flush, and the watcher
+ * is posted to free the discarded space now.
+ */
+static void text_drop_typed(void)
+{
+    if (devtext_rx_irq()) {
+        devtext_rx_flush();
+        text_pump_stalled = false;
+        text_watch_post();
+    } else {
+        while (root_console_getchar() >= 0)
+            ;
+    }
+}
 
 /* Drain available console input through the line discipline. Deliver signal
  * characters to the foreground group and emit echo outside text_mutex.
@@ -166,16 +247,18 @@ static void text_pump(void)
         size_t echo_len = 0;
 
         root_mutex_lock(&text_mutex);
-        if (text_input.head - text_input.tail > TTY_QUEUE - TTY_LINE) {
+        if (text_input_full()) {
+            text_pump_stalled = true;
             pthread_mutex_unlock(&text_mutex);
             return;
         }
-        c = root_console_getchar();
+        c = text_getc();
         if (c < 0) {
             pthread_mutex_unlock(&text_mutex);
             return;
         }
-        sid = text_sid; /* the session the key was typed to */
+        /* The session the key was typed to. */
+        sid = atomic_load_explicit(&text_sid, memory_order_relaxed);
         if (!sid || !(sig = text_signal_char(c))) {
             struct tty_echo output;
             ioserv_ldisc_feed(&text_input, &text_termios, (unsigned char) c,
@@ -188,8 +271,10 @@ static void text_pump(void)
         if (!(text_termios.c_lflag & NOFLSH)) {
             text_input.tail = text_input.head;
             text_input.editing = 0;
-            while (root_console_getchar() >= 0)
-                ;
+
+            /* The FIFO holds only what was typed after c: keep it. */
+            if (!devtext_rx_irq())
+                text_drop_typed();
         }
         if ((text_termios.c_lflag & ECHO) && c < ' ') {
             echo[0] = '^';
@@ -207,48 +292,74 @@ static void text_pump(void)
     }
 }
 
-/* How often the watcher looks at the console: a poller waiting on it is woken
- * within TEXT_WATCH_ARMED_MS of a key press. The console raises no interrupt.
+/* Without the RX interrupt, how often the watcher looks at the SBI console: a
+ * poller waiting on it is woken within TEXT_WATCH_ARMED_MS of a key press once
+ * the watcher has seen it armed.
  */
 #define TEXT_WATCH_MS 50
 #define TEXT_WATCH_ARMED_MS 10
+
+/* At most one log line this often about input dropped on a full RX FIFO. */
+#define TEXT_DROP_LOG_NS 1000000000ULL
+
+/* Log the bytes the RX FIFO dropped since the last report. Watcher only. */
+static void text_report_drops(void)
+{
+    static unsigned reported;
+    static uint64_t last;
+    unsigned dropped = devtext_rx_dropped();
+    uint64_t now;
+
+    if (dropped == reported)
+        return;
+    now = ioserv_tty_now();
+    if (last && now - last < TEXT_DROP_LOG_NS)
+        return;
+    root_log("devtext: %u console input bytes dropped\n", dropped - reported);
+    reported = dropped;
+    last = now;
+}
 
 static void *text_watcher(void *arg)
 {
     int armed = 0;
 
     (void) arg;
-    root_mutex_lock(&text_mutex);
     for (;;) {
-        struct timespec until;
-        long ms = armed ? TEXT_WATCH_ARMED_MS : TEXT_WATCH_MS;
+        long ms;
 
-        clock_gettime(CLOCK_MONOTONIC, &until);
-        until.tv_nsec += ms * 1000000L;
-        if (until.tv_nsec >= 1000000000L) {
-            until.tv_sec++;
-            until.tv_nsec -= 1000000000L;
-        }
-        (void) pthread_cond_timedwait(&text_watch_cond, &text_mutex, &until);
+        if (devtext_rx_irq())
+            ms = 0;
+        else
+            ms = armed ? TEXT_WATCH_ARMED_MS : TEXT_WATCH_MS;
+        text_watch_wait(ms);
+        root_mutex_lock(&text_mutex);
         armed = ioserv_notify_armed(text_notify_lists, IOSERV_NOTIFY_INPUT, 1);
-        if (!text_sid && !armed)
-            continue;
         pthread_mutex_unlock(&text_mutex);
-        text_pump();
+
+        /* With the interrupt only the watcher takes input, so it takes it even
+         * with no session and no poller.
+         */
+        if (devtext_rx_irq() ||
+            atomic_load_explicit(&text_sid, memory_order_relaxed) || armed)
+            text_pump();
+        text_report_drops();
         root_mutex_lock(&text_mutex);
 
-        /* A poller may have armed while the lock was dropped; its signal was
-         * missed, so look again to pick the short interval for it.
+        /* Look again: pollers may have armed or gone while the lock was
+         * dropped, and this decides the wakeup and the next interval.
          */
         armed = ioserv_notify_armed(text_notify_lists, IOSERV_NOTIFY_INPUT, 1);
         if (armed && text_input.head != text_input.tail)
             ioserv_notify_trigger(text_notify_lists, 1, IOSERV_NOTIFY_INPUT);
+        pthread_mutex_unlock(&text_mutex);
     }
     return NULL;
 }
 
-/* A blocked console read periodically pumps input and checks for cancellation,
- * hangup and the per-read termios deadline.
+/* A blocked console read periodically looks for input, which it pumps itself
+ * only without the RX interrupt, and checks for cancellation, hangup and the
+ * per-read termios deadline.
  */
 static int text_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 {
@@ -306,7 +417,8 @@ static int text_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
         /* A line that is hung up, or was since the read began, is at end of
          * file, for a reader that waits too.
          */
-        text_pump();
+        if (!devtext_rx_irq())
+            text_pump();
         euid = ioserv_tty_client_uid(ctp->info.scoid);
         root_mutex_lock(&text_mutex);
 
@@ -329,6 +441,7 @@ static int text_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
                               ioflag & O_NONBLOCK, (char *) msg, size,
                               &consume);
         text_input.tail += consume;
+        text_pump_resume();
         pthread_mutex_unlock(&text_mutex);
         if (c >= 0)
             break;
@@ -439,8 +552,7 @@ static void text_set_owner(const struct tty_owner *set)
     if (ioserv_tty_set_owner(&text_owner, set)) {
         text_input.tail = text_input.head;
         text_input.editing = 0;
-        while (root_console_getchar() >= 0)
-            ;
+        text_drop_typed();
         ioserv_tty_wake_all(text_notify_lists);
     }
     pthread_mutex_unlock(&text_mutex);
@@ -514,9 +626,14 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         int flush = msg->i.devctl_cmd == DEVCTL_TTY_SET_ATTR_FLUSH;
         ioserv_ldisc_set(&text_input, &text_termios,
                          (const struct termios *) data, flush);
+
+        /* Without a flush, leaving ICANON drops EOF events, which can make room
+         * the stalled watcher must be woken for.
+         */
         if (flush)
-            while (root_console_getchar() >= 0)
-                ;
+            text_drop_typed();
+        else
+            text_pump_resume();
         memcpy(&text_termios, data, sizeof(struct termios));
         ioserv_tty_hangup_wake(text_notify_lists, &text_termios);
         if (ioserv_tty_hung_up(&text_termios))
@@ -525,12 +642,13 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         break;
 
     case DEVCTL_TTY_GET_PGRP:
-        *(pid_t *) data = text_pgrp;
+        *(pid_t *) data =
+            atomic_load_explicit(&text_pgrp, memory_order_relaxed);
         nbytes = sizeof(pid_t);
         break;
 
     case DEVCTL_TTY_GET_SID:
-        *(pid_t *) data = text_sid;
+        *(pid_t *) data = atomic_load_explicit(&text_sid, memory_order_relaxed);
         nbytes = sizeof(pid_t);
         break;
 
@@ -547,7 +665,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         if ((err = proc_jobctl_setpgrp(ROOTTASK_PID, ctp->info.pid, pgrp)) !=
             EOK)
             return err;
-        text_pgrp = pgrp;
+        atomic_store_explicit(&text_pgrp, pgrp, memory_order_relaxed);
         break;
     }
 
@@ -559,9 +677,9 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             return EPERM; /* only roottask binds the terminal */
         if (!ioserv_devctl_sent(ctp, msg, sizeof(pid_t)) || *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
-        root_mutex_lock(&text_mutex);
-        text_sid = text_pgrp = *(pid_t *) data;
-        pthread_mutex_unlock(&text_mutex);
+        atomic_store_explicit(&text_sid, *(pid_t *) data, memory_order_relaxed);
+        atomic_store_explicit(&text_pgrp, *(pid_t *) data,
+                              memory_order_relaxed);
         break;
 
     case DEVCTL_TTY_SET_OWNER:
@@ -573,10 +691,10 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         break;
 
     case DEVCTL_TTY_FLUSH:
-        /* Discard the edited line, queued records and whatever bytes are
-         * already available from the hardware. Output is written synchronously,
-         * so an output flush has nothing to discard. nbytes is caller-supplied,
-         * so reject a payload too short to hold the queue selector rather than
+        /* Discard the edited line, queued records and whatever bytes have been
+         * received and not yet taken. Output is written synchronously, so an
+         * output flush has nothing to discard. nbytes is caller-supplied, so
+         * reject a payload too short to hold the queue selector rather than
          * reading past it.
          */
         if (!ioserv_devctl_sent(ctp, msg, sizeof data->qsel))
@@ -586,8 +704,7 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             if ((err = ioserv_tty_access(&text_owner, ocb, euid, EPERM)) == 0) {
                 text_input.tail = text_input.head;
                 text_input.editing = 0;
-                while (root_console_getchar() >= 0)
-                    ;
+                text_drop_typed();
             }
             pthread_mutex_unlock(&text_mutex);
             if (err)
@@ -642,11 +759,11 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
 }
 
 /* _IO_NOTIFY for poll() and select(). Input is ready once a read would return a
- * character at once: what the console holds is moved into the ring first, so a
- * character typed before the poller armed is seen. Output is written
- * synchronously, so it is always ready. The ring is checked and the arm made
- * under text_mutex, which the watcher also takes before it wakes pollers, so a
- * character it queues after the check still finds the arm.
+ * character at once: without the RX interrupt, what the console holds is moved
+ * into the ring first, so a character typed before the poller armed is seen.
+ * Output is written synchronously, so it is always ready. The ring is checked
+ * and the arm made under text_mutex, which the watcher also takes before it
+ * wakes pollers, so a character it queues after the check still finds the arm.
  */
 static int text_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
 {
@@ -655,7 +772,7 @@ static int text_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
     int refused;
     int ret;
 
-    if (msg->i.flags & (unsigned) _NOTIFY_COND_INPUT)
+    if ((msg->i.flags & (unsigned) _NOTIFY_COND_INPUT) && !devtext_rx_irq())
         text_pump();
     root_mutex_lock(&text_mutex);
     refused = ioserv_tty_access(&text_owner, ocb, euid, EACCES);
@@ -671,9 +788,9 @@ static int text_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
         trig |= _NOTIFY_COND_INPUT;
     ret = ioserv_notify(ctp, msg, text_notify_lists, trig,
                         ioserv_tty_hup(&text_termios), NULL);
-    if (ret == EAGAIN)
-        pthread_cond_signal(&text_watch_cond);
     pthread_mutex_unlock(&text_mutex);
+    if (ret == EAGAIN && !devtext_rx_irq())
+        text_watch_post();
     return ret;
 }
 
@@ -793,20 +910,32 @@ void devtext_init(void)
 
     {
         struct _thread_attr attr;
-        pthread_condattr_t cattr;
 
-        pthread_condattr_init(&cattr);
-        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-        pthread_cond_init(&text_watch_cond, &cattr);
-        pthread_condattr_destroy(&cattr);
+        if (sync_type_create_r(RTMUX_SYNC_SEM, &text_watch_sem, NULL) != EOK)
+            crash();
         memset(&attr, 0, sizeof attr);
         attr.stackaddr = text_watcher_stack;
         attr.stacksize = sizeof text_watcher_stack;
         attr.flags = PTHREAD_CREATE_DETACHED;
-        (void) __thread_create(0, text_watcher, NULL, &attr);
+        if (__thread_create(0, text_watcher, NULL, &attr) < 0)
+            crash();
     }
 
     ioserv_attach(dpp, NULL, "/dev/text", 0, 0, &text_connect_funcs,
                   &text_io_funcs, 0);
     hwres_proc_devno("dev", &text_devno, -1, 0);
+}
+
+static void text_rx_quiesce(void)
+{
+    root_mutex_lock(&text_mutex);
+    pthread_mutex_unlock(&text_mutex);
+}
+
+/* Take console input from the UART's interrupt where it can be. After
+ * devtext_init(), and after vm_init(): mapping the UART may need a page table.
+ */
+void devtext_rx_start(void)
+{
+    devtext_rx_init(text_watch_post, text_rx_quiesce);
 }

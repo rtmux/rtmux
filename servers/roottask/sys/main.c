@@ -289,6 +289,9 @@ int roottask_main(int argc, char **argv)
     /* Start VM service. It will install /dev/mem, /dev/zero and /dev/shmem/. */
     vm_init();
 
+    /* Console input from the UART's interrupt, where there is one. */
+    devtext_rx_start();
+
     /* Start process service. It will handle process commands (e.g. spawning,
      * sessions, terminating)
      */
