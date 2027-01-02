@@ -84,6 +84,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE_NAMED("stack-cache", stack_cache),
     TEST_SUITE_NAMED("map-churn", map_churn),
     TEST_SUITE_NAMED("tty-owner", tty_owner),
+    TEST_SUITE(tsd),
 #undef TEST_SUITE_NAMED
 #undef TEST_SUITE
 };
@@ -2803,6 +2804,7 @@ static const struct mode modes[] = {
     CHILD0("--thread-exit-child", thread_exit_child),
     CASE("--jobctl-stop-continue", NULL, test_jobctl_stop_continue),
     CASE("--thread-exit", NULL, test_thread_exit),
+    CHILD1("--tsd-fast-child", tsd_fast_child),
     CHILD0("--exit-heir-child", exit_heir_child),
     CHILD0("--exit-flag-child", exit_flag_child),
     CHILD0("--exit-counted-child", exit_counted_child),

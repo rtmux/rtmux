@@ -10,22 +10,25 @@
 #include <pthread.h>
 #include "pthread-key.h"
 
+/* O(1): publishing the dead generation is what retires every thread's value of
+ * the key; no thread's slot is visited (see _KEY_GEN_RETIRED).
+ */
 int pthread_key_delete(pthread_key_t key)
 {
-    if (key < 0 || (unsigned) key >= PTHREAD_KEYS_MAX || !_key_destructor)
+    uint64_t gen;
+
+    if (key < 0 || (unsigned) key >= PTHREAD_KEYS_MAX)
         return EINVAL;
 
-    if (pthread_mutex_lock(&_key_mutex) != EOK)
+    if (_key_lock(&_key_mutex, _KEY_TEST_KEY_MUTEX) != EOK)
         return EINVAL;
-    if (_key_destructor[key] == _KEY_NONE) {
+    gen = _key_gen[key];
+    if (!(gen & 1)) {
         pthread_mutex_unlock(&_key_mutex);
         return EINVAL;
     }
-    _key_destructor[key] = _KEY_NONE;
-    while (_key_count > 0 &&
-           _key_destructor[(pthread_key_t) _key_count - 1] == _KEY_NONE)
-        _key_count--;
-    _key_delete(key);
+    __atomic_store_n(&_key_gen[key], gen + 1, __ATOMIC_RELEASE);
+    _key_destructor[key] = NULL;
     pthread_mutex_unlock(&_key_mutex);
     return EOK;
 }

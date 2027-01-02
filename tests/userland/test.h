@@ -316,6 +316,8 @@ int attach_held_grace(void);
 int cred_alloc_failure(void);
 void timer_exit_scan(void);
 void test_thread_exit(void);
+void test_tsd(void);
+int tsd_fast_child(const char *users);
 int thread_exit_child(void);
 int exit_counted_window(void);
 int exit_counted_child(void);

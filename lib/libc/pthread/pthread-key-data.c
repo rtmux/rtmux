@@ -8,6 +8,6 @@
 #include <pthread.h>
 #include "pthread-key.h"
 
-_key_count_t _key_count = 0;
-_key_destructor_t *_key_destructor = NULL;
+_key_destructor_t *_key_destructor = NULL; /* allocated at first create */
+uint64_t _key_gen[PTHREAD_KEYS_MAX];
 pthread_mutex_t _key_mutex = PTHREAD_MUTEX_INITIALIZER;
