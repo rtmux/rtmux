@@ -5965,7 +5965,9 @@ The rows below are the segments gated so far:
   9287 set with the larger ring and the 9280 set with the smaller one).
   The timed-wait rows fell to 9281 when libc's calls to its own functions came
   to be bound at link time, which saves the three instructions of a PLT entry
-  per call;
+  per call, and to 9274 with the timer-disarm-earliest rows (902 and 920), again
+  by where the system's own timers fall, when the kernel's memory copy came to
+  move whole words;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -6201,6 +6203,11 @@ The rows below are the segments gated so far:
   90712 to 84180 and from 38893 to 35637, when roottask came to ask the kernel
   for what it needs of a run of pages in fewer calls: 36 private calls for the
   4 KiB pair where there were 48.
+  When the kernel's `memmove`, which `memcpy` calls, came to move whole words
+  where both ends share alignment, these two rows fell by 5010, `pte-map-256k`
+  by 1670 and `pte-unmap-256k` by 3340: 1670 for each record of a process that
+  roottask asks the kernel for (`kext_proc_query`). `signal-self` fell by 4106
+  and the donating round trip by 44 in the same change.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6236,7 +6243,7 @@ The rows below are the segments gated so far:
   and 1024 other timers armed far behind it. Disarming the earliest timer
   rebuilds the cached earliest deadline by a walk that stops at the first
   hardware timer of each of the wheel's sorted slots, so its count does not
-  grow with the armed count (909 with 1 other armed, 921 with 16, 128 and
+  grow with the armed count (902 with 1 other armed, 920 with 16, 128 and
   1024); disarming a timer behind the others walks nothing and costs 832 at
   any load. The arm rows put a timer in the middle of the others, which the
   sorted insert reaches by a walk from the slot's ends, so they grow (1027,
@@ -6479,9 +6486,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7937
-p99-count: 7937
-budget-count: 7937
+max-count: 7893
+p99-count: 7893
+budget-count: 7893
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6536,9 +6543,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9281
-p99-count: 9281
-budget-count: 9281
+max-count: 9274
+p99-count: 9274
+budget-count: 9274
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6555,9 +6562,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 9281
-p99-count: 9281
-budget-count: 9281
+max-count: 9274
+p99-count: 9274
+budget-count: 9274
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6821,9 +6828,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 19658
-p99-count: 19658
-budget-count: 19658
+max-count: 15552
+p99-count: 15552
+budget-count: 15552
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6859,9 +6866,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 84180
-p99-count: 84180
-budget-count: 84180
+max-count: 82510
+p99-count: 82510
+budget-count: 82510
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6878,9 +6885,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 35637
-p99-count: 35637
-budget-count: 35637
+max-count: 32297
+p99-count: 32297
+budget-count: 32297
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6916,9 +6923,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 61250
-p99-count: 61250
-budget-count: 61250
+max-count: 56240
+p99-count: 56240
+budget-count: 56240
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6935,9 +6942,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 63540
-p99-count: 63540
-budget-count: 63540
+max-count: 58530
+p99-count: 58530
+budget-count: 58530
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6973,9 +6980,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 909
-p99-count: 909
-budget-count: 909
+max-count: 902
+p99-count: 902
+budget-count: 902
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6992,9 +6999,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 921
-p99-count: 921
-budget-count: 921
+max-count: 920
+p99-count: 920
+budget-count: 920
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7011,9 +7018,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 921
-p99-count: 921
-budget-count: 921
+max-count: 920
+p99-count: 920
+budget-count: 920
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7030,9 +7037,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 921
-p99-count: 921
-budget-count: 921
+max-count: 920
+p99-count: 920
+budget-count: 920
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -7348,7 +7355,7 @@ slots, whatever the armed count:
 
 | Armed timers besides the one disarmed | 1 | 16 | 128 | 1024 |
 | --- | --- | --- | --- | --- |
-| Disarm of the earliest timer | 909 | 921 | 921 | 921 |
+| Disarm of the earliest timer | 902 | 920 | 920 | 920 |
 | The walk alone | 84 | 90 | 90 | 90 |
 | Arm into the middle | 1027 | 1063 | 1315 | 3277 |
 | Clock interrupt that fires a timer (lowest of 40, not gated) | 1929 | 1983 | 1961 | 1983 |

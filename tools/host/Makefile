@@ -377,6 +377,12 @@ HOST_TESTS += kernel-vector-test
 kernel-vector-test_DEPS = ../../kernel/object/vector.c
 kernel-vector-test_FLAGS = $(HOST_CFLAGS) -std=c11
 
+# The kernel's memmove and memcpy, built without builtins as the kernel is.
+HOST_TESTS += kernel-copy-test
+kernel-copy-test_DEPS = ../../kernel/startup/lib/mem.c
+kernel-copy-test_FLAGS = $(HOST_CFLAGS) -std=c11 -fno-builtin -U_FORTIFY_SOURCE \
+                         -D_FORTIFY_SOURCE=0
+
 HOST_TESTS += request-current-test
 request-current-test_DEPS = ../../kernel/ipc/request-current.h ../../internal/include/sys/calls.h
 request-current-test_FLAGS = $(HOST_CFLAGS) -std=c11 -idirafter ../../internal/include

@@ -62,19 +62,47 @@ int memcmp(const void *v1, const void *v2, size_t n)
     return 0;
 }
 
+/* A word as memmove moves it: it may alias any object. */
+typedef uint64_t __attribute__((__may_alias__)) copy_word_t;
+#define COPY_WORD sizeof(copy_word_t)
+
+/* Whole words when both ends share alignment, with bytes before and after them.
+ * Volatile keeps the compiler from turning a loop into a call to memmove or
+ * memcpy, which would come back here.
+ */
 void *memmove(void *dst, const void *src, size_t n)
 {
-    const char *s = src;
-    char *d = dst;
+    volatile unsigned char *d = dst, *end;
+    const volatile unsigned char *s = src;
+    int words = (((uintptr_t) d ^ (uintptr_t) s) & (COPY_WORD - 1)) == 0;
 
-    if (s < d && s + n > d) {
-        s += n;
-        d += n;
-        while (n-- > 0)
-            *--d = *--s;
-    } else {
-        while (n-- > 0)
+    if ((uintptr_t) d - (uintptr_t) s >= n) {
+        if (words) {
+            for (; n > 0 && ((uintptr_t) d & (COPY_WORD - 1)); n--)
+                *d++ = *s++;
+            for (end = d + (n & ~(COPY_WORD - 1)); d != end;
+                 d += COPY_WORD, s += COPY_WORD)
+                *(volatile copy_word_t *) d = *(const volatile copy_word_t *) s;
+            n &= COPY_WORD - 1;
+        }
+        for (end = d + n; d != end;)
             *d++ = *s++;
+    } else {
+        /* dst is inside src: from the end down */
+        d += n;
+        s += n;
+        if (words) {
+            for (; n > 0 && ((uintptr_t) d & (COPY_WORD - 1)); n--)
+                *--d = *--s;
+            for (end = d - (n & ~(COPY_WORD - 1)); d != end;) {
+                d -= COPY_WORD;
+                s -= COPY_WORD;
+                *(volatile copy_word_t *) d = *(const volatile copy_word_t *) s;
+            }
+            n &= COPY_WORD - 1;
+        }
+        for (end = d - n; d != end;)
+            *--d = *--s;
     }
 
     return dst;
