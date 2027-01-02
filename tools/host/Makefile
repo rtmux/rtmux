@@ -66,6 +66,25 @@ HOST_TESTS += iodir-test
 iodir-test_DEPS = $(TEST_DIR)/test-iodir.c ../../lib/libc/posix/iodir.c \
                   $(BUILD_BASE)/iodir-alloc.o ../../lib/libc/internal/connect.h
 
+# The bound on a service's I/O count, and the clients built on it: the loader's
+# shims and _readx, each compiled against the RTMux headers and stub sends.
+HOST_TESTS += io-count-test
+io-count-test_DEPS = ../../lib/libc/internal/io-count.h
+io-count-test_FLAGS = -I../../lib/libc/internal $(HOST_CFLAGS)
+
+# Only the three shims the test calls are kept: the others need _vopen and the
+# close helper, which the test does not provide.
+HOST_TESTS += ldso-fd-test
+ldso-fd-test_SRCS = ../../lib/ldso/fd.c
+ldso-fd-test_DEPS = ../../lib/libc/internal/io-count.h ../../lib/libc/internal/close-fd.h
+ldso-fd-test_FLAGS = $(IODIR_FLAGS) $(LDSO_CPPFLAGS) -ffunction-sections \
+                     -Wl,--gc-sections
+
+HOST_TESTS += readx-test
+readx-test_SRCS = ../../lib/libc/support/readx.c
+readx-test_DEPS = ../../lib/libc/internal/io-count.h ../../lib/libc/rtmux-libc-local.h
+readx-test_FLAGS = $(IODIR_FLAGS) -include ../../lib/libc/rtmux-libc-local.h
+
 HOST_TESTS += cap-table-test
 cap-table-test_SRCS = ../../kernel/cap/table.c
 cap-table-test_DEPS = ../../kernel/include/cap-table.h

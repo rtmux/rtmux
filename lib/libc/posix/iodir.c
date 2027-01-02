@@ -188,6 +188,10 @@ struct dirent *readdir(DIR *dirp)
                                dirp->dd_buf, BUF_SIZE, 0, "", 0);
             if (n < 0)
                 return NULL;
+
+            /* _readx already fails a count above BUF_SIZE with EIO; this stays
+             * as a second guard.
+             */
             if (n > BUF_SIZE) {
                 errno = EOVERFLOW;
                 return NULL;
