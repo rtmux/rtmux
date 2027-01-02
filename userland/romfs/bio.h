@@ -7,6 +7,7 @@
 #ifndef _ROMFS_BIO_H
 #define _ROMFS_BIO_H
 
+#include <stdalign.h>
 #include <stdint.h>
 #include "fs.h"
 
@@ -16,7 +17,8 @@ struct buf {
     int valid;
     uint32_t refcnt;
     uint32_t lru_tick;
-    uint8_t data[ROMFS_BSIZE];
+    /* Inodes and index blocks are read in place, and hold 64-bit fields. */
+    alignas(uint64_t) uint8_t data[ROMFS_BSIZE];
 };
 
 /* Initialize block I/O layer. devpath = e.g. "/dev/nvme0n1p8" */

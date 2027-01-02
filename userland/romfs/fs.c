@@ -206,7 +206,6 @@ static uint32_t romfs_dirlookup(const struct romfs_dinode *dip,
     if (dip->type != ROMFS_T_DIR)
         return 0;
 
-    struct romfs_dirent de;
     uint64_t scan = dip->size;
 
     /* Bound the walk by the directory-size invariant so a corrupt size field,
@@ -217,14 +216,33 @@ static uint32_t romfs_dirlookup(const struct romfs_dinode *dip,
     if (scan > ROMFS_MAX_DIR_BYTES)
         scan = ROMFS_MAX_DIR_BYTES;
 
-    for (uint64_t off = 0; off < scan; off += sizeof(de)) {
-        ssize_t n = romfs_readi(dip, &de, off, sizeof(de));
-        if (n != sizeof(de))
+    /* Compare the names where the block cache holds them: an entry is 256 bytes
+     * and a lookup reads all those before its own. An entry that the size cuts
+     * short does not count.
+     */
+    for (uint64_t left = scan / sizeof(struct romfs_dirent), fbn = 0; left > 0;
+         fbn++) {
+        size_t cnt = left < ROMFS_DPB ? (size_t) left : ROMFS_DPB;
+        uint64_t bno = romfs_bmap(dip, fbn);
+        uint32_t inum = 0;
+
+        left -= cnt;
+        if (bno == 0)
+            continue; /* sparse hole: empty slots */
+
+        struct buf *bp = bread(bno);
+        if (!bp)
             break;
-        if (de.inum == 0)
-            continue;
-        if (strncmp(de.name, name, ROMFS_NAMESIZ) == 0)
-            return de.inum;
+
+        const struct romfs_dirent *de = (const void *) bp->data;
+        for (size_t i = 0; i < cnt && inum == 0; i++) {
+            if (de[i].inum != 0 &&
+                strncmp(de[i].name, name, ROMFS_NAMESIZ) == 0)
+                inum = de[i].inum;
+        }
+        brelse(bp);
+        if (inum != 0)
+            return inum;
     }
     return 0;
 }
