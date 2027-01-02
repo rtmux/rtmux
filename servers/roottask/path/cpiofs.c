@@ -9,6 +9,11 @@
  * memory, without copying. Opening a file needs search permission on every
  * directory down to it, and read permission when the open asks to read.
  *
+ * A symbolic link in the archive is not followed here: a lookup that reaches
+ * one gets a link reply, and the client looks the rewritten path up again from
+ * the namespace root, so chains, targets outside the archive and the loop limit
+ * are the client's. Only readlink and lstat of a final link are served here.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -33,6 +38,7 @@
 #include "externs.h"
 #include "root-mutex.h"
 #include "pinode.h"
+#include "path.h"
 #include <ioserv-reply.h>
 
 /* CPIO archive location (filled in by cpiofs_init) */
@@ -66,12 +72,11 @@ int cpiofs_cpio_image(const uint8_t **base, size_t *size)
     return 0;
 }
 
-/* per-open state Both buffers below hold paths — bound by the system's PATH_MAX
+/* per-open state The buffer below holds a path, bound by the system's PATH_MAX
  * rather than a magic literal. POSIX guarantees at least 256; our libc defines
  * PATH_MAX = 1024 (include/limits.h).
  */
 #define CPIOFS_PREFIX_MAX PATH_MAX
-#define CPIOFS_SYMLINK_MAX PATH_MAX
 
 struct cpiofs_ocb {
     const uint8_t *data; /* pointer into CPIO archive */
@@ -196,17 +201,29 @@ static int cpiofs_check_perm(ioserv_context_t *ctp,
                              (gid_t) info->gid, want);
 }
 
+/* Where the walk of a path's directories stopped. */
+struct cpiofs_walk {
+    int stop;              /* EOK, or ENOENT or ENOTDIR for the prefix at end */
+    const char *tail;      /* after a link prefix, the rest; NULL for none */
+    cpio_file_info_t link; /* that link, when tail is set */
+};
+
 /* Check search permission on each directory of the prefix of path, from the
- * top. The walk stops at a component that is missing or not a directory, which
- * the lookup of the whole path then reports. The root is always searchable.
+ * top. The walk stops at a component that is missing or not a directory, and
+ * says which in walk->stop, for the lookup of the whole path to report. A
+ * symbolic link among them stops it too, with its entry and the rest of the
+ * path after it in walk. The root is always searchable.
  */
 static int cpiofs_search(ioserv_context_t *ctp,
                          const char *path,
-                         unsigned ioflag)
+                         unsigned ioflag,
+                         struct cpiofs_walk *walk)
 {
     char prefix[CPIOFS_PREFIX_MAX];
     cpio_file_info_t info;
 
+    walk->stop = EOK;
+    walk->tail = NULL;
     for (const char *s = strchr(path, '/'); s; s = strchr(s + 1, '/')) {
         size_t plen = (size_t) (s - path);
         int err;
@@ -215,13 +232,45 @@ static int cpiofs_search(ioserv_context_t *ctp,
             return ENAMETOOLONG;
         memcpy(prefix, path, plen);
         prefix[plen] = '\0';
-        if (!cpio_index_find(&cpiofs_index, prefix, &info) ||
-            !S_ISDIR(info.mode))
+        if (!cpio_index_find(&cpiofs_index, prefix, &info)) {
+            walk->stop = ENOENT;
             break;
+        }
+        if (S_ISLNK(info.mode)) {
+            walk->tail = s + 1;
+            walk->link = info;
+            break;
+        }
+        if (!S_ISDIR(info.mode)) {
+            walk->stop = ENOTDIR;
+            break;
+        }
         if ((err = cpiofs_check_perm(ctp, &info, S_IXOTH, ioflag)))
             return err;
     }
     return EOK;
+}
+
+/* Send the client back to resolve path again through the link entry link, which
+ * path names up to tail, the part after the link, or NULL when the link is the
+ * final component. The reply is built in linkp, over the header of the connect
+ * whose path it sends, with the connect's eflag; the target is sent from the
+ * archive, which stays mapped. An empty target names nothing.
+ */
+static int cpiofs_reply_link(ioserv_context_t *ctp,
+                             unsigned eflag,
+                             struct _io_connect_link_reply *linkp,
+                             const cpio_file_info_t *link,
+                             const char *path,
+                             const char *tail)
+{
+    if (link->filesize == 0)
+        return ENOENT;
+    if (link->filesize > PATH_MAX)
+        return ENAMETOOLONG;
+    return reply_symlink_text(ctp, eflag, linkp, (const char *) link->data,
+                              link->filesize, path,
+                              tail ? tail : path + strlen(path));
 }
 
 /* Connect function: open */
@@ -265,74 +314,56 @@ static int cpiofs_open(ioserv_context_t *ctp,
         return EOK;
     }
 
-    int err = cpiofs_search(ctp, path, msg->connect.ioflag);
+    struct cpiofs_walk walk;
+    int err = cpiofs_search(ctp, path, msg->connect.ioflag, &walk);
 
     if (err)
         return err;
+    if (walk.tail)
+        return cpiofs_reply_link(ctp, msg->connect.eflag, &msg->link_reply,
+                                 &walk.link, path, walk.tail);
 
     if (!cpio_index_find(&cpiofs_index, path, &info)) {
         /* On this read-only filesystem O_CREAT of a not-found leaf is EROFS
          * once its path prefix resolves, but path-resolution errors take
-         * precedence: walk each prefix component and report a missing one as
-         * ENOENT and a non-directory one as ENOTDIR before EROFS.
+         * precedence: a missing prefix component is ENOENT and a non-directory
+         * one ENOTDIR before EROFS.
          */
-        if (msg->connect.ioflag & O_CREAT) {
-            char prefix[CPIOFS_PREFIX_MAX];
-            cpio_file_info_t pinfo;
-
-            for (const char *s = strchr(path, '/'); s; s = strchr(s + 1, '/')) {
-                size_t plen = (size_t) (s - path);
-
-                if (plen + 1 > sizeof(prefix))
-                    return ENAMETOOLONG;
-                memcpy(prefix, path, plen);
-                prefix[plen] = '\0';
-                if (!cpio_index_find(&cpiofs_index, prefix, &pinfo))
-                    return ENOENT;
-                if (!S_ISDIR(pinfo.mode))
-                    return ENOTDIR;
-            }
-            return EROFS;
-        }
+        if (msg->connect.ioflag & O_CREAT)
+            return walk.stop != EOK ? walk.stop : EROFS;
         return ENOENT;
     }
 
-    /* Follow symlinks (one level only). Targets may be:
-     *   - absolute (start with '/'): strip leading '/' and look up.
-     *   - relative: resolve against the symlink's parent directory.
-     * If the resolved target isn't in our archive we return ENOENT —
-     * crossing-fs links (e.g. /etc → usr/conf) live as namespace symlinks
-     * installed in bootimage_init, not as cpio entries.
-     */
     if (S_ISLNK(info.mode)) {
-        char target_buf[CPIOFS_SYMLINK_MAX];
-        char resolved[CPIOFS_SYMLINK_MAX];
-        const char *target = target_buf;
-        size_t len = info.filesize;
+        /* The name exists, whatever the link leads to. */
+        if ((msg->connect.ioflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+            return EEXIST;
 
-        /* Refuse rather than truncate: a partial path is wrong. */
-        if (len + 1 > sizeof(target_buf))
-            return ENAMETOOLONG;
-        memcpy(target_buf, info.data, len);
-        target_buf[len] = '\0';
+        /* lstat asks for the link itself, unless a trailing slash asks for what
+         * it leads to. Every other lookup follows it.
+         */
+        if (!S_ISLNK(msg->connect.mode) ||
+            (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR))
+            return cpiofs_reply_link(ctp, msg->connect.eflag, &msg->link_reply,
+                                     &info, path, NULL);
+        if (msg->connect.ioflag & (_IO_FLAG_WR | O_TRUNC))
+            return EROFS;
 
-        if (target_buf[0] != '/') {
-            /* prepend parent dir of "path" */
-            const char *slash = strrchr(path, '/');
-            if (slash) {
-                size_t parent_len = (size_t) (slash - path) + 1;
-                if (parent_len + len + 1 > sizeof(resolved))
-                    return ENAMETOOLONG;
-                memcpy(resolved, path, parent_len);
-                memcpy(resolved + parent_len, target_buf, len + 1);
-                target = resolved;
-            }
+        struct cpiofs_ocb *ocb = ocb_alloc();
+        if (!ocb)
+            return ENOMEM;
+
+        /* Only stat is asked of it: an open of the link reads nothing. */
+        ocb->data = info.data;
+        ocb->size = info.filesize;
+        ocb->mode = S_IFLNK | 0777;
+        ocb->uid = info.uid;
+        ocb->gid = info.gid;
+        if (ioserv_open_bind(ctp, ocb, 0) == -1) {
+            ocb_free(ocb);
+            return errno;
         }
-        target = cpio_normalize_name(target);
-        if ((err = cpiofs_search(ctp, target, msg->connect.ioflag)))
-            return err;
-        if (!cpio_index_find(&cpiofs_index, target, &info))
-            return ENOENT;
+        return EOK;
     }
 
     /* Only allow opening regular files and directories */
@@ -413,6 +444,7 @@ static int cpiofs_rename(ioserv_context_t *ctp,
                          const char *old)
 {
     const char *path = cpio_normalize_name(msg->connect.path);
+    struct cpiofs_walk walk;
     cpio_file_info_t info;
     int err;
 
@@ -421,13 +453,54 @@ static int cpiofs_rename(ioserv_context_t *ctp,
         return EROFS;
     if (path[0] == '\0')
         return EOK; /* the root, which the caller refuses as a mount point */
-    if ((err = cpiofs_search(ctp, path, msg->connect.ioflag)))
+    if ((err = cpiofs_search(ctp, path, msg->connect.ioflag, &walk)))
         return err;
+    if (walk.tail)
+        return cpiofs_reply_link(ctp, msg->connect.eflag, &msg->link_reply,
+                                 &walk.link, path, walk.tail);
     if (!cpio_index_find(&cpiofs_index, path, &info))
         return ENOENT;
     if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) && !S_ISDIR(info.mode))
         return ENOTDIR;
     return EOK;
+}
+
+/* readlink gives a final link's target, exactly the bytes the archive holds. A
+ * link before the final component, or a trailing slash, which asks for what the
+ * link leads to, sends the client to look the path up again.
+ */
+static int cpiofs_readlink(ioserv_context_t *ctp,
+                           io_readlink_t *msg,
+                           void *handle,
+                           void *reserved)
+{
+    const char *path = cpio_normalize_name(msg->connect.path);
+    struct cpiofs_walk walk;
+    cpio_file_info_t info;
+    int err;
+
+    (void) handle;
+    (void) reserved;
+    if (path[0] == '\0')
+        return EINVAL; /* the root directory */
+    if ((err = cpiofs_search(ctp, path, msg->connect.ioflag, &walk)))
+        return err;
+    if (walk.tail)
+        return cpiofs_reply_link(ctp, msg->connect.eflag, &msg->link_reply,
+                                 &walk.link, path, walk.tail);
+    if (!cpio_index_find(&cpiofs_index, path, &info))
+        return walk.stop != EOK ? walk.stop : ENOENT;
+    if (!S_ISLNK(info.mode)) {
+        if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) && !S_ISDIR(info.mode))
+            return ENOTDIR;
+        return EINVAL;
+    }
+    if (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR)
+        return cpiofs_reply_link(ctp, msg->connect.eflag, &msg->link_reply,
+                                 &info, path, NULL);
+    return reply_symlink_text(ctp, 0, &msg->link_reply,
+                              (const char *) info.data, info.filesize, NULL,
+                              NULL);
 }
 
 /* IO functions: read, stat, lseek, close_ocb, readdir */
@@ -784,6 +857,7 @@ static const ioserv_ops_t cpiofs_io_funcs = {
 static const ioserv_connect_ops_t cpiofs_connect_funcs = {
     .nfuncs = IOSERV_CONNECT_NFUNCS,
     .open = cpiofs_open,
+    .readlink = cpiofs_readlink,
     .rename = cpiofs_rename,
 };
 
