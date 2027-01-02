@@ -376,7 +376,7 @@ int _hwres_detach(hwres_claim_t *rsrc, pid_t pid)
 int _hwres_pid_clear(pid_t pid)
 {
     process_t *prp;
-    root_process_t *tmp = root_proc(pid);
+    root_process_t *tmp;
     rsrc_root_node_t *root;
     rsrc_create_t **create, *ctarget;
     rsrc_block_t **blockp, *btarget;
@@ -384,6 +384,7 @@ int _hwres_pid_clear(pid_t pid)
     if (!(prp = root_proc_lock(pid))) {
         return 0;
     }
+    tmp = root_proc(pid);
     if (!tmp->hwres_state || !tmp->hwres_state->haversrc) {
         root_proc_unlock(pid);
         return 0;
@@ -431,13 +432,14 @@ int _hwres_pid_clear(pid_t pid)
 int _hwres_pid_mark(pid_t pid)
 {
     process_t *prp;
-    root_process_t *tmp = root_proc(pid);
+    root_process_t *tmp;
     hwres_process_state_t *pidrsrc;
 
     if (!(prp = root_proc_lock(pid))) {
         return -1;
     }
 
+    tmp = root_proc(pid);
     if (!(pidrsrc = tmp->hwres_state)) {
         pidrsrc = tmp->hwres_state = _scalloc(sizeof(*pidrsrc));
         if (!pidrsrc) {

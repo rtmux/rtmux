@@ -40,6 +40,12 @@ static struct account_counter total_objects;
 static struct account_counter type_objects[NAMESPACE_ACCOUNT_TYPES];
 static struct pid_counter pid_objects[NAMESPACE_ACCOUNT_PID_RECORDS];
 
+/* One past the highest record ever used: a claim takes the lowest free record,
+ * so this is the most creators there have been at once, and no search needs to
+ * look further.
+ */
+static int pid_records;
+
 static const char *const type_names[NAMESPACE_ACCOUNT_TYPES] = {
     [OBJECT_NONE] = "none",         [OBJECT_SERVER] = "server",
     [OBJECT_NAME] = "name",         [OBJECT_PROC_SYMLINK] = "proc-symlink",
@@ -71,15 +77,18 @@ static struct pid_counter *pid_counter_get(pid_t pid)
 {
     struct pid_counter *empty = NULL;
 
-    for (int i = 0; i < NAMESPACE_ACCOUNT_PID_RECORDS; i++) {
+    for (int i = 0; i < pid_records; i++) {
         if (pid_objects[i].pid == pid)
             return &pid_objects[i];
         if (pid_objects[i].pid == 0 && !empty)
             empty = &pid_objects[i];
     }
 
-    if (!empty)
-        return NULL;
+    if (!empty) {
+        if (pid_records == NAMESPACE_ACCOUNT_PID_RECORDS)
+            return NULL;
+        empty = &pid_objects[pid_records++];
+    }
     empty->pid = pid;
     empty->objects.current = 0;
     empty->objects.highwater = 0;
@@ -89,7 +98,7 @@ static struct pid_counter *pid_counter_get(pid_t pid)
 /* Caller holds accounting_mutex. */
 static struct pid_counter *pid_counter_find(pid_t pid)
 {
-    for (int i = 0; i < NAMESPACE_ACCOUNT_PID_RECORDS; i++) {
+    for (int i = 0; i < pid_records; i++) {
         if (pid_objects[i].pid == pid)
             return &pid_objects[i];
     }
@@ -203,7 +212,7 @@ size_t namespace_accounting_snapshot(char *buf, size_t cap)
                       name, type_objects[i].current, type_objects[i].highwater);
     }
 
-    for (int i = 0; i < NAMESPACE_ACCOUNT_PID_RECORDS; i++) {
+    for (int i = 0; i < pid_records; i++) {
         unsigned long long current = pid_objects[i].objects.current;
         unsigned long long highwater = pid_objects[i].objects.highwater;
         pid_t pid = pid_objects[i].pid;

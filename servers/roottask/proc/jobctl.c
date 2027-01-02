@@ -93,7 +93,7 @@ static bool jc_in_session(pid_t pid, pid_t sid, pid_t *pgrp)
  */
 static int jc_orphaned(pid_t pgrp, pid_t sid)
 {
-    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+    for (unsigned i = 0; i < root_slot_limit(); i++) {
         pid_t pid = root_slot_pid(i), g;
         struct proc_snap m, p;
 
@@ -163,7 +163,7 @@ static int jc_signal_group(pid_t pgrp, pid_t sid, int signo, pid_t sender)
      * it runs its handler, and one left to the default action is refused the
      * stop when it reports it (jc_stopping), as POSIX 2.4.3 discards it.
      */
-    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+    for (unsigned i = 0; i < root_slot_limit(); i++) {
         pid_t pid = root_slot_pid(i), g;
 
         if (!jc_in_session(pid, sid, &g) || g != pgrp)
@@ -249,7 +249,7 @@ void proc_jobctl_orphan_exit(pid_t pid)
      * also name a child of an earlier process with pid's number, which the
      * snapshot weeds out. So only pid's children are queried.
      */
-    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+    for (unsigned i = 0; i < root_slot_limit(); i++) {
         pid_t cpid = root_slot_pid(i), g;
         struct proc_snap c;
 
@@ -268,7 +268,7 @@ void proc_jobctl_orphan_exit(pid_t pid)
             jc_cand[u++] = jc_cand[k];
 
     /* One pass over the members of every candidate group. */
-    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+    for (unsigned i = 0; i < root_slot_limit(); i++) {
         pid_t mpid = root_slot_pid(i), g;
         struct proc_snap m, q;
         struct jc_cand *e;
@@ -295,7 +295,7 @@ void proc_jobctl_orphan_exit(pid_t pid)
 
     /* SIGHUP to every member of those groups, then SIGCONT, one pass each. */
     for (unsigned s = 0; u > 0 && s < sizeof sigs / sizeof sigs[0]; s++) {
-        for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+        for (unsigned i = 0; i < root_slot_limit(); i++) {
             pid_t mpid = root_slot_pid(i), g;
 
             if (jc_in_session(mpid, sid, &g) && jc_cand_find(g, u))
@@ -363,7 +363,7 @@ int proc_jobctl_signal_fg(pid_t server, pid_t sid, int signo)
     if ((signo != SIGINT && signo != SIGQUIT && signo != SIGTSTP) || sid <= 0)
         return EINVAL;
     /* Any live member names the session; the leader may be gone. */
-    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+    for (unsigned i = 0; i < root_slot_limit(); i++) {
         pid_t pid = root_slot_pid(i);
 
         if (pid == 0 || proc_snapshot(pid, &l) != EOK || l.sid != sid ||
@@ -691,6 +691,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_gate_stage(&procfs_waitstop_gate, arg2);
         if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
             return proc_spawn_no_loader_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_SLOT_CHUNK_FAIL)
+            return root_process_chunk_fail_arm(arg2);
         if ((unsigned) arg == PGRP_DEBUG_QUERY_STALL)
             return root_process_query_stall_arm(arg2, caller);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)

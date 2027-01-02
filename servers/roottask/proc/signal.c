@@ -351,7 +351,7 @@ int proc_signal(ioserv_context_t *ctp, proc_kill_t *msg)
         pgrp = target_pid == 0 ? snd.pgrp : -target_pid;
     }
 
-    for (unsigned i = 0; i < ROOT_PROCESS_MAX; i++) {
+    for (unsigned i = 0; i < root_slot_limit(); i++) {
         pid_t pid = root_slot_pid(i);
 
         if (pid == 0)

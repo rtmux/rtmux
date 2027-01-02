@@ -164,6 +164,7 @@ static process_t *process_create_locked(pid_t parent_pid,
     struct kcall_args_process_create data;
     process_t *prp;
     pid_t new_pid;
+    int err;
 
     data.parent_pid = parent_pid;
     data.lcp = lcp;
@@ -189,7 +190,8 @@ static process_t *process_create_locked(pid_t parent_pid,
      * process_t here.
      */
     new_pid = data.pid_out;
-    root_process_init(new_pid, parent_pid);
+    if ((err = root_process_init(new_pid, parent_pid)) != EOK)
+        goto undo;
     root_proc(new_pid)->adp = data.adp_out;
 
     /* Inherit roottask-side per-process state from the parent. These used to be
@@ -219,21 +221,25 @@ static process_t *process_create_locked(pid_t parent_pid,
      * needs root_proc(pid)->map.{start,end} populated before any user mmap can
      * succeed.
      */
-    if (as_mcreate_pid(new_pid) != EOK) {
-        /* Roll back via the regular destroy path. The kernel half already has
-         * an address space (mm_mcreate), and process destroy asserts it is
-         * gone, so shut it down first, under the ROOTTASK_PID write lock that
-         * process_create holds, the way proc_exit does. process_create destroys
-         * the process, named by *out_pid, once it has let go of that lock.
-         */
-        (void) process_destroy_all(new_pid);
-        while (process_shutdown(prp, 0) == -1 && errno == EAGAIN)
-            ;
-        *out_pid = new_pid;
-        return (process_t *) -1;
-    }
+    if ((err = as_mcreate_pid(new_pid)) != EOK)
+        goto undo;
     *out_pid = new_pid;
     return prp;
+
+undo:
+    /* Roll back via the regular destroy path. The kernel half already has an
+     * address space (mm_mcreate), and process destroy asserts it is gone, so
+     * shut it down first, under the ROOTTASK_PID write lock that process_create
+     * holds, the way proc_exit does. process_create destroys the process, named
+     * by *out_pid, once it has let go of that lock. A process that got no slot
+     * goes the same way: it reads as a dead pid meanwhile.
+     */
+    (void) process_destroy_all(new_pid);
+    while (process_shutdown(prp, 0) == -1 && errno == EAGAIN)
+        ;
+    errno = err;
+    *out_pid = new_pid;
+    return (process_t *) -1;
 }
 
 process_t *process_create(pid_t parent_pid, void *lcp, int exec, pid_t *out_pid)
