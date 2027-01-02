@@ -77,6 +77,7 @@ void test_cond_reacquire_cycle(void);
 void test_cond_reacquire_above_ceiling(void);
 void test_cancel_before_block(void);
 void test_block_kill_cancel(void);
+void test_pool_worker_base(void);
 void test_prio_loan(void);
 int sync_pi_large_pid_child(void);
 void test_printf(void);

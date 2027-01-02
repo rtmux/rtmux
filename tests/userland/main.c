@@ -2907,6 +2907,7 @@ static const struct mode modes[] = {
     CASE("--spawn-contract", NULL, test_spawn_contract),
     CHILDV("--suite", 3, 3, mode_suite),
     CASE("--runmask-inherit-move", "[runmask_inherit_move]\n", runmask_inherit_move),
+    CASE("--pool-worker-base", "[pool_worker_base]\n", test_pool_worker_base),
     CASE("--prio-busy-return", "[loan_busy_return]\n", loan_busy_return),
     PROBE("--prio-loan-context", "loan_settle_context", loan_settle_context),
     WINDOW("--sched-set-error-migrate", "sched_set_error_while_migrating",

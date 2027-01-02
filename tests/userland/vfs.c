@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/path-registry.h>
 #include <sys/poll.h>
+#include <sys/priority-bands.h>
 #include <sys/procfs.h>
 #include <sys/states.h>
 #include <sys/procmsg.h>
@@ -2679,6 +2680,117 @@ static void *shm_create(void *arg)
     c->ms = ms_since(&t0);
     atomic_store(&c->done, 1);
     return NULL;
+}
+
+enum { POOL_CLIENT_PRIO = 40, POOL_TIDS = 1024 };
+
+/* Exclude every thread present before the burst. Check the base of each
+ * new worker seen holding a create, even while its loan is still active.
+ * A pass also needs the same tid and TLS back in receive after the reply.
+ */
+static int pool_worker_scan(int fd, uint64_t *held, bool before, procfs_status *bad)
+{
+    procfs_status st;
+    int returned = 0;
+
+    for (int tid = 1;; tid = st.tid + 1) {
+        st = (procfs_status) {.tid = tid};
+        int rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
+
+        if (rc == ESRCH)
+            return returned;
+        if (rc != EOK || st.tid < tid || st.tid >= POOL_TIDS)
+            return -1;
+        uint64_t *slot = &held[st.tid];
+        if (before) {
+            *slot = UINT64_MAX;
+            continue;
+        }
+        if (*slot == UINT64_MAX || st.last_chid != ROOTTASK_CHID)
+            continue;
+        if (st.state == STATE_NANOSLEEP && st.priority == POOL_CLIENT_PRIO)
+            *slot = st.tls;
+        else if (*slot && *slot == st.tls && st.state == STATE_RECEIVE)
+            returned = 1;
+        else
+            continue;
+        if (st.real_priority != RTMUX_PRIO_SERVER || st.policy != SCHED_RR) {
+            *bad = st;
+            return -2;
+        }
+    }
+}
+
+/* Hold enough concurrent creates to grow the pool. The shorter holds let
+ * new workers return to receive before the pool sheds its idle threads.
+ */
+void test_pool_worker_base(void)
+{
+    static const char what[] = "new roottask worker returns to its server base and SCHED_RR";
+    static const char slow[] = "/dev/shmem/rtmux-create-stall-1600-pool";
+    static const char fast[] = "/dev/shmem/rtmux-create-stall-600-pool";
+    enum { SLOW = 10, CLIENTS = SLOW + 5 };
+    uint64_t held[POOL_TIDS] = {0};
+    struct shm_creator c[CLIENTS];
+    pthread_t t[CLIENTS];
+    struct sched_param saved, high = {.sched_priority = POOL_CLIENT_PRIO};
+    int policy = __sched_get(0, 0, &saved);
+    int fd = test_proc_open(ROOTTASK_PID), started = 0, found = 0;
+    procfs_status st;
+    char detail[96];
+
+    if (fd < 0 || policy == -1 || pool_worker_scan(fd, held, true, &st) < 0 ||
+        __sched_set(0, 0, SCHED_FIFO, &high) != EOK) {
+        test_fail(what, "cannot snapshot roottask or set FIFO 40");
+        if (fd >= 0)
+            (void) close(fd);
+        return;
+    }
+    (void) unlink(slow);
+    (void) unlink(fast);
+    for (; started < CLIENTS; started++) {
+        c[started] = (struct shm_creator) {
+            started < SLOW ? slow : fast, O_RDWR | O_CREAT, -1, 0, 0};
+        if (pthread_create(&t[started], NULL, shm_create, &c[started]) != EOK)
+            break;
+    }
+    uint64_t end = test_mono_ns() + 3000000000ULL;
+    while (started == CLIENTS && test_mono_ns() < end) {
+        found = pool_worker_scan(fd, held, false, &st);
+        if (found)
+            break;
+        sleep_ms(10);
+    }
+    bool ok = started == CLIENTS;
+    while (started > 0) {
+        int i = --started;
+
+        if (!test_wait_flag(&c[i].done, 1, 3000)) {
+            test_fail(what, "create did not finish");
+            _exit(EXIT_FAILURE);
+        }
+        if (pthread_join(t[i], NULL) != EOK || c[i].fd < 0)
+            ok = false;
+        if (c[i].fd >= 0)
+            (void) close(c[i].fd);
+    }
+    (void) __sched_set(0, 0, policy, &saved);
+    (void) close(fd);
+    (void) unlink(slow);
+    (void) unlink(fast);
+    if (!ok) {
+        test_fail(what, "create failed");
+        return;
+    }
+    if (found == -2) {
+        snprintf(detail, sizeof detail, "tid %d state %d base %d policy %d",
+                 st.tid, st.state, st.real_priority, st.policy);
+        test_fail(what, detail);
+    } else if (found <= 0) {
+        test_fail(what, found < 0 ? "roottask lookup failed" : "no new worker seen returning");
+    } else {
+        test_ok(what);
+    }
 }
 
 /* Start shm_create(c) on *t and wait until its open is with roottask

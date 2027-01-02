@@ -430,6 +430,8 @@ if test "$rtmux_run" = "debug-inject"; then
     # must an unlink that lands between a request's open and its stat, nor a
     # detach that frees the object an open is working on.
     stage suite --ns-open-deferral
+    # A worker added during a burst must drop the client priority after reply.
+    stage suite --pool-worker-base
     # --pte-partial-map is not run here: the pte-partial mode runs it on a
     # kernel with the same fault injection and four harts, and running it
     # here too took this mode past its time limit.
