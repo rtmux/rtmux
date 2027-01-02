@@ -131,65 +131,11 @@ int xfer_atomic_or_user(volatile unsigned *uaddr, unsigned bits)
     return xfer_fetch_or_user(uaddr, bits, NULL);
 }
 
-/* A word as xfer_memcpy moves it: it may alias any object. */
-typedef uintptr_t __attribute__((__may_alias__)) xfer_word_t;
-
-/* Copy between a kernel and a user buffer; a fault returns an error. */
-int xfer_memcpy(void *dst, const void *src, size_t len)
-{
-    void *old_handler;
-    jmp_buf env, *old_env = GET_XFER_ENV();
-    register uint8_t *d;
-    register const uint8_t *s;
-
-    if (!(old_handler = (void *) GET_XFER_HANDLER())) {
-        int status;
-
-        SET_XFER_ENV(&env);
-        if ((status = xfer_setjmp(*GET_XFER_ENV()))) {
-            /* Leave no handler armed with this dead env behind. */
-            SET_XFER_HANDLER(old_handler);
-            SET_XFER_ENV(old_env);
-            return status;
-        }
-        SET_XFER_HANDLER(&xfer_src_handlers);
-    }
-    d = dst;
-    s = src;
-
-    /* Words when both ends share alignment: an aligned word lies in one page,
-     * so a fault still stops at a page boundary with every byte before it
-     * moved. Volatile keeps the compiler from turning the loops into memcpy.
-     */
-    if ((((uintptr_t) d ^ (uintptr_t) s) & (sizeof(xfer_word_t) - 1)) == 0) {
-        while (len && ((uintptr_t) d & (sizeof(xfer_word_t) - 1))) {
-            *(volatile uint8_t *) d++ = *(const volatile uint8_t *) s++;
-            len--;
-        }
-        while (len >= sizeof(xfer_word_t)) {
-            *(volatile xfer_word_t *) (void *) d =
-                *(const volatile xfer_word_t *) (const void *) s;
-            d += sizeof(xfer_word_t);
-            s += sizeof(xfer_word_t);
-            len -= sizeof(xfer_word_t);
-        }
-    }
-    while (len--) {
-        *(volatile uint8_t *) d++ = *(const volatile uint8_t *) s++;
-    }
-
-    SET_XFER_HANDLER(old_handler);
-    if (!old_handler)
-        SET_XFER_ENV(old_env);
-    return 0;
-}
-
 /* Copy a kernel buffer to a user buffer or iov set; a fault returns an error.
  *
  * Every exit clears the handler: one left armed would outlive this frame's env,
- * and a later xfer_memcpy/xfer_probe on the hart (specialret() continues its
- * drain loop after a failure) would skip installing its own env and longjmp
- * into the dead frame.
+ * and a fault in a later xfer_memcpy/xfer_probe on the hart (specialret()
+ * continues its drain loop after a failure) would longjmp into the dead frame.
  */
 int xfer_cpy_diov(thread_t *thpd,
                   iov_t *dst,

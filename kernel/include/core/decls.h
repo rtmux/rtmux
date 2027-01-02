@@ -360,6 +360,7 @@ int(xfernotification)(thread_t *dthp,
 int(xferlen)(thread_t *thp, iov_t *iov, int parts);
 int xferlen_upto(thread_t *thp, iov_t *iov, int parts, size_t cap);
 int(xfer_memcpy)(void *dst, const void *src, size_t len);
+extern const char xfer_memcpy_end[];
 int xfer_probe(void *loc, unsigned words, int write);
 int xfer_atomic_or_user(volatile unsigned *uaddr, unsigned bits);
 int xfer_fetch_or_user(volatile unsigned *uaddr, unsigned bits, unsigned *oldp);
