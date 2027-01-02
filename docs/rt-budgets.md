@@ -6208,6 +6208,11 @@ The rows below are the segments gated so far:
   by 1670 and `pte-unmap-256k` by 3340: 1670 for each record of a process that
   roottask asks the kernel for (`kext_proc_query`). `signal-self` fell by 4106
   and the donating round trip by 44 in the same change.
+  The trace capture tests in `/sbin/init` moved the 256 KiB map from 82510
+  to 82483 and the unmap from 32297 to 32276. The shell parses the whole
+  script before it runs the probe. Swapping just the script moves both
+  counts in either direction. Padding the old script to the same length
+  with a comment leaves them unchanged.
 
   The index is a sorted array of 16 bytes an entry in roottask's fixed heap. It
   doubles when full, up to 1023 entries (16 KiB; 31 in a `CONFIG_DEBUG_INJECT`
@@ -6866,9 +6871,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 82510
-p99-count: 82510
-budget-count: 82510
+max-count: 82483
+p99-count: 82483
+budget-count: 82483
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -6885,9 +6890,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 32297
-p99-count: 32297
-budget-count: 32297
+max-count: 32276
+p99-count: 32276
+budget-count: 32276
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
