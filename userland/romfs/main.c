@@ -47,13 +47,13 @@ RTMUX_STACK_SIZE(64 * 1024);
 /* Open control block (per-open state) */
 
 struct fs_ocb {
-    uint32_t inum;           /* inode number */
-    struct romfs_dinode di;  /* cached on-disk inode */
-    off_t pos;               /* current file position */
-    unsigned ioflag;         /* mutable per-open flags for F_GETFL/F_SETFL */
-    char path[PATH_MAX + 1]; /* absolute path for directory fdinfo */
-    int inuse;               /* 1 if allocated */
-    int mapping;             /* 1 if bound for roottask's mapping (fs_mmap) */
+    uint32_t inum;          /* inode number */
+    struct romfs_dinode di; /* cached on-disk inode */
+    off_t pos;              /* current file position */
+    unsigned ioflag;        /* mutable per-open flags for F_GETFL/F_SETFL */
+    char *path;             /* a directory's absolute path, for fdinfo */
+    int inuse;              /* 1 if allocated */
+    int mapping;            /* 1 if bound for roottask's mapping (fs_mmap) */
 };
 
 #define MAX_OCBS 64
@@ -83,7 +83,28 @@ static void ocb_free(struct fs_ocb *ocb)
 {
     if (ocb->mapping)
         mapping_ocbs--;
+    free(ocb->path);
     ocb->inuse = 0;
+}
+
+/* Give a directory's OCB its absolute path: rel under the mountpoint. */
+static int ocb_set_path(struct fs_ocb *ocb, const char *rel)
+{
+    const char *sep = "/";
+    size_t size;
+
+    if (rel[0] == '/')
+        rel++;
+    if (rel[0] == '\0' || !strcmp(fs_mountpoint, "/"))
+        sep = "";
+    size = strlen(fs_mountpoint) + strlen(sep) + strlen(rel) + 1;
+    if (size > PATH_MAX + 1)
+        return ENAMETOOLONG;
+    ocb->path = malloc(size);
+    if (!ocb->path)
+        return ENOMEM;
+    snprintf(ocb->path, size, "%s%s%s", fs_mountpoint, sep, rel);
+    return EOK;
 }
 
 /* Convert romfs inode to mode_t for struct stat */
@@ -235,29 +256,14 @@ static int fs_open(ioserv_context_t *ctp,
     ocb->di = di;
     ocb->pos = 0;
     ocb->ioflag = msg->connect.ioflag;
-    if (di.type == ROMFS_T_DIR) {
-        const char *rel = path;
-        int n;
-
-        if (rel[0] == '/')
-            rel++;
-        if (rel[0] == '\0' || !strcmp(fs_mountpoint, "/"))
-            n = snprintf(ocb->path, sizeof ocb->path, "%s%s", fs_mountpoint,
-                         rel);
-        else
-            n = snprintf(ocb->path, sizeof ocb->path, "%s/%s", fs_mountpoint,
-                         rel);
-        if (n < 0 || n >= (int) sizeof ocb->path) {
-            ocb_free(ocb);
-            return ENAMETOOLONG;
-        }
-    }
-
-    if (ioserv_open_bind(ctp, ocb, NULL) == -1) {
+    err = EOK;
+    if (di.type == ROMFS_T_DIR)
+        err = ocb_set_path(ocb, path);
+    if (err == EOK && ioserv_open_bind(ctp, ocb, NULL) == -1)
+        err = errno;
+    if (err != EOK)
         ocb_free(ocb);
-        return errno;
-    }
-    return EOK;
+    return err;
 }
 
 /* IO: read (files and directories) */

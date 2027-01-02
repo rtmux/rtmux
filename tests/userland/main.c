@@ -1907,7 +1907,7 @@ static int mode_spawn_inherited_fchdir(int argc, char *argv[])
         posix_spawn_file_actions_addfchdir(&actions, atoi(argv[2])))
         return 1;
     pid_t child;
-    char *args[] = {"syscall_testing", "--expect-cwd", "/dev/shmem", NULL};
+    char *args[] = {"syscall_testing", "--expect-cwd", argv[3], NULL};
     int rc = posix_spawn(&child, "/bin/syscall_testing", &actions, NULL, args, NULL);
     posix_spawn_file_actions_destroy(&actions);
     int status;
@@ -2893,7 +2893,7 @@ static const struct mode modes[] = {
     WINDOW("--sched-set-error", "sched_set_error_after_lowering",
            sched_set_error_after_lowering, FI_NONE),
     CHILDV("--execvp-path", 2, 2, mode_execvp_path),
-    CHILDV("--spawn-inherited-fchdir", 3, 3, mode_spawn_inherited_fchdir),
+    CHILDV("--spawn-inherited-fchdir", 4, 4, mode_spawn_inherited_fchdir),
     CHILD0("--exec-arg-max-child", exec_arg_max_child),
     CASE("--loader-fault", "=== RTMux Loader Fault Test ===\n\n[loader_fault]\n",
          test_loader_fault),
