@@ -195,6 +195,10 @@ jobs:
         with:
           qemu: 'false'
       - name: Host tests
+        # The serial RX ring's ThreadSanitizer run and its relaxed control may
+        # not skip here.
+        env:
+          RTMUX_REQUIRE_TSAN: 1
         run: |
           make -j"$(nproc)" host-tests host-lkl-fence-asm \
                RISCV_CC='riscv-none-elf-gcc -march=rv64g -mabi=lp64d'

@@ -1,0 +1,31 @@
+RISCV SERIAL-RX-REUSE
+(*
+ * Slot-reuse proof for the serial RX ring
+ * (userland/dev-serial-common/rx-ring.h): the dispatch thread reads the byte
+ * in a slot and then publishes rx_tail, which frees the slot; the interrupt
+ * thread loads rx_tail and, finding the slot free, stores the next byte in
+ * it.  The forbidden overwritten-slot outcome is the consumer reading the
+ * producer's new byte in place of the one it was handed, because the
+ * producer saw the slot freed before the consumer's read of it.
+ *
+ * Consumer (P0), rx_ring_get: load the slot; release store of rx_tail,
+ *   emitted as "fence rw,w; sw".
+ * Producer (P1), rx_ring_put: acquire load of rx_tail, emitted as
+ *   "lw; fence r,rw"; store the slot.
+ *
+ * slot = the byte, modelled as a word (1 the consumer's, 2 the producer's
+ * next); tail = rx_tail.
+ *)
+{
+0:x1=slot; 0:x2=tail;
+1:x1=tail; 1:x2=slot;
+slot=1; tail=0;
+}
+
+P0            | P1            ;
+lw x7,0(x1)   | lw x8,0(x1)   ;
+fence rw,w    | fence r,rw    ;
+li x5,1       | li x6,2       ;
+sw x5,0(x2)   | sw x6,0(x2)   ;
+
+exists (0:x7=2 /\ 1:x8=1)

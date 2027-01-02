@@ -1,0 +1,29 @@
+RISCV SERIAL-RX-MP
+(*
+ * Message-passing proof for the serial RX ring
+ * (userland/dev-serial-common/rx-ring.h): the interrupt thread stores a byte
+ * in a slot and then publishes rx_head; the dispatch thread loads rx_head and
+ * then reads the slot.  The forbidden stale-byte outcome is the consumer
+ * seeing the new rx_head yet reading the slot's old byte.
+ *
+ * Producer (P0), rx_ring_put: store the slot; release store of rx_head,
+ *   which GCC emits as "fence rw,w; sw".
+ * Consumer (P1), rx_ring_get: acquire load of rx_head, emitted as
+ *   "lw; fence r,rw"; load the slot.
+ *
+ * slot = the byte, modelled as a word (0 before the put, 1 after);
+ * head = rx_head.
+ *)
+{
+0:x1=slot; 0:x2=head;
+1:x1=head; 1:x2=slot;
+slot=0; head=0;
+}
+
+P0            | P1            ;
+li x5,1       | lw x7,0(x1)   ;
+sw x5,0(x1)   | fence r,rw    ;
+fence rw,w    | lw x8,0(x2)   ;
+sw x5,0(x2)   |               ;
+
+exists (1:x7=1 /\ 1:x8=0)

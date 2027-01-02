@@ -707,10 +707,15 @@ applies before trading the uniform `cpu_smp_mb()` macro for a bespoke fence).
 | WAIT_PENDING drain (`fastmsg.c` 1994) | waiter store buffer to remote spinner | the bridge-bit clear itself | drain the clear so a remote spinner stops seeing the stale value (progress) | `cpu_smp_mb()` after `ITF_CLR` | no; a liveness/progress fence retained by implementation policy, outside the stale-state MP proof |
 | NVMe SQ doorbell (`nvme_doorbell_fence()`, `userland/dev-nvme/nvme.h:273`; called at `nvme-ctrl.c:220`) | driver to NVMe controller | submission-queue entry stores | SQE stores before the MMIO doorbell store | `fence w,o` | already narrow (device-store ordering, not a full fence) |
 | NVMe CQ phase/CQE (`nvme_completion_fence()`, `userland/dev-nvme/nvme.h:285`; called at `nvme-ctrl.c:253`, `nvme-ist.c:122`) | NVMe controller to driver / IST | completion-queue entry fields | phase-bit read before the CQE-tail reads | `fence rw,rw` | no; the source records that `volatile` and `__atomic_thread_fence` are insufficient for the DMA-coherent CQE reads on RISC-V |
+| Serial RX ring (`rx_ring_put()` and `rx_ring_get()`, `userland/dev-serial-common/rx-ring.h`) | interrupt thread to dispatch thread (byte), dispatch thread to interrupt thread (freed slot) | the ring slots | slot store before the `head` publish and `head` load before the slot load (no stale byte); slot load before the `tail` publish and `tail` load before the slot store (no overwritten slot) | `__atomic` release store and acquire load on each index (`fence rw,w` before the store, `fence r,rw` after the load) | no; the paired fences are load-bearing, as `serial-rx-mp.litmus` and `serial-rx-reuse.litmus` show: their `-nofence` controls, with both fences of the pair removed, reach the outcome |
 | VirtIO ring (`virtio_mb()` = `__sync_synchronize()`, `servers/lkl/virtio.c:127`; called at `virtio.c:420`, `servers/lkl/host.c` 934/1085/1101) | LKL guest and delegated VirtIO device | virtqueue descriptor / avail / used rings | descriptor and avail publish before the used observe, per the VirtIO spec | full barrier | no; matches the VirtIO spec `mb()` requirement |
 
 The WAIT_PENDING publish/observe fences are the ones `ipc-wait-pending-mp.litmus`
-proves load-bearing.  The driver-ring fences are device/DMA-ordering barriers
+proves load-bearing, and the serial RX ring fences are likewise shown by
+`serial-rx-mp.litmus` and `serial-rx-reuse.litmus`. `make host-tests` also runs
+the ring on two threads under ThreadSanitizer, where a copy with every ordering
+made relaxed must get a race report; a host without TSan skips that check, and
+CI sets `RTMUX_REQUIRE_TSAN=1` so it cannot skip there.  The other driver-ring fences are device/DMA-ordering barriers
 whose strength is set by the hardware interface (MMIO ordering, DMA coherence),
 not a CPU-to-CPU handshake, so a CPU-only litmus does not model them; their
 rationale lives at the cited source lines.
