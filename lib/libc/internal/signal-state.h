@@ -193,12 +193,28 @@ void __libc_wait_purge(int tid) __hidden;
  */
 #define __LIBC_SYS_WAKE_CODE (-64)
 
+/* What one part of the signal mask (the base, or a scope) asked of each signal,
+ * bit n-1 for signal n: blocked or not (val), of the signals it named (edited),
+ * and when it last named each (seq, in the order of the edits of that signal by
+ * every part, each signal with a count of its own; a scope's is read only for
+ * one it named, so a handler's run need not clear it, the base's, cleared at
+ * start, for any). The mask in force takes each signal from the part that named
+ * it last, and then adds what an open jump's hold blocks (signal-state.c,
+ * mask_of).
+ */
+typedef struct libc_mask_edits {
+    sigset_t val;
+    sigset_t edited;
+    uint16_t seq[MAXSIG];
+} libc_mask_edits_t;
+
 /* A scope of the signal mask: a pselect's wait or a handler's run, on the
  * thread that owns it. The process keeps one mask, so each scope keeps only its
- * own part of it, and the mask in force is worked out from the base mask and
- * the scopes open (signal-state.c, mask_compute): a scope may end before one
- * opened after it, on another thread, without putting back a mask that is no
- * longer anyone's. The record lives on its owner's stack while it is open.
+ * own edits of it, and the mask in force is worked out from the base's and
+ * those of the scopes open (signal-state.c, mask_compute): a scope may end
+ * before one opened after it, on another thread, taking away only its own
+ * edits, not one made later by another thread. The record lives on its owner's
+ * stack while it is open.
  */
 typedef struct libc_mask_scope {
     struct libc_mask_scope *next;
@@ -206,24 +222,15 @@ typedef struct libc_mask_scope {
     enum {
         LIBC_SCOPE_HANDLER, /* a handler's run */
         LIBC_SCOPE_PSELECT, /* a pselect's wait */
-        LIBC_SCOPE_HOLD,    /* a jump's: held only; after and unblock record
-                             * what was asked of the base while it was open
+        LIBC_SCOPE_HOLD,    /* a jump's: held only; its edits count for no
+                             * mask
                              */
     } kind;
-    int replace; /* set replaces the mask before the scope: a pselect's mask,
-                  * or a handler's sigprocmask(SIG_SETMASK)
-                  */
-    sigset_t set;
-    sigset_t block;     /* a handler's own blocks, and the handler's mask */
-    sigset_t unblock;   /* a handler's own unblocks */
-    sigset_t after;     /* asked blocked outside any handler since it opened */
-    sigset_t held;      /* blocked after every scope: a jump hold's mask, or
-                         * what a cancel of the thread handed on to it
-                         */
-    sigset_t held_base; /* as held, while the base blocks it: what a cancel
-                         * handed on that only a block of the base (after)
-                         * kept
-                         */
+    libc_mask_edits_t edits; /* a pselect's mask, named whole as it opens; a
+                              * handler's mask, and what its sigprocmask names;
+                              * what a cancel or a jump carries on to it; a
+                              * hold's: what its jump carries on
+                              */
 } libc_mask_scope_t;
 
 int __libc_signal_pselect_begin(const sigset_t *set,
@@ -235,8 +242,10 @@ int __libc_signal_pselect_end(int coid,
                               unsigned seq) __hidden;
 
 /* The end of a pselect's wait whose thread is leaving it (cancelled, or jumped
- * past it): as __libc_signal_pselect_end, but nothing is delivered on the way,
- * and a scope that is not open is ignored.
+ * past it): as __libc_signal_pselect_end, but nothing is reported to the wait,
+ * a scope that is not open is ignored, and what its end lets through is
+ * delivered as after any scope its thread left (signal-state.c,
+ * scope_left_drain).
  */
 void __libc_signal_pselect_drop(int coid, libc_mask_scope_t *scope) __hidden;
 
@@ -251,8 +260,11 @@ void __libc_signal_own_mask(sigset_t *set) __hidden;
  * on a dead frame, running, innermost first, only those that give back a
  * handler's mask or a pselect's or select's wait, as a cancel there would (a
  * jump out of pthread_cleanup_push's scope runs none of the caller's, as
- * before; POSIX leaves it undefined); then the mask is saved if not NULL, else
- * the thread's own as it was.
+ * before; POSIX leaves it undefined); then the thread's mask is set to saved, a
+ * mask sigsetjmp saved, if not NULL, else the last edits of the frames left are
+ * kept, each in its place in the order, so that an edit made after one of them
+ * wins over it. While the frames are left, the thread's own mask at the jump
+ * and saved stay blocked.
  */
 void __libc_signal_jump(const void *sp, const sigset_t *saved) __hidden;
 

@@ -76,7 +76,12 @@ unsigned long __libc_auxv_get(unsigned long type)
 }
 extern char **environ __attribute__((weak));
 
-#define SYSTHRD_STACK_SIZE 4096
+/* A handler the system thread runs keeps its mask scope (libc_mask_scope_t,
+ * with the order of its edits of each signal) on this stack, as does each
+ * handler a raise in it runs nested: 1 KiB is kept for those above the 4 KiB
+ * the thread needs otherwise.
+ */
+#define SYSTHRD_STACK_SIZE 5120
 
 extern void __my_thread_exit(void *) __hidden;
 

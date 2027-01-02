@@ -568,11 +568,15 @@ void __libc_poll_psel_cancel(void *arg)
 }
 
 /* A poll wait, under sigmask if it is not NULL, that more (if not NULL) may
- * extend by further waits. The mask stays in place across all of them, so a
- * signal it blocks is never taken between two, and one it lets through ends the
- * whole wait. Without a mask the waits share one deferred registration, as a
- * single poll has, so a signal caught between two ends the next with EINTR
- * instead of being forgotten by the time it blocks.
+ * extend by further waits. The mask stays in place across all of them: a
+ * handler run for one it lets through is reported to the whole wait as it
+ * returns (by its wake, when it has a channel, and the delivery count the end
+ * of the wait reads), and one it blocks is not taken between two. A later
+ * change of the mask by another thread wins over it either way, letting a
+ * signal through or blocking one (signal-state.c, mask_of). Without a mask the
+ * waits share one deferred registration, as a single poll has, so a signal
+ * caught between two ends the next with EINTR instead of being forgotten by the
+ * time it blocks.
  */
 int __poll_pselect(struct pollfd *fds,
                    nfds_t nfds,
